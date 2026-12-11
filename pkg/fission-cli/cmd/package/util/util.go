@@ -62,13 +62,15 @@ func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespa
 			return nil, fmt.Errorf("error uploading to fission storage service: %w", err)
 		}
 
-		archiveURL, err := getArchiveURL(ctx, client, id, storagesvcURL)
+		// Fetchers download through the in-cluster service, not the CLI's
+		// port-forward or the storage backend directly.
+		storageSvc, err := util.GetSvcName(ctx, client.KubernetesClient, "fission-storage")
 		if err != nil {
 			return nil, fmt.Errorf("could not get URL of archive: %w", err)
 		}
 
 		archive.Type = fv1.ArchiveTypeUrl
-		archive.URL = archiveURL
+		archive.URL = storageSvcClient.MakeClient("http://"+storageSvc, nil).GetUrl(id)
 
 		csum, err := utils.GetFileChecksum(fileName)
 		if err != nil {
@@ -81,41 +83,6 @@ func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespa
 	return &archive, nil
 }
 
-func getArchiveURL(ctx context.Context, client cmd.Client, archiveID string, serverURL *url.URL) (archiveURL string, err error) {
-	hmacSecret, err := storageSvcClient.HMACSecretFromCluster(ctx, client.KubernetesClient, util.GetFissionNamespace())
-	if err != nil {
-		return "", err
-	}
-	infoClient := storageSvcClient.MakeClient(serverURL.String(), hmacSecret)
-	resp, err := infoClient.Info(ctx, archiveID)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("error getting URL. Exited with Status:  %s", resp.Status)
-	}
-
-	storageType := resp.Header.Get("X-FISSION-STORAGETYPE")
-
-	switch storageType {
-	case "local":
-		storageSvc, err := util.GetSvcName(ctx, client.KubernetesClient, "fission-storage")
-		if err != nil {
-			return "", err
-		}
-		storagesvcURL := "http://" + storageSvc
-		// GetUrl is a string formatter; HMAC secret not needed here.
-		ssClient := storageSvcClient.MakeClient(storagesvcURL, nil)
-		return ssClient.GetUrl(archiveID), nil
-	case "s3":
-		storageBucket := resp.Header.Get("X-FISSION-BUCKET")
-		s3url := fmt.Sprintf("https://%s.s3.amazonaws.com/%s", storageBucket, archiveID)
-		return s3url, nil
-	}
-	return "", nil
-}
 func GetContents(filePath string) ([]byte, error) {
 	code, err := os.ReadFile(filePath)
 	if err != nil {
