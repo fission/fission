@@ -54,8 +54,9 @@ type podRelabelPatch struct {
 }
 
 type podRelabelMetadata struct {
-	Annotations map[string]string `json:"annotations"`
-	Labels      map[string]string `json:"labels"`
+	ResourceVersion string            `json:"resourceVersion"`
+	Annotations     map[string]string `json:"annotations"`
+	Labels          map[string]string `json:"labels"`
 }
 
 // choosePod picks a ready pod from the pool and relabels it, waiting if necessary.
@@ -146,15 +147,16 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 		otelUtils.SpanTrackEvent(ctx, "foundPod", otelUtils.GetAttributesForPod(chosenPod)...)
 
 		if gp.environment.Spec.AllowedFunctionsPerContainer != fv1.AllowedFunctionsPerContainerInfinite {
-			// Relabel.  If the pod already got picked and
-			// modified, this should fail; in that case just
-			// retry.
+			// A second executor or a requeued key can still see managed=true
+			// after another caller has claimed this pod. Require the exact
+			// observed version so a stale patch cannot take ownership.
 			// Append executor instance id to pod annotations to
 			// indicate this pod is managed by this executor.
 			annotations := gp.getDeployAnnotations(gp.environment)
 			patch := podRelabelPatch{Metadata: podRelabelMetadata{
-				Annotations: annotations,
-				Labels:      newLabels,
+				ResourceVersion: chosenPod.ResourceVersion,
+				Annotations:     annotations,
+				Labels:          newLabels,
 			}}
 			// Stays on encoding/json (v1): this is a StrategicMergePatch,
 			// where a nil map marshals as null (= delete the field) under v1

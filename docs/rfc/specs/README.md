@@ -14,6 +14,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
+| `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
 | `poolenv.tla` | Consistent environment reads during specialization and deployment updates | Pool manager |
 | `pooladopt.tla` | Restart adoption, pool ownership and concurrent specialization | Pool manager |
@@ -140,6 +141,8 @@ are **expected to fail** — each documents why a guard exists:
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
+- `poolclaim-double.cfg` lets two readers claim one warm pod and violates `C1SingleClaim`.
+- `poolclaim-stale.cfg` lets a stale patch claim a replacement pod and violates `C2SameIncarnation`.
 - `readyqueue-blocking.cfg` waits for a pod after cancellation and violates `Q1Cancelable`.
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
