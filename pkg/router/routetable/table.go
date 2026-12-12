@@ -61,7 +61,7 @@ func (r *HandlerRef) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 // RouteSpec is one HTTPTrigger's derived route: identity + change-detection
 // fields, the match shape, and the swappable handler. Shape equality drives
-// the materializer; (TriggerGen, FnUIDs, FnGens, AliasGens, StickyGen) equality
+// the materializer; (TriggerGen, FnUIDs, FnGens, AliasUID, AliasGens, StickyGen) equality
 // drives handler swaps.
 type RouteSpec struct {
 	// Identity / change detection. Generations (not ResourceVersions) on
@@ -115,6 +115,7 @@ type RouteSpec struct {
 	// Symmetric with the internal `:<alias>` route, whose
 	// aliasRouteGeneration folds alias.Generation for exactly this reason.
 	AliasGens map[string]int64
+	AliasUID  types.UID
 
 	// StickyGen is the Generation of the resolution's sticky-config source
 	// function (resolveResult.stickySource; 0 when there is none — the
@@ -270,13 +271,14 @@ func (t *Table) ApplyTrigger(spec *RouteSpec, build func() http.Handler) ApplyRe
 	}
 	if old.shapeEqual(spec) {
 		if old.TriggerGen == spec.TriggerGen && maps.Equal(old.FnUIDs, spec.FnUIDs) && maps.Equal(old.FnGens, spec.FnGens) &&
-			maps.Equal(old.AliasGens, spec.AliasGens) && old.StickyGen == spec.StickyGen {
+			old.AliasUID == spec.AliasUID && maps.Equal(old.AliasGens, spec.AliasGens) && old.StickyGen == spec.StickyGen {
 			return NoChange
 		}
 		old.Handler.Swap(build())
 		old.TriggerGen = spec.TriggerGen
 		old.FnUIDs = spec.FnUIDs
 		old.FnGens = spec.FnGens
+		old.AliasUID = spec.AliasUID
 		old.AliasGens = spec.AliasGens
 		old.StickyGen = spec.StickyGen
 		old.Created = spec.Created

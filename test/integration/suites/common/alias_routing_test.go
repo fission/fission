@@ -601,7 +601,7 @@ func TestAliasRollbackWarmth(t *testing.T) {
 func TestAliasStickyStability(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -648,16 +648,32 @@ func TestAliasStickyStability(t *testing.T) {
 		// 0.0018 -- a <0.2% false-negative rate, generous for CI.
 		const nKeys = 60
 		seenVersions := map[string]int{}
+		keys := map[string]string{}
 		for i := 0; i < nKeys; i++ {
 			key := fmt.Sprintf("sticky-distinct-key-%d", i)
 			status, body, err := f.Router(t).Get(ctx, af.RoutePath+"?sid="+key)
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, status)
 			seenVersions[markerFor(body)]++
+			keys[markerFor(body)] = key
 		}
 		t.Logf("%d distinct keys over a 90/10 split: %v", nKeys, seenVersions)
-		assert.Contains(t, seenVersions, "v1", "the 90%% primary must be reachable")
-		assert.Contains(t, seenVersions, "v2", "the 10%% secondary must be reachable for at least one of %d distinct keys", nKeys)
+		require.Contains(t, seenVersions, "v1", "the 90%% primary must be reachable")
+		require.Contains(t, seenVersions, "v2", "the 10%% secondary must be reachable for at least one of %d distinct keys", nKeys)
+
+		// Use two keys that select opposite versions. Both listeners must
+		// switch after changing only the live Function's sticky parameter.
+		internal := utils.UrlForFunctionRef(af.FnName, af.ns.Name, af.AliasName)
+		query := "?sid=" + keys["v1"] + "&next=" + keys["v2"]
+		matches := func(want string) func(int, string) bool {
+			return func(status int, body string) bool { return status == http.StatusOK && markerFor(body) == want }
+		}
+		f.Router(t).GetEventually(t, ctx, internal+query, matches("v1"))
+		patch := []byte(`{"spec":{"state":{"sticky":{"name":"next"}}}}`)
+		_, err := f.FissionClient().CoreV1().Functions(af.ns.Name).Patch(ctx, af.FnName, types.MergePatchType, patch, metav1.PatchOptions{})
+		require.NoError(t, err)
+		f.Router(t).GetEventually(t, ctx, af.RoutePath+query, matches("v2"))
+		f.Router(t).GetEventually(t, ctx, internal+query, matches("v2"))
 	})
 }
 

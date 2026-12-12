@@ -741,3 +741,77 @@ func TestResyncSparesAliasRouteCreatedAfterList(t *testing.T) {
 	assert.Equal(t, 1, drift, "the missed delete is exactly one correction")
 	requireSignal(t, ts)
 }
+
+// A live sticky edit changes neither pinned snapshot. Recreating an alias
+// can also change its split without changing its generation.
+func TestAliasHandlerRefresh(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"sticky", "replacement"} {
+		for _, path := range []string{"event", "resync"} {
+			t.Run(change+"/"+path, func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				fn := incrFn("hello", "default", 1)
+				v1 := incrVersion("hello-v1", "default", "hello", fn.UID, 1, 1)
+				v2 := incrVersion("hello-v2", "default", "hello", fn.UID, 2, 2)
+				alias := incrAlias("prod", "default", "hello", v1.Name, 1)
+				alias.Spec.Weight = new(50)
+				alias.Spec.SecondaryVersion = v2.Name
+				trigger := incrAliasTrigger("t1", "default", 1, "/hello", "hello", "prod")
+				ts, cl := newIncrementalTS(t, fn, v1, v2, alias, trigger)
+				recorder := wireVersionRecordingProxy(t, ts)
+				_, err := ts.resync(ctx, true)
+				require.NoError(t, err)
+				ts.materialize(ctx)
+				drainSignals(ts)
+				internal := internalSpecFor(t, ts, "default", "hello", "prod")
+				public := ts.routeTable.Snapshot()[0].Handler
+				if change == "replacement" {
+					require.NoError(t, cl.Delete(ctx, alias))
+					alias.UID = "new-alias"
+					alias.ResourceVersion = ""
+					alias.Spec.Weight = new(0)
+					require.NoError(t, cl.Create(ctx, alias))
+					if path == "event" {
+						_, err = ts.applyAliasIncremental(ctx, alias)
+					}
+				} else {
+					require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(fn), fn))
+					fn.Generation++
+					fn.Spec.State = &fv1.StateConfig{Sticky: &fv1.StickyConfig{Source: fv1.StickySourceHeader, Name: "X-Key"}}
+					require.NoError(t, cl.Update(ctx, fn))
+					if path == "event" {
+						_, err = ts.applyFunctionIncremental(ctx, fn)
+					}
+				}
+				require.NoError(t, err)
+				if path == "resync" {
+					_, err = ts.resync(ctx, false)
+					require.NoError(t, err)
+				}
+				after := internalSpecFor(t, ts, "default", "hello", "prod")
+				assert.Same(t, internal.Handler, after.Handler)
+				assert.NotEqual(t, internal.Revision, after.Revision)
+				for _, handler := range []*routetable.HandlerRef{internal.Handler, public} {
+					for range 32 {
+						req := httptest.NewRequest(http.MethodGet, "/hello", nil)
+						req.Header.Set("X-Key", "abc")
+						rr := httptest.NewRecorder()
+						handler.ServeHTTP(rr, req)
+						require.Equal(t, http.StatusOK, rr.Code)
+					}
+					calls := recorder.snapshotAndReset()
+					if change == "replacement" {
+						assert.Equal(t, 32, calls[v2.Name])
+					} else {
+						assert.True(t, calls[v1.Name] == 32 || calls[v2.Name] == 32, "one session must stay on one version, got %v", calls)
+					}
+				}
+				drift, err := ts.resync(ctx, false)
+				require.NoError(t, err)
+				assert.Zero(t, drift)
+				requireNoSignal(t, ts)
+			})
+		}
+	}
+}

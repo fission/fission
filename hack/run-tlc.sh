@@ -117,7 +117,7 @@ for cfg in \
   endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg idlescale.cfg \
   poolhandoff.cfg pooladopt.cfg pooldeployment.cfg poolselector.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
   poollifecycle.cfg funcdispatch.cfg envdispatch.cfg imageadoption.cfg poolownership.cfg versionservice.cfg serviceadoption.cfg executorsweep.cfg \
-  aliasowner.cfg toolqueue.cfg toolalias.cfg routeowner.cfg claimcleanup.cfg podaddress.cfg podpublish.cfg idledrain.cfg servicepublish.cfg poolplacement.cfg podcleanup.cfg poolreap.cfg poolwait.cfg leaderreserve.cfg; do
+  aliasrefresh.cfg aliasowner.cfg toolqueue.cfg toolalias.cfg routeowner.cfg claimcleanup.cfg podaddress.cfg podpublish.cfg idledrain.cfg servicepublish.cfg poolplacement.cfg podcleanup.cfg poolreap.cfg poolwait.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
@@ -193,6 +193,10 @@ for pair in \
   "readyqueue-cancel:Q2Reachable" \
   "readyqueue-batch:Q2Reachable" \
   "readyqueue-extra:Q3Exclusive" \
+  "aliasrefresh-cascade:StickyCurrent" \
+  "aliasrefresh-sticky:StickyCurrent" \
+  "aliasrefresh-internal:SplitCurrent" \
+  "aliasrefresh-public:PublicCurrent" \
   "aliasowner-name:Owned" \
   "aliasowner-digest:Owned" \
   "aliasowner-watch:Owned" \

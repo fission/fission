@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
 | `aliasowner.tla` | Alias resolution across Function replacement | RFC-0025 |
 | `toolqueue.tla` | MCP Function and alias event ordering | RFC-0025 |
 | `toolalias.tla` | MCP tool withdrawal and alias fallback | RFC-0025 |
@@ -146,6 +147,16 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Refreshing alias handlers
+
+`aliasrefresh` keeps both version snapshots fixed.
+It varies the live Function's sticky key and the UID of an alias whose replacement changes the traffic split.
+Both listeners must use the current settings after event processing or a full resync.
+The model assumes successful cache reads and one settled change.
+It excludes overlapping reconciles, hash collisions, and request scheduling.
+`TestAliasHandlerRefresh` exercises both update paths.
+`TestAliasStickyStability` switches the live query parameter on a cluster with two keys that select different versions.
 
 ## Version ownership during alias resolution
 
@@ -563,6 +574,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `aliasrefresh-cascade.cfg` omits the internal alias update on a Function event and violates `StickyCurrent`.
+- `aliasrefresh-sticky.cfg` ignores the live generation and violates `StickyCurrent`.
+- `aliasrefresh-internal.cfg` ignores alias replacement on the internal listener and violates `SplitCurrent`.
+- `aliasrefresh-public.cfg` ignores alias replacement on the public listener and violates `PublicCurrent`.
 - `aliasowner-name.cfg` accepts a stale name pin and violates `Owned`.
 - `aliasowner-digest.cfg` selects a higher sequence from the old Function and violates `Owned`.
 - `aliasowner-watch.cfg` misses the owner change and violates `Owned`.

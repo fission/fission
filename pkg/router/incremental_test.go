@@ -35,7 +35,7 @@ import (
 // so materialize() has swap targets.
 func newIncrementalTS(t testing.TB, objs ...client.Object) (*HTTPTriggerSet, client.Client) {
 	t.Helper()
-	cl := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objs...).Build()
+	cl := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithIndex(&fv1.FunctionAlias{}, aliasFunctionIndex, aliasFunctionNames).WithObjects(objs...).Build()
 	return newIncrementalTSWithClient(t, cl), cl
 }
 

@@ -759,6 +759,11 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		return fmt.Errorf("error building route providers: %w", err)
 	}
 
+	// Limit Function updates to the aliases that use their sticky settings.
+	if err := crMgr.GetFieldIndexer().IndexField(ctx, &fv1.FunctionAlias{}, aliasFunctionIndex, aliasFunctionNames); err != nil {
+		return fmt.Errorf("indexing aliases by Function: %w", err)
+	}
+
 	// Register the trigger + function reconcilers. Each signals a debounced mux
 	// rebuild; GenerationChangedPredicate drops status-only writes so the
 	// router's own HTTPTrigger condition writes don't loop.
