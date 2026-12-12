@@ -897,38 +897,42 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// The public/internal listeners run on an internal GroupManager, hosted by a
 	// single Manager runnable.
 	err = crMgr.Add(runnableFunc(func(rctx context.Context) error {
-		gm := &errgroup.Group{}
-		tracer := otel.Tracer("router")
-		rctx, span := tracer.Start(rctx, "router/serve")
-		defer span.End()
-		if err := serve(rctx, logger, gm, opts, triggers); err != nil {
-			return err
-		}
-		// Kick the initial mux build once the cache has synced, so router-owned
-		// routes (healthz/version/auth) are installed even with zero triggers.
-		// The reconcilers also fire for every existing object; the debouncer
-		// coalesces these into a single rebuild.
-		if crMgr.GetCache().WaitForCacheSync(rctx) {
-			// Initial table population; idempotent against the reconciler
-			// replay that is happening concurrently. The explicit signal
-			// covers the zero-object install (router-owned routes must
-			// still materialize) and the resync loop is the drift guard.
-			if _, err := triggers.resync(rctx, true); err != nil {
-				logger.Error(err, "initial route table resync failed; reconciler replay will converge the table")
-			}
-			triggers.signalMaterialize()
-			gm.Go(func() error {
-				triggers.resyncLoop(rctx)
-				return nil
-			})
-		}
-		<-rctx.Done()
-		_ = gm.Wait()
-		return nil
+		return runListeners(rctx, logger, opts, triggers, crMgr.GetCache().WaitForCacheSync)
 	}))
 	if err != nil {
 		return fmt.Errorf("unable to add router runnable: %w", err)
 	}
 
 	return crMgr.Start(ctx)
+}
+
+func runListeners(rctx context.Context, logger logr.Logger, opts Options, triggers *HTTPTriggerSet, waitForSync func(context.Context) bool) error {
+	// A failed listener must interrupt cache sync and drain its sibling.
+	gm, rctx := errgroup.WithContext(rctx)
+	tracer := otel.Tracer("router")
+	rctx, span := tracer.Start(rctx, "router/serve")
+	defer span.End()
+	if err := serve(rctx, logger, gm, opts, triggers); err != nil {
+		return err
+	}
+	// Kick the initial mux build once the cache has synced, so router-owned
+	// routes (healthz/version/auth) are installed even with zero triggers.
+	// The reconcilers also fire for every existing object; the debouncer
+	// coalesces these into a single rebuild.
+	if waitForSync(rctx) {
+		// Initial table population; idempotent against the reconciler
+		// replay that is happening concurrently. The explicit signal
+		// covers the zero-object install (router-owned routes must
+		// still materialize) and the resync loop is the drift guard.
+		if _, err := triggers.resync(rctx, true); err != nil {
+			logger.Error(err, "initial route table resync failed; reconciler replay will converge the table")
+		}
+		triggers.signalMaterialize()
+		gm.Go(func() error {
+			triggers.resyncLoop(rctx)
+			return nil
+		})
+	}
+	<-rctx.Done()
+	return gm.Wait()
 }

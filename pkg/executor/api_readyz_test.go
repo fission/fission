@@ -5,9 +5,12 @@
 package executor
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -44,4 +47,16 @@ func TestRunnableLeaderElection(t *testing.T) {
 		"controllers must run on the leader only")
 	assert.False(t, (&executorAPIServer{}).NeedLeaderElection(),
 		"the API server must run on every replica so /readyz answers everywhere")
+}
+
+func TestExecutorListenerFailure(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		server := executorAPIServer{api: &Executor{}, port: 65536}
+		err := server.Start(ctx)
+		assert.NoError(t, ctx.Err())
+		assert.ErrorContains(t, err, "executor listener :65536")
+	})
 }

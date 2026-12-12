@@ -222,10 +222,9 @@ type executorAPIServer struct {
 func (a *executorAPIServer) NeedLeaderElection() bool { return false }
 
 func (a *executorAPIServer) Start(ctx context.Context) error {
-	gm := &errgroup.Group{}
+	gm, ctx := errgroup.WithContext(ctx)
 	a.api.Serve(ctx, gm, a.port, a.listener)
-	_ = gm.Wait()
-	return nil
+	return gm.Wait()
 }
 
 // adoptCleanupMaxWait caps how long startup readiness waits for the adopt +

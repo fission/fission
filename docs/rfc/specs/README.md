@@ -161,6 +161,7 @@ On startup failure the dispatcher cancels the worker before waiting for it.
 If the worker fails first, the dispatcher must wake and report failure to Kubernetes.
 `TestBundleLifecycle` checks services that block in their entry point and services that return after startup.
 `TestServeListenerFailure` checks the worker error path for a required HTTP listener.
+`TestRouterListenerFailure` and `TestExecutorListenerFailure` check propagation through the controller manager runnables.
 Metrics and profiling listeners are optional and their failures do not cancel the service.
 The model assumes a cooperative worker and one failure or signal at a time.
 It excludes errors that a subsystem logs without returning.
