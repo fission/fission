@@ -16,6 +16,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/executortype"
@@ -28,8 +29,9 @@ type fakeHandler struct {
 	requeue   time.Duration
 	reconcErr error
 
-	reconciled [][2]string // {oldImage, newImage}; oldImage == "" means old was nil
-	cleaned    []string
+	reconciled  [][2]string // {oldImage, newImage}; oldImage == "" means old was nil
+	cleaned     []string
+	cleanedUIDs []types.UID
 }
 
 func (f *fakeHandler) ReconcileEnvironment(_ context.Context, old, env *fv1.Environment) (time.Duration, error) {
@@ -43,6 +45,7 @@ func (f *fakeHandler) ReconcileEnvironment(_ context.Context, old, env *fv1.Envi
 
 func (f *fakeHandler) CleanupEnvironment(_ context.Context, env *fv1.Environment) {
 	f.cleaned = append(f.cleaned, env.Name)
+	f.cleanedUIDs = append(f.cleanedUIDs, env.UID)
 }
 
 func crClient(objs ...client.Object) client.Client {
@@ -139,7 +142,7 @@ func TestEnvironmentReconcilerDispatch(t *testing.T) {
 		assert.NotZero(t, res.RequeueAfter, "should requeue to retry with fresh cache")
 		assert.Empty(t, h.cleaned, "cleanup must NOT fire when env still exists in API server")
 		cached, _ := r.lastSeen.Load(key)
-		assert.NotNil(t, cached, "lastSeen should be refreshed from API server")
+		assert.NotNil(t, cached, "the last successful dispatch must survive a cache miss")
 	})
 }
 
@@ -181,4 +184,64 @@ func TestCollectHandlers(t *testing.T) {
 		}
 		assert.Empty(t, collectHandlers(types))
 	})
+}
+
+func TestEnvironmentReadFailure(t *testing.T) {
+	t.Parallel()
+	old := envWithImage("env", "img:1")
+	key := client.ObjectKeyFromObject(old)
+	h := &fakeHandler{}
+	reader := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return assert.AnError
+		},
+	}).Build()
+	r := &environmentReconciler{client: crClient(), apiReader: reader, handlers: []executortype.EnvReconciler{h}}
+	r.lastSeen.Store(key, old)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	assert.ErrorIs(t, err, assert.AnError)
+	assert.Empty(t, h.cleaned)
+	saved, ok := r.lastSeen.Load(key)
+	require.True(t, ok)
+	assert.Same(t, old, saved)
+}
+
+func TestEnvironmentReplacement(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"update after cache miss", "replace after cache miss", "replace directly"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			old, next := envWithImage("env", "img:1"), envWithImage("env", "img:2")
+			if scenario != "update after cache miss" {
+				next.UID = "e2"
+			}
+			key := client.ObjectKeyFromObject(old)
+			req := ctrl.Request{NamespacedName: key}
+			h := &fakeHandler{}
+			r := &environmentReconciler{client: crClient(), apiReader: crClient(next), handlers: []executortype.EnvReconciler{h}}
+			r.lastSeen.Store(key, old)
+			if scenario != "replace directly" {
+				res, err := r.Reconcile(t.Context(), req)
+				require.NoError(t, err)
+				assert.Positive(t, res.RequeueAfter)
+				assert.Empty(t, h.cleaned)
+			}
+			r.client = crClient(next)
+			h.reconcErr = assert.AnError
+			_, err := r.Reconcile(t.Context(), req)
+			require.ErrorIs(t, err, assert.AnError)
+			assert.Empty(t, h.cleaned)
+			h.reconcErr = nil
+			for range 2 {
+				_, err = r.Reconcile(t.Context(), req)
+				require.NoError(t, err)
+			}
+			assert.Equal(t, [][2]string{{"img:1", "img:2"}, {"img:1", "img:2"}, {"img:2", "img:2"}}, h.reconciled)
+			if old.UID == next.UID {
+				assert.Empty(t, h.cleanedUIDs)
+			} else {
+				assert.Equal(t, []types.UID{old.UID}, h.cleanedUIDs)
+			}
+		})
+	}
 }

@@ -13,6 +13,7 @@ package envreconciler
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -49,14 +50,16 @@ func (r *environmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			// the readyPodQueue), verify against the API server — a stale cache
 			// (e.g. watch reconnect on k8s 1.36 ConsistentListFromCache) can
 			// transiently return NotFound for an object that still exists.
-			liveEnv := &fv1.Environment{}
-			if apiErr := r.apiReader.Get(ctx, req.NamespacedName, liveEnv); apiErr == nil {
-				// Environment still exists — cache is stale. Re-store lastSeen
-				// and requeue so a future reconcile sees the cached version.
-				r.lastSeen.Store(req.NamespacedName, liveEnv.DeepCopy())
-				r.logger.V(1).Info("environment IsNotFound from cache but exists in API server, skipping cleanup",
+			apiErr := r.apiReader.Get(ctx, req.NamespacedName, &fv1.Environment{})
+			if apiErr == nil {
+				// Verification is not a successful dispatch. Keep the previous
+				// image and UID so the next cache hit can reconcile the change.
+				r.logger.V(1).Info("environment still exists, retrying after cache miss",
 					"namespace", req.Namespace, "name", req.Name)
 				return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			}
+			if !apierrors.IsNotFound(apiErr) {
+				return ctrl.Result{}, fmt.Errorf("verify environment deletion %s: %w", req.NamespacedName, apiErr)
 			}
 			if old, ok := r.lastSeen.LoadAndDelete(req.NamespacedName); ok {
 				for _, h := range r.handlers {
@@ -86,6 +89,14 @@ func (r *environmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 		if d > requeueAfter {
 			requeueAfter = d
+		}
+	}
+	// The queue can coalesce a delete and recreate. Handlers still need
+	// the old image for the diff above. Only retire the previous UID
+	// once every handler has accepted the replacement.
+	if old != nil && old.UID != env.UID {
+		for _, h := range r.handlers {
+			h.CleanupEnvironment(ctx, old)
 		}
 	}
 	r.lastSeen.Store(req.NamespacedName, env.DeepCopy())

@@ -22,6 +22,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
+| `envdispatch.tla` | Environment cache misses, update retries and name reuse | Executor |
 | `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
@@ -48,6 +49,16 @@ The model covers completed claims and a concurrent cold start.
 It excludes a crash between the Kubernetes patch and local publication,
 shared service addresses and requests that started on the previous executor.
 `TestD1ClaimedPodsReachable` exercises the real adoption path against a fake Kubernetes client.
+
+## Environment reconciliation
+
+The `envdispatch` model follows one name across a runtime image update, deletion and recreation.
+The dispatcher keeps the last successfully processed Environment for the next image comparison.
+A cache miss requires a confirmed API deletion before cleanup.
+If the queue combines a deletion and creation, a successful dispatch retires the old UID.
+The model treats each handler pass as one result.
+It checks delivery of cleanup notifications and excludes partial handler effects and Kubernetes deletion failures.
+See `TestEnvironmentReadFailure` and `TestEnvironmentReplacement`.
 
 ## Idle image pools after restart
 
@@ -307,6 +318,10 @@ are **expected to fail** — each documents why a guard exists:
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
+- `envdispatch-error.cfg` treats an API error as deletion and violates `ConfirmedDelete`.
+- `envdispatch-miss.cfg` overwrites the previous image during verification and violates `NoLostImage`.
+- `envdispatch-replace.cfg` forgets to retire the previous UID and violates `NoOrphan`.
+- `envdispatch-failure.cfg` saves an unsuccessful update and violates `LastSuccess`.
 - `imageadoption-orphan.cfg` discards an idle Deployment after a failed delete and violates `ReclaimIdle`.
 - `imageadoption-lost.cfg` omits registration after restart and violates `ReclaimIdle`.
 - `imageadoption-attached.cfg` ignores the first request and violates `KeepAttached`.

@@ -7,6 +7,7 @@ on:
     paths:
       - 'docs/rfc/specs/**'
       - 'pkg/executor/api.go'
+      - 'pkg/executor/envreconciler/**'
       - 'pkg/executor/executor.go'
       - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/executor/fscache/**'
@@ -22,6 +23,7 @@ on:
     paths:
       - 'docs/rfc/specs/**'
       - 'pkg/executor/api.go'
+      - 'pkg/executor/envreconciler/**'
       - 'pkg/executor/executor.go'
       - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/executor/fscache/**'
