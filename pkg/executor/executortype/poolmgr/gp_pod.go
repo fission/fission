@@ -68,6 +68,17 @@ type podRelabelMetadata struct {
 	Labels          map[string]string `json:"labels"`
 }
 
+// The queue stores names. A pod can be replaced or relabeled between
+// enqueue and the cache read, before the patch version check can help.
+func (gp poolSnapshot) ownsWarmPod(pod *apiv1.Pod) bool {
+	hash, hasHash := pod.Labels[fv1.POOL_OCI_IMAGE_HASH]
+	return pod.Namespace == gp.fnNamespace &&
+		pod.Labels[fv1.EXECUTOR_TYPE] == string(fv1.ExecutorTypePoolmgr) &&
+		pod.Labels[fv1.ENVIRONMENT_UID] == string(gp.environment.UID) &&
+		pod.Labels["managed"] == "true" &&
+		hash == gp.ociImageHash && hasHash == (gp.ociImageHash != "")
+}
+
 // choosePod picks a ready pod from the pool and relabels it, waiting if necessary.
 // returns the key and pod API object.
 func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]string) (string, *apiv1.Pod, error) {
@@ -112,12 +123,8 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			gp.readyPodQueue.Done(key)
 			continue
 		}
-		// The Manager cache holds both warm (managed=true) and specialized
-		// (managed=false) poolmgr pods; the old per-pool lister only held warm ones.
-		// Skip any pod that has already been specialized so we never re-specialize
-		// another function's pod.
-		if pod.Labels["managed"] != "true" {
-			logger.V(1).Info("pod already specialized; skipping", "key", key)
+		if !gp.ownsWarmPod(pod) {
+			logger.V(1).Info("pod no longer belongs to this warm pool", "key", key)
 			gp.readyPodQueue.Done(key)
 			continue
 		}

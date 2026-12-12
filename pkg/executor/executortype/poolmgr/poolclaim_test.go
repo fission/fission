@@ -18,28 +18,55 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
 
 func TestPoolClaim(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"C1SingleClaim", "C2SameIncarnation"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, tc := range []struct{ scenario, hash string }{
+		{"C1SingleClaim", ""},
+		{"C2SameIncarnation", ""},
+		{"wrong environment", "image"},
+		{"wrong image", "image"},
+		{"image in plain queue", ""},
+		{"plain in image queue", "image"},
+		{"empty hash in plain queue", ""},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
 			t.Parallel()
-			warm := &apiv1.Pod{
-				Name: "warm", Namespace: "default", UID: "first", ResourceVersion: "1",
-				Labels: map[string]string{"managed": "true"},
-				Status: apiv1.PodStatus{Phase: apiv1.PodRunning, PodIP: "10.0.0.1",
-					ContainerStatuses: []apiv1.ContainerStatus{{Ready: true}}},
+			env := newTestEnv()
+			env.UID = "env"
+			warm := warmPod("warm", string(env.UID), apiv1.PodRunning, "true")
+			warm.UID, warm.ResourceVersion = "first", "1"
+			warm.Status.PodIP = "10.0.0.1"
+			warm.Status.ContainerStatuses = []apiv1.ContainerStatus{{Ready: true}}
+			if tc.hash != "" {
+				warm.Labels[fv1.POOL_OCI_IMAGE_HASH] = tc.hash
 			}
 			fallback := warm.DeepCopy()
 			fallback.Name, fallback.UID, fallback.ResourceVersion = "fallback", "other", "3"
 			current := warm.DeepCopy()
-			current.ResourceVersion = "2"
-			if scenario == "C1SingleClaim" {
+			switch tc.scenario {
+			case "C1SingleClaim":
+				current.ResourceVersion = "2"
 				current.Labels["managed"] = "false"
 				current.Labels["owner"] = "another"
-			} else {
+			case "C2SameIncarnation":
+				current.ResourceVersion = "2"
 				current.UID = "replacement"
+			case "wrong environment":
+				warm.Labels[fv1.ENVIRONMENT_UID] = "another"
+				current = warm.DeepCopy()
+			case "wrong image", "image in plain queue":
+				warm.Labels[fv1.POOL_OCI_IMAGE_HASH] = "another"
+				current = warm.DeepCopy()
+			case "empty hash in plain queue":
+				warm.Labels[fv1.POOL_OCI_IMAGE_HASH] = ""
+				current = warm.DeepCopy()
+			case "plain in image queue":
+				delete(warm.Labels, fv1.POOL_OCI_IMAGE_HASH)
+				current = warm.DeepCopy()
 			}
 			client := k8sfake.NewSimpleClientset(current, fallback)
 			// The fake patch tracker lacks the API server's version check.
@@ -58,7 +85,7 @@ func TestPoolClaim(t *testing.T) {
 			defer q.ShutDown()
 			q.AddAfter("default/warm", 0)
 			q.AddAfter("default/fallback", 0)
-			gp := &GenericPool{logger: logr.Discard(), env: newTestEnv(), kubernetesClient: client,
+			gp := &GenericPool{logger: logr.Discard(), env: env, fnNamespace: warm.Namespace, ociImageHash: tc.hash, kubernetesClient: client,
 				crClient: crClientK8s(warm, fallback), readyPodQueue: q, podReadyTimeout: time.Second}
 			key, chosen, err := gp.snapshot().choosePod(t.Context(), map[string]string{"managed": "false", "owner": "ours"})
 			require.NoError(t, err)

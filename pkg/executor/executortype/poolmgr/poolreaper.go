@@ -147,10 +147,16 @@ func (gpm *GenericPoolManager) handleReapIdlePools(req *request) {
 // (managed=true) belong to the deployment and die with it; specialized pods
 // are serving a function and pin the pool. Cache-backed read.
 func (gpm *GenericPoolManager) poolHasSpecializedPods(ctx context.Context, pool *GenericPool) (bool, error) {
+	// The image hash does not include the Environment UID. Match both
+	// parts of poolKey so a shared package cannot pin an unrelated pool.
+	env := pool.snapshot().environment
 	var podList apiv1.PodList
 	if err := gpm.crClient.List(ctx, &podList,
 		client.InNamespace(pool.fnNamespace),
-		client.MatchingLabels{fv1.POOL_OCI_IMAGE_HASH: pool.ociImageHash}); err != nil {
+		client.MatchingLabels{
+			fv1.ENVIRONMENT_UID:     string(env.UID),
+			fv1.POOL_OCI_IMAGE_HASH: pool.ociImageHash,
+		}); err != nil {
 		return false, err
 	}
 	for i := range podList.Items {

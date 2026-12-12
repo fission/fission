@@ -22,6 +22,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
+| `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
 | `podcleanup.tla` | Delayed deletion of specialized pods | Pool manager |
@@ -46,6 +47,18 @@ The model covers completed claims and a concurrent cold start.
 It excludes a crash between the Kubernetes patch and local publication,
 shared service addresses and requests that started on the previous executor.
 `TestD1ClaimedPodsReachable` exercises the real adoption path against a fake Kubernetes client.
+
+## Shared OCI images
+
+The `poolownership` model checks four pools in one namespace.
+Two Environments use the same image.
+A queued name can point to another pool by the time a worker reads the pod.
+Only the current pool may claim it.
+A specialized pod keeps only its own image pool alive during an idle scan.
+A failed list preserves all candidates.
+The model assumes one visible pod, a consistent scan and expired idle windows.
+It excludes informer lag during a scan and concurrent claims after the read.
+See `poolclaim` for the patch version check and `TestPoolClaim` and `TestReapSharedImage` for the Go tests.
 
 ## Specialized pod cleanup
 
@@ -281,6 +294,10 @@ are **expected to fail** — each documents why a guard exists:
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
+- `poolownership-queue.cfg` trusts a stale queue entry and violates `ClaimOwnPool`.
+- `poolownership-env.cfg` ignores the Environment UID and violates `ReapUnused`.
+- `poolownership-image.cfg` ignores the image hash and violates `ReapUnused`.
+- `poolownership-error.cfg` treats a failed list as empty and violates `KeepUncertain`.
 - `poolclaim-double.cfg` lets two readers claim one warm pod and violates `C1SingleClaim`.
 - `poolclaim-stale.cfg` lets a stale patch claim a replacement pod and violates `C2SameIncarnation`.
 - `readyqueue-blocking.cfg` waits for a pod after cancellation and violates `Q1Cancelable`.

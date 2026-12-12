@@ -116,7 +116,7 @@ for cfg in \
   eventlogsub.cfg quota.cfg aliasgc.cfg \
   endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg idlescale.cfg \
   poolhandoff.cfg pooladopt.cfg pooldeployment.cfg poolselector.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
-  podcleanup.cfg poolreap.cfg poolwait.cfg leaderreserve.cfg; do
+  poolownership.cfg podcleanup.cfg poolreap.cfg poolwait.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
@@ -159,6 +159,10 @@ for pair in \
   "endpointreplay-stale:I2SliceOwner" \
   "poolhandoff-extra:P1PodCapacity" \
   "poolhandoff-block:P2CancelableSend" \
+  "poolownership-queue:ClaimOwnPool" \
+  "poolownership-env:ReapUnused" \
+  "poolownership-image:ReapUnused" \
+  "poolownership-error:KeepUncertain" \
   "poolclaim-double:C1SingleClaim" \
   "poolclaim-stale:C2SameIncarnation" \
   "readyqueue-blocking:Q1Cancelable" \

@@ -85,10 +85,30 @@ func poolPod(name, imageHash, managed string, phase corev1.PodPhase) *corev1.Pod
 		Namespace: metav1.NamespaceDefault,
 		Labels: map[string]string{
 			fv1.POOL_OCI_IMAGE_HASH: imageHash,
+			fv1.ENVIRONMENT_UID:     "env-uid-env",
+			fv1.EXECUTOR_TYPE:       string(fv1.ExecutorTypePoolmgr),
 			"managed":               managed,
 		},
 		Status: corev1.PodStatus{Phase: phase},
 	}
+}
+
+func TestReapSharedImage(t *testing.T) {
+	t.Parallel()
+	hash := ociPoolHash(&ociPoolSpec{archive: &fv1.OCIArchive{Image: "reg.example/pkg:v1"}})
+	pod := poolPod("specialized", hash, "false", corev1.PodRunning)
+	gpm := newReaperGpm(t, pod)
+	busy := addTestPool(t, gpm, "env", hash, time.Hour)
+	idle := addTestPool(t, gpm, "other", hash, time.Hour)
+	gpm.handleReapIdlePools(&request{ctx: t.Context()})
+
+	require.Contains(t, gpm.pools, busy)
+	_, present := gpm.pools[idle]
+	assert.False(t, present, "a different environment uses the same image")
+	deployments, err := gpm.kubernetesClient.AppsV1().Deployments(pod.Namespace).List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, deployments.Items, 1)
+	assert.Equal(t, gpm.pools[busy].deployment.Name, deployments.Items[0].Name)
 }
 
 // TestReapIdlePoolsDecisionTable pins the reap-eligibility contract.
