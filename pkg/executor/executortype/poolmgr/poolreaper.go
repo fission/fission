@@ -10,7 +10,11 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -84,6 +88,7 @@ func (gpm *GenericPoolManager) reapIdlePoolsLoop(ctx context.Context) {
 
 // handleReapIdlePools runs one reap pass. Runs on the actor goroutine.
 func (gpm *GenericPoolManager) handleReapIdlePools(req *request) {
+	gpm.reapUnattachedImages(req.ctx)
 	for key, pool := range gpm.pools {
 		if pool == nil || pool.ociImageHash == "" {
 			// Generic env pools are never reaped.
@@ -96,14 +101,12 @@ func (gpm *GenericPoolManager) handleReapIdlePools(req *request) {
 		// GET_POOL time. With window == timeout the reaper could destroy a
 		// pool at the finish line of its first cold start. choosePod also
 		// re-touches the clock when it claims a pod (belt and braces).
-		window := gpm.ociPoolIdleReapTime
-		if minWindow := pool.podReadyTimeout + time.Minute; window < minWindow {
-			window = minWindow
-		}
+		window := max(gpm.ociPoolIdleReapTime, pool.podReadyTimeout+time.Minute)
 		if time.Unix(0, pool.lastActive.Load()).After(time.Now().Add(-window)) {
 			continue
 		}
-		busy, err := gpm.poolHasSpecializedPods(req.ctx, pool)
+		env := pool.snapshot().environment
+		busy, err := gpm.poolHasSpecializedPods(req.ctx, pool.fnNamespace, env.UID, pool.ociImageHash)
 		if err != nil {
 			// Fail safe: never reap on uncertainty; the next pass retries.
 			gpm.logger.Error(err, "skipping idle pool reap; could not list its pods",
@@ -113,7 +116,6 @@ func (gpm *GenericPoolManager) handleReapIdlePools(req *request) {
 		if busy {
 			continue
 		}
-		env := pool.snapshot().environment
 		gpm.logger.Info("reaping idle per-image pool",
 			"poolKey", key,
 			"environment", env.Name,
@@ -146,16 +148,15 @@ func (gpm *GenericPoolManager) handleReapIdlePools(req *request) {
 // been specialized (relabeled managed!=true at specialize time). Warm pods
 // (managed=true) belong to the deployment and die with it; specialized pods
 // are serving a function and pin the pool. Cache-backed read.
-func (gpm *GenericPoolManager) poolHasSpecializedPods(ctx context.Context, pool *GenericPool) (bool, error) {
+func (gpm *GenericPoolManager) poolHasSpecializedPods(ctx context.Context, namespace string, envUID types.UID, imageHash string) (bool, error) {
 	// The image hash does not include the Environment UID. Match both
 	// parts of poolKey so a shared package cannot pin an unrelated pool.
-	env := pool.snapshot().environment
 	var podList apiv1.PodList
 	if err := gpm.crClient.List(ctx, &podList,
-		client.InNamespace(pool.fnNamespace),
+		client.InNamespace(namespace),
 		client.MatchingLabels{
-			fv1.ENVIRONMENT_UID:     string(env.UID),
-			fv1.POOL_OCI_IMAGE_HASH: pool.ociImageHash,
+			fv1.ENVIRONMENT_UID:     string(envUID),
+			fv1.POOL_OCI_IMAGE_HASH: imageHash,
 		}); err != nil {
 		return false, err
 	}
@@ -170,4 +171,95 @@ func (gpm *GenericPoolManager) poolHasSpecializedPods(ctx context.Context, pool 
 		return true, nil
 	}
 	return false, nil
+}
+
+// imageDeployment is enough to reap an idle image pool without starting
+// its queue or reconstructing an OCI package from a Deployment template.
+type imageDeployment struct {
+	name, namespace, hash string
+	uid, envUID           types.UID
+	since                 time.Time
+}
+
+func imageDeploymentFrom(d *appsv1.Deployment) imageDeployment {
+	return imageDeployment{
+		name: d.Name, namespace: d.Namespace, uid: d.UID,
+		envUID: types.UID(d.Labels[fv1.ENVIRONMENT_UID]),
+		hash:   d.Labels[fv1.POOL_OCI_IMAGE_HASH], since: time.Now(),
+	}
+}
+
+// The first request can reach the actor before the adoption patch returns.
+// In the other order handleGetPool removes the record on attachment.
+func (gpm *GenericPoolManager) trackImageDeployment(image imageDeployment) {
+	if pool := gpm.pools[poolKey(image.envUID, image.hash)]; pool != nil {
+		pool.lock.Lock()
+		attached := pool.deployment.UID == image.uid
+		pool.lock.Unlock()
+		if attached {
+			return
+		}
+	}
+	if gpm.unattachedImages == nil {
+		gpm.unattachedImages = make(map[types.UID]imageDeployment)
+	}
+	gpm.unattachedImages[image.uid] = image
+}
+
+func (gpm *GenericPoolManager) reapUnattachedImages(ctx context.Context) {
+	if len(gpm.unattachedImages) == 0 {
+		return
+	}
+	// Bound the whole pass while the actor is unavailable to cold starts.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cutoff := time.Now().Add(-max(gpm.ociPoolIdleReapTime, gpm.podReadyTimeout+time.Minute))
+	for uid, image := range gpm.unattachedImages {
+		if ctx.Err() != nil {
+			return
+		}
+		if image.since.After(cutoff) {
+			continue
+		}
+		busy, err := gpm.poolHasSpecializedPods(ctx, image.namespace, image.envUID, image.hash)
+		if err != nil {
+			gpm.logger.Error(err, "cannot list adopted image pool pods", "deployment", image.name)
+			continue
+		}
+		if busy {
+			continue
+		}
+		deleted, err := gpm.deleteUnattachedImage(ctx, image)
+		if err != nil {
+			gpm.logger.Error(err, "retrying adopted image pool cleanup on next scan", "deployment", image.name)
+			metrics.RecordOCIPoolReapFailure(ctx)
+			continue
+		}
+		delete(gpm.unattachedImages, uid)
+		if deleted {
+			metrics.RecordOCIPoolReaped(ctx)
+		}
+	}
+}
+
+// Another executor may have taken ownership without changing the UID.
+// Read the current owner and bind deletion to that exact revision.
+func (gpm *GenericPoolManager) deleteUnattachedImage(ctx context.Context, image imageDeployment) (bool, error) {
+	deployments := gpm.kubernetesClient.AppsV1().Deployments(image.namespace)
+	d, err := deployments.Get(ctx, image.name, metav1.GetOptions{})
+	if err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if d.UID != image.uid || d.DeletionTimestamp != nil ||
+		d.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != gpm.instanceID ||
+		d.Labels[fv1.ENVIRONMENT_UID] != string(image.envUID) || d.Labels[fv1.POOL_OCI_IMAGE_HASH] != image.hash {
+		return false, nil
+	}
+	err = deployments.Delete(ctx, image.name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion},
+	})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
 }

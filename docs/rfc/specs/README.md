@@ -22,6 +22,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
+| `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
@@ -47,6 +48,16 @@ The model covers completed claims and a concurrent cold start.
 It excludes a crash between the Kubernetes patch and local publication,
 shared service addresses and requests that started on the previous executor.
 `TestD1ClaimedPodsReachable` exercises the real adoption path against a fake Kubernetes client.
+
+## Idle image pools after restart
+
+The `imageadoption` model starts after an executor adopts one OCI Deployment.
+The first request can attach it to a live pool before or after registration for cleanup.
+The pool manager serializes attachment and idle scans.
+A concurrent writer can still replace the Deployment or change its owner during a scan.
+The model checks ownership and the outcome of a completed scan with at most one transient failure.
+It assumes a successful pod list and excludes API outages, missed ticks and pod cache lag.
+See `TestImageDeploymentAdoption` and `TestPoolDeploymentTerminating`.
 
 ## Shared OCI images
 
@@ -294,6 +305,10 @@ are **expected to fail** — each documents why a guard exists:
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
+- `imageadoption-lost.cfg` omits registration after restart and violates `ReclaimIdle`.
+- `imageadoption-attached.cfg` ignores the first request and violates `KeepAttached`.
+- `imageadoption-blind.cfg` deletes after replacement or ownership change and violates `KeepForeign`.
+- `imageadoption-drop.cfg` abandons cleanup after one failure and violates `ReclaimIdle`.
 - `poolownership-queue.cfg` trusts a stale queue entry and violates `ClaimOwnPool`.
 - `poolownership-env.cfg` ignores the Environment UID and violates `ReapUnused`.
 - `poolownership-image.cfg` ignores the image hash and violates `ReapUnused`.

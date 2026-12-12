@@ -61,6 +61,7 @@ const (
 	CLEANUP_POOL
 	GET_ENV_POOLS
 	REAP_IDLE_POOLS
+	TRACK_IMAGE_POOL
 )
 
 type (
@@ -70,7 +71,10 @@ type (
 		// pools is keyed by poolKey(env UID, image hash): the env UID alone
 		// for plain fetcher-based pools, or env UID + "/" + image hash for
 		// per-image image-volume pools (RFC-0001 Path B).
-		pools            map[string]*GenericPool
+		pools map[string]*GenericPool
+		// The actor tracks adopted Deployments until the first request
+		// supplies the OCI package spec needed to build a GenericPool.
+		unattachedImages map[k8sTypes.UID]imageDeployment
 		kubernetesClient kubernetes.Interface
 		metricsClient    metricsclient.Interface
 		nsResolver       *utils.NamespaceResolver
@@ -154,8 +158,9 @@ type (
 	}
 	request struct {
 		requestType
-		ctx context.Context
-		env *fv1.Environment
+		ctx   context.Context
+		env   *fv1.Environment
+		image *imageDeployment // TRACK_IMAGE_POOL only
 		// oci selects a per-image image-volume pool (RFC-0001 Path B),
 		// including its pod-spec variant (RFC-0012 B-fetcher);
 		// nil selects the env's plain fetcher-based pool.
@@ -677,11 +682,21 @@ func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context,
 		}
 		for i := range deployList.Items {
 			depl := &deployList.Items[i]
+			if depl.DeletionTimestamp != nil || depl.UID == "" || depl.Labels[fv1.ENVIRONMENT_UID] == "" || depl.Labels[fv1.POOL_OCI_IMAGE_HASH] == "" {
+				continue
+			}
 			wg.Go(func() {
-				patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s":"%s"}}}`, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
-				_, err := gpm.kubernetesClient.AppsV1().Deployments(depl.Namespace).Patch(ctx, depl.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
+				// Do not mark a replacement that reused the listed name.
+				patch := fmt.Sprintf(`{"metadata":{"uid":%q,"annotations":{"%s":%q}}}`, depl.UID, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
+				adopted, err := gpm.kubernetesClient.AppsV1().Deployments(depl.Namespace).Patch(ctx, depl.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 				if err != nil {
 					gpm.logger.Error(err, "error adopting per-image pool deployment", "deployment", depl.Name, "ns", depl.Namespace)
+					return
+				}
+				image := imageDeploymentFrom(adopted)
+				select {
+				case gpm.requestChannel <- &request{requestType: TRACK_IMAGE_POOL, image: &image}:
+				case <-ctx.Done():
 				}
 			})
 		}
@@ -909,6 +924,8 @@ func (gpm *GenericPoolManager) service() {
 			gpm.handleCleanupPool(req)
 		case GET_ENV_POOLS:
 			gpm.handleGetEnvPools(req)
+		case TRACK_IMAGE_POOL:
+			gpm.trackImageDeployment(*req.image)
 		case REAP_IDLE_POOLS:
 			gpm.handleReapIdlePools(req)
 		}
@@ -942,6 +959,7 @@ func (gpm *GenericPoolManager) handleGetPool(req *request) {
 			return
 		}
 		gpm.pools[key] = pool
+		delete(gpm.unattachedImages, pool.deployment.UID)
 		// Publish the pool's readyPodQueue so the Pod reconciler can feed it
 		// warm pods. Keyed by pool key, read lock-free from the reconciler.
 		gpm.readyPodQueues.Store(key, pool.readyPodQueue)

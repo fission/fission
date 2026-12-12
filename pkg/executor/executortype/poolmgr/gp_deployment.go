@@ -309,6 +309,11 @@ func (gp *GenericPool) createPoolDeployment(ctx context.Context, env *fv1.Enviro
 	}
 	depl, err := gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Get(ctx, deployment.Name, metav1.GetOptions{})
 	if err == nil {
+		// The idle reaper may have submitted a background deletion. A
+		// terminating Deployment cannot supply a new pool's ready queue.
+		if depl.DeletionTimestamp != nil {
+			return fmt.Errorf("pool deployment %s/%s is terminating", gp.fnNamespace, depl.Name)
+		}
 		if depl.Labels[fv1.ENVIRONMENT_UID] != string(env.UID) || depl.Labels[fv1.POOL_OCI_IMAGE_HASH] != gp.ociImageHash {
 			return fmt.Errorf("deployment %s/%s belongs to another pool", gp.fnNamespace, depl.Name)
 		}
