@@ -23,8 +23,12 @@ import (
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/controller"
@@ -132,7 +136,11 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		reg:    registry,
 		server: server,
 	}
-	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.Function{}, r, "mcp-function", 0, controller.GenerationOrUIDChanged()); err != nil {
+	// Both watches feed one worker. Even different Functions can compete for
+	// a tool name, so registry changes and SDK publication must stay ordered.
+	changes := make(chan event.GenericEvent)
+	sources := []source.TypedSource[reconcile.Request]{source.Channel(changes, &handler.EnqueueRequestForObject{})}
+	if err := controller.RegisterTenantScopedWithRawSources(crMgr, &fv1.Function{}, r, "mcp-function", 1, sources, controller.GenerationOrUIDChanged()); err != nil {
 		return fmt.Errorf("error registering mcp function reconciler: %w", err)
 	}
 
@@ -141,9 +149,8 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// FunctionAliasToolReconciler's doc comment on why the default
 	// GenerationChangedPredicate would drop every resolver repoint.
 	aliasR := &FunctionAliasToolReconciler{
-		logger: logger.WithName("function_alias_tool_reconciler"),
-		client: crMgr.GetClient(),
-		tool:   r,
+		client:  crMgr.GetClient(),
+		changes: changes,
 	}
 	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.FunctionAlias{}, aliasR, "mcp-functionalias", 0); err != nil {
 		return fmt.Errorf("error registering mcp functionalias reconciler: %w", err)

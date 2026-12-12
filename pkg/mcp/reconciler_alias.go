@@ -7,10 +7,9 @@ package mcp
 import (
 	"context"
 
-	"github.com/go-logr/logr"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
@@ -23,33 +22,16 @@ import (
 // FunctionToolReconciler alone never observes this -- it watches Functions,
 // and an alias's Status write does not touch any Function object.
 //
-// On every FunctionAlias event it lists Functions in the same namespace
-// (tool-bearing functions are few; a List here is cheap) and re-runs the
-// Function tool reconcile for each whose Tool.Alias names this alias --
-// resolveEntry re-resolves against the alias's current target, and any
-// resulting change goes through the same registry Upsert -> ApplyToolDelta
-// path FunctionToolReconciler uses, so a repoint emits
-// notifications/tools/list_changed exactly like any other tool change.
-//
-// Registered with RegisterTenantScopedWithPredicates and NO predicates
-// (permissive: every Create/Update/Delete admits) -- for the same reason as
-// the router's functionAliasReconciler (pkg/router/reconciler_alias.go):
-// Status.ResolvedVersion is a status-subresource write and does not bump
-// ObjectMeta.Generation, so the default GenerationChangedPredicate would
-// silently drop every resolver repoint.
+// Enqueue each matching Function on the Function controller's queue.
+// Calling Reconcile inline could let a stale read overwrite a newer tool.
+// Register without a generation predicate because status updates can
+// change the resolved version without changing the alias generation.
 type FunctionAliasToolReconciler struct {
-	logger logr.Logger
-	client client.Client
-	tool   *FunctionToolReconciler
+	client  client.Client
+	changes chan<- event.GenericEvent
 }
 
 func (r *FunctionAliasToolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	// A delete needs no special handling here: the Functions that named this
-	// alias now resolve through resolveEntry's errAliasUnresolved path (the
-	// FunctionAlias Get returns NotFound) the next time anything reconciles
-	// them, and Reconcile's fallback already keeps their last-known tool
-	// entry serving -- there is no registry state owned by the alias itself
-	// to clean up.
 	fns := &fv1.FunctionList{}
 	if err := r.client.List(ctx, fns, client.InNamespace(req.Namespace)); err != nil {
 		return ctrl.Result{}, err
@@ -59,9 +41,12 @@ func (r *FunctionAliasToolReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		if fn.Spec.Tool == nil || fn.Spec.Tool.Alias != req.Name {
 			continue
 		}
-		nn := types.NamespacedName{Namespace: fn.Namespace, Name: fn.Name}
-		if _, err := r.tool.Reconcile(ctx, ctrl.Request{NamespacedName: nn}); err != nil {
-			return ctrl.Result{}, err
+		// Send only the key. The worker reads the latest Function and alias.
+		// Never drop a repoint while the worker is busy.
+		select {
+		case r.changes <- event.GenericEvent{Object: &fv1.Function{Namespace: fn.Namespace, Name: fn.Name}}:
+		case <-ctx.Done():
+			return ctrl.Result{}, ctx.Err()
 		}
 	}
 	return ctrl.Result{}, nil

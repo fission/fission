@@ -19,6 +19,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/test/integration/framework"
@@ -281,4 +283,48 @@ func callText(res *mcp.CallToolResult) string {
 		}
 	}
 	return b.String()
+}
+
+// An alias can roll back to a version published before MCP opt-in.
+// Only the alias changes during rollback and recovery.
+func TestMCPAliasWithdrawal(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	defer cancel()
+	f := framework.Connect(t)
+	image := f.Images().RequireNode(t)
+	requireMCPReachable(t, ctx, f)
+	af := newAliasFixture(t, f, "mcpalias", "prod")
+	af.publishTwoVersions(t, ctx, image, framework.FunctionOptions{
+		Code: writeNodeReturning(t, "v1", "old"),
+	}, "--code", writeNodeReturning(t, "v2", "current"), "--expose-as-mcp", "--tool-name", af.FnName, "--tool-description", "published")
+	af.createAlias(t, ctx, af.V2Name)
+	// Give the live tool a distinct description to detect a fallback.
+	patch := fmt.Appendf(nil, `{"spec":{"tool":{"alias":%q,"description":"live"}}}`, af.AliasName)
+	_, err := f.FissionClient().CoreV1().Functions(af.ns.Name).Patch(ctx, af.FnName, types.MergePatchType, patch, metav1.PatchOptions{})
+	require.NoError(t, err)
+	session := connectMCP(t, ctx, f)
+	defer func() { _ = session.Close() }()
+	check := func(visible bool) {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			list, err := session.ListTools(ctx, nil)
+			if !assert.NoError(c, err) {
+				return
+			}
+			tool := findTool(list.Tools, af.FnName)
+			if !visible {
+				assert.Nil(c, tool)
+				return
+			}
+			if assert.NotNil(c, tool) {
+				assert.Equal(c, "published", tool.Description)
+			}
+		}, 90*time.Second, time.Second)
+	}
+	check(true)
+	for _, version := range []string{af.V1Name, af.V2Name} {
+		af.ns.CLICaptureStdout(t, ctx, "alias", "update", "--name", af.AliasName, "--version", version)
+		check(version == af.V2Name)
+	}
 }

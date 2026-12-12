@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `toolqueue.tla` | MCP Function and alias event ordering | RFC-0025 |
 | `toolalias.tla` | MCP tool withdrawal and alias fallback | RFC-0025 |
 | `routeowner.tla` | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
 | `claimcleanup.tla` | Failed specialization and Istio target cleanup | Pool manager |
@@ -144,6 +145,16 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## MCP reconciliation order
+
+`toolqueue` splits each update into a target read, a registry write, and SDK publication.
+One Function event and one alias repoint can arrive in either order before the first read,
+or the repoint can arrive during or after the Function update.
+Once both events finish, the registry must contain the final target and the SDK must agree.
+The model assumes successful reads and writes on one replica.
+It permits transient differences during publication and excludes retries and shutdown.
+`TestAliasRepointDuringFunctionRead` pauses a version read and repoints the alias to a snapshot without a tool.
 
 ## MCP tool aliases
 
@@ -537,6 +548,9 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `toolqueue-parallel.cfg` lets an older read overwrite the final target and violates `Current`.
+- `toolqueue-sdk.cfg` publishes updates out of order and violates `Consistent`.
+- `toolqueue-drop.cfg` discards an event during reconciliation and violates `Current`.
 - `toolalias-owner.cfg` accepts another Function's version and violates `OwnedSnapshot`.
 - `toolalias-tool.cfg` reads absent Tool settings and violates `SafeProjection`.
 - `toolalias-uid.cfg` reuses a deleted Function's entry and violates `SameFunction`.

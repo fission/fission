@@ -5,7 +5,9 @@
 package mcp
 
 import (
+	"context"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -16,12 +18,27 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 )
 
-func newAliasReconciler(t *testing.T, objs ...client.Object) (*FunctionAliasToolReconciler, *FunctionToolReconciler, *Registry, client.Client) {
+type aliasFixture struct {
+	*FunctionAliasToolReconciler
+	pending <-chan event.GenericEvent
+}
+
+func (a *aliasFixture) processNext(t *testing.T, tool *FunctionToolReconciler) {
+	t.Helper()
+	require.Len(t, a.pending, 1)
+	change := <-a.pending
+	_, err := tool.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(change.Object)})
+	require.NoError(t, err)
+}
+
+func newAliasReconciler(t *testing.T, objs ...client.Object) (*aliasFixture, *FunctionToolReconciler, *Registry, client.Client) {
 	t.Helper()
 	c := fake.NewClientBuilder().
 		WithScheme(scheme.Scheme).
@@ -31,7 +48,8 @@ func newAliasReconciler(t *testing.T, objs ...client.Object) (*FunctionAliasTool
 	reg := NewRegistry()
 	server := NewServer(reg, NewProxy("http://router-internal", nil, logr.Discard(), 0), NewAuthorizer(nil), logr.Discard())
 	tool := &FunctionToolReconciler{logger: logr.Discard(), client: c, reg: reg, server: server}
-	ar := &FunctionAliasToolReconciler{logger: logr.Discard(), client: c, tool: tool}
+	changes := make(chan event.GenericEvent, len(objs)+1)
+	ar := &aliasFixture{&FunctionAliasToolReconciler{client: c, changes: changes}, changes}
 	return ar, tool, reg, c
 }
 
@@ -75,6 +93,7 @@ func TestFunctionAliasToolReconciler_RepointRefreshesToolEntry(t *testing.T) {
 	// The alias reconciler fires on the FunctionAlias event, not the Function.
 	_, err = ar.Reconcile(ctx, ctrl.Request{Namespace: "default", Name: "repoint-alias"})
 	require.NoError(t, err)
+	ar.processNext(t, tool)
 
 	e, ok = reg.Lookup("default-repointed")
 	require.True(t, ok)
@@ -106,6 +125,7 @@ func TestFunctionAliasToolReconciler_IgnoresFunctionsNotTargetingThisAlias(t *te
 	// function doesn't even exist -- must be a no-op, not an error.
 	_, err = ar.Reconcile(ctx, ctrl.Request{Namespace: "default", Name: "some-alias"})
 	require.NoError(t, err)
+	assert.Empty(t, ar.pending)
 	assert.Equal(t, 2, reg.Len(), "unrelated functions must be untouched")
 }
 
@@ -132,6 +152,7 @@ func TestFunctionAliasToolReconciler_DeleteIsNoop(t *testing.T) {
 	// here -- List-and-filter over Functions doesn't touch the alias object).
 	_, err = ar.Reconcile(ctx, ctrl.Request{Namespace: "default", Name: "gone-alias"})
 	require.NoError(t, err)
+	ar.processNext(t, tool)
 }
 
 func TestAliasToolWithdrawalAndRecovery(t *testing.T) {
@@ -155,6 +176,7 @@ func TestAliasToolWithdrawalAndRecovery(t *testing.T) {
 		require.NoError(t, c.Update(ctx, alias))
 		_, err := ar.Reconcile(ctx, req)
 		require.NoError(t, err)
+		ar.processNext(t, tool)
 		list, err := sess.ListTools(ctx, nil)
 		require.NoError(t, err)
 		if target == "old" {
@@ -164,4 +186,45 @@ func TestAliasToolWithdrawalAndRecovery(t *testing.T) {
 		require.Len(t, list.Tools, 1)
 		assert.Equal(t, "snapshot", list.Tools[0].Description)
 	}
+}
+
+func TestAliasRepointDuringFunctionRead(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fn := exposedFn("hello", &fv1.ToolConfig{Description: "live", Alias: "prod"})
+	alias := mkAlias("prod", "hello", "v1", "")
+	v1 := mkVersion("v1", "hello", fv1.FunctionSpec{Tool: &fv1.ToolConfig{Description: "old"}})
+	v2 := mkVersion("v2", "hello", fv1.FunctionSpec{})
+	ar, tool, reg, c := newAliasReconciler(t, fn, alias, v1, v2)
+	read, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	tool.client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			err := cl.Get(ctx, key, obj, opts...)
+			if key.Name == "v1" {
+				close(read)
+				<-release
+			}
+			return err
+		},
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fn)})
+		done <- err
+	}()
+	select {
+	case <-read:
+	case err := <-done:
+		t.Fatalf("no version read, reconcile returned %v", err)
+	}
+	alias.Spec.Version = "v2"
+	require.NoError(t, c.Update(ctx, alias))
+	_, err := ar.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(alias)})
+	require.NoError(t, err)
+	resume()
+	require.NoError(t, <-done)
+	ar.processNext(t, tool)
+	assert.False(t, reg.HasFunction(client.ObjectKeyFromObject(fn)), "late v1 read restored a withdrawn tool")
 }
