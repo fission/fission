@@ -136,3 +136,63 @@ func TestPoolDeploymentTerminating(t *testing.T) {
 	require.ErrorContains(t, gp.createPoolDeployment(t.Context(), gp.env), "terminating")
 	assert.Nil(t, gp.deployment)
 }
+
+func TestImagePoolDeleteRetry(t *testing.T) {
+	t.Parallel()
+	for _, reattach := range []bool{false, true} {
+		name := "retry"
+		if reattach {
+			name = "reattach"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			gpm := newReaperGpm(t)
+			gpm.nsResolver = &utils.NamespaceResolver{}
+			oci := &ociPoolSpec{archive: &fv1.OCIArchive{Image: "reg.example/pkg:v1"}}
+			key := addTestPool(t, gpm, "env", ociPoolHash(oci), time.Hour)
+			pool := gpm.pools[key]
+			pool.instanceID = gpm.instanceID
+			env := newTestEnv()
+			env.UID, env.Namespace, env.ResourceVersion = pool.env.UID, pool.fnNamespace, "10"
+			pool.env = env
+			d := &appsv1.Deployment{ObjectMeta: pool.genDeploymentMeta(env)}
+			d.Namespace, d.UID, d.ResourceVersion = pool.fnNamespace, "original", "5"
+			pool.deployment = d
+			kube := fake.NewSimpleClientset(d)
+			pool.kubernetesClient = kube
+			gpm.kubernetesClient = kube
+			attempts := 0
+			kube.PrependReactor("delete", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+				attempts++
+				if attempts == 1 {
+					return true, nil, errors.New("temporary outage")
+				}
+				return false, nil, nil
+			})
+			gpm.handleReapIdlePools(&request{ctx: ctx})
+			require.NotContains(t, gpm.pools, key)
+			require.Equal(t, 1, attempts)
+			require.Contains(t, gpm.unattachedImages, d.UID)
+			if reattach {
+				ch := make(chan *response, 1)
+				gpm.handleGetPool(&request{ctx: ctx, env: env, oci: oci, responseChannel: ch})
+				resp := <-ch
+				require.NoError(t, resp.error)
+				t.Cleanup(resp.pool.readyPodQueue.ShutDown)
+				t.Cleanup(resp.pool.cancelPoolCtx)
+				assert.NotSame(t, pool.readyPodQueue, resp.pool.readyPodQueue)
+			}
+			gpm.handleReapIdlePools(&request{ctx: ctx})
+			assert.Empty(t, gpm.unattachedImages)
+			_, err := kube.AppsV1().Deployments(d.Namespace).Get(ctx, d.Name, metav1.GetOptions{})
+			if reattach {
+				require.NoError(t, err)
+				assert.Equal(t, 1, attempts)
+			} else {
+				assert.Equal(t, 2, attempts)
+				assert.True(t, apierrors.IsNotFound(err))
+			}
+		})
+	}
+}

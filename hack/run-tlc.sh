@@ -159,6 +159,7 @@ for pair in \
   "endpointreplay-stale:I2SliceOwner" \
   "poolhandoff-extra:P1PodCapacity" \
   "poolhandoff-block:P2CancelableSend" \
+  "imageadoption-orphan:ReclaimIdle" \
   "imageadoption-lost:ReclaimIdle" \
   "imageadoption-attached:KeepAttached" \
   "imageadoption-blind:KeepForeign" \

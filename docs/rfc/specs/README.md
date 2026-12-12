@@ -51,13 +51,15 @@ shared service addresses and requests that started on the previous executor.
 
 ## Idle image pools after restart
 
-The `imageadoption` model starts after an executor adopts one OCI Deployment.
+The `imageadoption` model starts after an executor adopts one OCI Deployment
+or fails to delete an idle one.
+A failed deletion closes the old queue and leaves the Deployment eligible for a later scan.
 The first request can attach it to a live pool before or after registration for cleanup.
 The pool manager serializes attachment and idle scans.
 A concurrent writer can still replace the Deployment or change its owner during a scan.
 The model checks ownership and the outcome of a completed scan with at most one transient failure.
 It assumes a successful pod list and excludes API outages, missed ticks and pod cache lag.
-See `TestImageDeploymentAdoption` and `TestPoolDeploymentTerminating`.
+See `TestImageDeploymentAdoption`, `TestImagePoolDeleteRetry` and `TestPoolDeploymentTerminating`.
 
 ## Shared OCI images
 
@@ -305,6 +307,7 @@ are **expected to fail** — each documents why a guard exists:
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
+- `imageadoption-orphan.cfg` discards an idle Deployment after a failed delete and violates `ReclaimIdle`.
 - `imageadoption-lost.cfg` omits registration after restart and violates `ReclaimIdle`.
 - `imageadoption-attached.cfg` ignores the first request and violates `KeepAttached`.
 - `imageadoption-blind.cfg` deletes after replacement or ownership change and violates `KeepForeign`.

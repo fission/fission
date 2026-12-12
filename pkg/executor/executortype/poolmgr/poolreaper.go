@@ -133,10 +133,14 @@ func (gpm *GenericPoolManager) handleReapIdlePools(req *request) {
 		err = pool.destroy(destroyCtx)
 		cancel()
 		if err != nil {
-			// The deployment leaks until a recreate adopts it by name or
-			// CleanupOldExecutorObjects sweeps it on restart; count it
-			// separately so the Gate C reap counter never lies.
-			gpm.logger.Error(err, "error destroying reaped pool; the deployment is orphaned until adoption or restart cleanup", "poolKey", key)
+			// The queue is closed, but the Deployment may still exist.
+			// Retry on the next idle scan unless a new request attaches it.
+			pool.lock.Lock()
+			image := imageDeploymentFrom(pool.deployment)
+			pool.lock.Unlock()
+			image.since = time.Unix(0, pool.lastActive.Load())
+			gpm.trackImageDeployment(image)
+			gpm.logger.Error(err, "retrying image pool deletion on next scan", "poolKey", key)
 			metrics.RecordOCIPoolReapFailure(context.Background())
 			continue
 		}
