@@ -6,6 +6,7 @@ package fscache
 
 import (
 	"bufio"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -55,6 +56,7 @@ type (
 
 	svcWait struct {
 		svcChannel chan *FuncSvc
+		position   *list.Element
 		ctx        context.Context
 	}
 )
@@ -157,8 +159,19 @@ func (c *PoolCache) GetSvcValue(ctx context.Context, function crd.CacheKeyUG, re
 	if svcWaitValue != nil {
 		select {
 		case <-ctx.Done():
-			return value, ctx.Err()
-		case funcSvc := <-svcWaitValue.svcChannel:
+			// The setter may already have popped this waiter. Only the
+			// operation that removes it owns the waiting count.
+			c.lock.Lock()
+			if grp := c.cache[function]; grp != nil && grp.queue.remove(svcWaitValue.position) {
+				grp.svcWaiting--
+			}
+			c.lock.Unlock()
+			return nil, ctx.Err()
+		case funcSvc, ok := <-svcWaitValue.svcChannel:
+			if !ok {
+				// Expired can close the channel concurrently with ctx.Done.
+				return nil, ctx.Err()
+			}
 			return funcSvc, nil
 		}
 	}
@@ -327,34 +340,27 @@ func (c *PoolCache) SetSvcValue(ctx context.Context, function crd.CacheKeyUG, ad
 	c.cache[function].svcRetain = svcsRetain
 	c.cache[function].svcs[address].val = value
 	c.cache[function].svcs[address].activeRequests++
-	if c.cache[function].svcWaiting > 0 {
-		c.cache[function].svcWaiting--
-		svcCapacity := requestsPerPod - c.cache[function].svcs[address].activeRequests
-		queueLen := c.cache[function].queue.Len()
-		if svcCapacity > queueLen {
-			svcCapacity = queueLen
-		}
-		for i := 0; i <= svcCapacity; {
-			popped := c.cache[function].queue.Pop()
-			if popped == nil {
+	grp := c.cache[function]
+	if grp.svcWaiting > grp.queue.Len() {
+		grp.svcWaiting--
+		info := grp.svcs[address]
+		for info.activeRequests < requestsPerPod {
+			waiter := grp.queue.Pop()
+			if waiter == nil {
 				break
 			}
-			if popped.ctx.Err() == nil {
-				// Safe to send under c.lock: every queued waiter was pushed by
-				// a prior getSvcValue call that has already returned (and so
-				// released the lock) before its caller reaches the receive in
-				// GetSvcValue. No in-flight getSvcValue holds the lock when its
-				// svcWait becomes poppable, so this unbuffered send cannot
-				// deadlock against the receiver. Do not move it out of the
-				// lock — that decouples activeRequests/svcWaiting accounting
-				// from the hand-off and reintroduces the race serialization
-				// prevents.
-				popped.svcChannel <- value
-				c.cache[function].svcs[address].activeRequests++
-				i++
+			grp.svcWaiting--
+			if waiter.ctx.Err() != nil {
+				continue
 			}
-			close(popped.svcChannel)
-			c.cache[function].svcWaiting--
+			// The receiver can exit at any point after enqueue. Pair the
+			// unbuffered send with cancellation so it cannot strand the
+			// pool mutex. Only a completed rendezvous consumes a slot.
+			select {
+			case waiter.svcChannel <- value:
+				info.activeRequests++
+			case <-waiter.ctx.Done():
+			}
 		}
 	}
 	if c.logger.V(1).Enabled() {

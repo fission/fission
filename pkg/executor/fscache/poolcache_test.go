@@ -266,8 +266,7 @@ func TestPoolCacheRequests(t *testing.T) {
 						if err != nil {
 							code, _ := ferror.GetHTTPError(err)
 							if code == http.StatusNotFound {
-								atomic.AddUint64(&svcCounter, 1)
-								address := fmt.Sprintf("svc-%d", atomic.LoadUint64(&svcCounter))
+								address := fmt.Sprintf("svc-%d", atomic.AddUint64(&svcCounter, 1))
 								p.SetSvcValue(t.Context(), key, address, &FuncSvc{
 									Name: address,
 								}, resource.MustParse("45m"), tt.rpp, tt.retainPods)

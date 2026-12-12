@@ -13,6 +13,18 @@ The specs are the design source of truth for these protocols: change the protoco
 | `aliasgc.tla` | Retention-GC vs alias-create race: two-phase sweep, delete-time alias re-check | RFC-0025 versions/aliases GC (invariants V2/V3) |
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
+| `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
+
+## Pool handoff
+
+Two pending specializations each reserve one of two slots on their pod.
+Two callers wait for the remaining slots.
+The model follows the first setter while it holds the cache lock.
+P1 bounds pod occupancy.
+P2 checks that a canceled receiver cannot block the sender.
+P3 checks that the setter uses available capacity if a live waiter remains.
+The model assumes live callers can receive and omits specialization failure and queue insertion.
+Run `go test -race -run 'TestP[123]' ./pkg/executor/fscache` to check these cases in Go.
 
 ## Router endpoint cache
 
@@ -61,6 +73,8 @@ java -jar tla2tools.jar -deadlock -config aliasgc-norecheck.cfg aliasgc.tla
 
 are **expected to fail** — each documents why a guard exists:
 
+- `poolhandoff-extra.cfg` allows one extra send and violates `P1PodCapacity`.
+- `poolhandoff-block.cfg` allows cancellation to strand a sender and violates `P2CancelableSend`.
 - `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
 - `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
 - `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.

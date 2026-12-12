@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'pkg/executor/fscache/**'
       - 'pkg/router/endpointcache/**'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
@@ -16,6 +17,7 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'pkg/executor/fscache/**'
       - 'pkg/router/endpointcache/**'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
