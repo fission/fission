@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `toolname.tla` | MCP tool name conflicts and owner withdrawal | RFC-0011 |
 | `triggerowner.tla` | HTTPTrigger replacement and stale reconciliation | RFC-0013 |
 | `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
 | `aliasowner.tla` | Alias resolution across Function replacement | RFC-0025 |
@@ -148,6 +149,19 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Releasing a contested MCP tool name
+
+`toolname` explores all reconciliation orders of three Functions competing for one name.
+The first owner releases the name after the initial queue drains.
+Another contender can withdraw before its retry.
+Both rejected and evicted Functions must receive another chance when the name becomes free.
+The worker must read the current Function before registration.
+After the queue drains, the smallest eligible key must own the name.
+The model tracks positive exposure for this name only.
+It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
+`TestToolNameHandoff` covers deletion, rename and opt-out.
+`TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
 
 ## Replacing an HTTPTrigger
 
@@ -587,6 +601,11 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `toolname-conflict.cfg` forgets a rejected contender and violates `Winner`.
+- `toolname-eviction.cfg` forgets an evicted contender and violates `Winner`.
+- `toolname-wake.cfg` omits the retry on release and violates `Winner`.
+- `toolname-clear.cfg` retains the former owner's positive status and violates `Status`.
+- `toolname-refresh.cfg` advertises a contender after withdrawal and violates `Live`.
 - `triggerowner-detect.cfg` ignores a replacement with the same generation and violates `Current`.
 - `triggerowner-retire.cfg` retains both routes and violates `Current`.
 - `triggerowner-index.cfg` leaves a stale reverse index and violates `Indexed`.

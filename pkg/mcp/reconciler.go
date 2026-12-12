@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/controller"
 	"github.com/fission/fission/pkg/versioning"
 )
@@ -47,9 +48,15 @@ type FunctionToolReconciler struct {
 	client client.Client
 	reg    *Registry
 	server *Server
+
+	// Owned by the single Function worker. Retain only keys, since the
+	// Function, alias or snapshot can change while a name is contested.
+	waiting map[types.NamespacedName]string
+	enqueue func(ctrl.Request)
 }
 
 func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	delete(r.waiting, req.NamespacedName)
 	fn := &fv1.Function{}
 	if err := r.client.Get(ctx, req.NamespacedName, fn); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -59,10 +66,13 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	// Not exposed (Tool nil): ensure any prior tool is gone and do not assert
-	// ToolExposed.
+	// An opt-out must clear stale success and conflict conditions, including
+	// after a restart when the local registry may already be empty.
 	if fn.Spec.Tool == nil {
 		r.removeTool(req.NamespacedName)
+		if conditions.Delete(&fn.Status.Conditions, fv1.FunctionConditionToolExposed) {
+			return ctrl.Result{}, client.IgnoreNotFound(r.client.Status().Update(ctx, fn))
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -121,6 +131,7 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// Don't advertise a hijacked name; drop any prior registration for this
 		// function and surface the conflict so it's visible via kubectl.
 		r.removeTool(req.NamespacedName)
+		r.waitForName(req.NamespacedName, entry.ToolName)
 		r.setConflict(ctx, fn, entry.ToolName)
 		return ctrl.Result{}, nil
 	}
@@ -129,12 +140,13 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// This function won a contested name from a prior owner. Mark the loser
 		// not-exposed so its condition doesn't lag at True until it next reconciles
 		// (best-effort; its own reconcile will reach the same result).
+		r.waitForName(*evicted, entry.ToolName)
 		r.markEvicted(ctx, *evicted, entry.ToolName)
 	}
 
 	if oldName != "" && oldName != entry.ToolName {
 		// ToolName changed: drop the stale registration before adding the new one.
-		r.server.ApplyToolDelta(nil, []string{oldName})
+		r.releaseName(oldName)
 	}
 	if res == UpsertApplied {
 		r.server.ApplyToolDelta([]ToolEntry{entry}, nil)
@@ -227,10 +239,29 @@ func (r *FunctionToolReconciler) resolveEntry(ctx context.Context, fn *fv1.Funct
 	return entry, nil
 }
 
+func (r *FunctionToolReconciler) waitForName(nn types.NamespacedName, name string) {
+	if r.waiting == nil {
+		r.waiting = make(map[types.NamespacedName]string)
+	}
+	r.waiting[nn] = name
+}
+
+// Re-read all contenders when a name becomes available. The registry's
+// ordering rule still selects the same owner regardless of queue order.
+func (r *FunctionToolReconciler) releaseName(name string) {
+	r.server.ApplyToolDelta(nil, []string{name})
+	for nn, want := range r.waiting {
+		if want == name {
+			r.enqueue(ctrl.Request{NamespacedName: nn})
+			delete(r.waiting, nn)
+		}
+	}
+}
+
 // removeTool drops a function's tool from the registry and the server if present.
 func (r *FunctionToolReconciler) removeTool(nn types.NamespacedName) {
 	if oldName, existed := r.reg.RemoveByFunction(nn); existed {
-		r.server.ApplyToolDelta(nil, []string{oldName})
+		r.releaseName(oldName)
 	}
 }
 

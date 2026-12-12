@@ -83,6 +83,7 @@ func TestFunctionToolReconcilerNotExposed(t *testing.T) {
 }
 
 func TestFunctionToolReconcilerToggleOff(t *testing.T) {
+	t.Parallel()
 	fn := exposedFn("toggle", &fv1.ToolConfig{Description: "d"})
 	r, reg, c := newReconciler(t, fn)
 	key := types.NamespacedName{Namespace: "default", Name: "toggle"}
@@ -103,6 +104,8 @@ func TestFunctionToolReconcilerToggleOff(t *testing.T) {
 	require.NoError(t, err)
 	_, ok = reg.Lookup("default-toggle")
 	assert.False(t, ok, "tool should be removed once Tool is cleared")
+	require.NoError(t, c.Get(ctx, key, got))
+	assert.Nil(t, conditions.Find(got.Status.Conditions, fv1.FunctionConditionToolExposed))
 }
 
 func TestFunctionToolReconcilerRename(t *testing.T) {
@@ -522,5 +525,78 @@ func TestAliasToolOwnership(t *testing.T) {
 			reconcile()
 			assert.True(t, reg.HasFunction(key))
 		})
+	}
+}
+
+func TestToolNameHandoff(t *testing.T) {
+	t.Parallel()
+	for _, order := range []string{"conflict", "eviction"} {
+		for _, change := range []string{"delete", "rename", "opt-out", "waiting opts out"} {
+			t.Run(order+"/"+change, func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				tool := func(name string) *fv1.Function {
+					return exposedFn(name, &fv1.ToolConfig{Description: name, ToolName: "shared"})
+				}
+				a, b, c := tool("a"), tool("b"), tool("c")
+				r, reg, cl := newReconciler(t, a, b, c)
+				var pending []ctrl.Request
+				r.enqueue = func(req ctrl.Request) { pending = append(pending, req) }
+				reconcile := func(fn *fv1.Function) {
+					_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fn)})
+					require.NoError(t, err)
+				}
+				if order == "conflict" {
+					reconcile(a)
+					reconcile(b)
+					reconcile(c)
+				} else {
+					reconcile(c)
+					reconcile(b)
+					reconcile(a)
+				}
+				require.Empty(t, pending)
+				conflictStatus(t, cl, ctx, b.Name)
+				conflictStatus(t, cl, ctx, c.Name)
+				edit := func(fn *fv1.Function, tc *fv1.ToolConfig) {
+					require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(fn), fn))
+					fn.Spec.Tool = tc
+					require.NoError(t, cl.Update(ctx, fn))
+				}
+				switch change {
+				case "delete":
+					require.NoError(t, cl.Delete(ctx, a))
+				case "rename":
+					edit(a, &fv1.ToolConfig{ToolName: "renamed", Description: "new"})
+				default:
+					edit(a, nil)
+				}
+				reconcile(a)
+				require.Len(t, pending, 2)
+				want := b.Name
+				if change == "waiting opts out" {
+					edit(b, nil)
+					want = c.Name
+				}
+				for _, req := range pending {
+					_, err := r.Reconcile(ctx, req)
+					require.NoError(t, err)
+				}
+				entry, ok := reg.Lookup("shared")
+				require.True(t, ok)
+				assert.Equal(t, want, entry.FnName)
+				assert.Len(t, pending, 2, "settled conflicts must not generate retries")
+				if change == "rename" {
+					renamed, exists := reg.Lookup("renamed")
+					require.True(t, exists)
+					assert.Equal(t, a.Name, renamed.FnName)
+				}
+				if want == b.Name {
+					conflictStatus(t, cl, ctx, c.Name)
+				} else {
+					assert.Empty(t, r.waiting)
+				}
+			})
+		}
 	}
 }

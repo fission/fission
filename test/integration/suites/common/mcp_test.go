@@ -19,9 +19,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/test/integration/framework"
 )
@@ -327,4 +329,56 @@ func TestMCPAliasWithdrawal(t *testing.T) {
 		af.ns.CLICaptureStdout(t, ctx, "alias", "update", "--name", af.AliasName, "--version", version)
 		check(version == af.V2Name)
 	}
+}
+
+// Only the owner changes. The waiting Function must recover without a spec edit.
+func TestMCPToolNameHandoff(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+	f := framework.Connect(t)
+	image := f.Images().RequireNode(t)
+	requireMCPReachable(t, ctx, f)
+	ns := f.NewTestNamespace(t)
+	env, tool := "node-handoff-"+ns.ID, "shared-"+ns.ID
+	ns.CreateEnv(t, ctx, framework.EnvOptions{Name: env, Image: image})
+	owner, waiting := "aaa-"+ns.ID, "zzz-"+ns.ID
+	for _, name := range []string{owner, waiting} {
+		ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: name, Env: env, Code: framework.WriteTestData(t, "nodejs/hello/hello.js"), ExposeAsMCP: true, ToolName: tool, ToolDescription: name})
+	}
+	session := connectMCP(t, ctx, f)
+	t.Cleanup(func() { _ = session.Close() })
+	fns := f.FissionClient().CoreV1().Functions(ns.Name)
+	check := func(want string) {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			list, err := session.ListTools(ctx, nil)
+			if !assert.NoError(c, err) {
+				return
+			}
+			entry := findTool(list.Tools, tool)
+			if assert.NotNil(c, entry) {
+				assert.Equal(c, want, entry.Description)
+			}
+			for _, name := range []string{owner, waiting} {
+				fn, err := fns.Get(ctx, name, metav1.GetOptions{})
+				if !assert.NoError(c, err) {
+					continue
+				}
+				cond := meta.FindStatusCondition(fn.Status.Conditions, fv1.FunctionConditionToolExposed)
+				switch {
+				case name == want:
+					assert.True(c, meta.IsStatusConditionTrue(fn.Status.Conditions, fv1.FunctionConditionToolExposed))
+				case name == owner:
+					assert.Nil(c, cond)
+				case assert.NotNil(c, cond):
+					assert.Equal(c, fv1.FunctionReasonToolNameConflict, cond.Reason)
+				}
+			}
+		}, 30*time.Second, time.Second)
+	}
+	check(owner)
+	_, err := fns.Patch(ctx, owner, types.MergePatchType, []byte(`{"spec":{"tool":null}}`), metav1.PatchOptions{})
+	require.NoError(t, err)
+	check(waiting)
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -139,7 +140,15 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// Both watches feed one worker. Even different Functions can compete for
 	// a tool name, so registry changes and SDK publication must stay ordered.
 	changes := make(chan event.GenericEvent)
-	sources := []source.TypedSource[reconcile.Request]{source.Channel(changes, &handler.EnqueueRequestForObject{})}
+	sources := []source.TypedSource[reconcile.Request]{
+		source.Channel(changes, &handler.EnqueueRequestForObject{}),
+		// Sources start before the worker. Use the same deduplicating queue for
+		// names released by the worker, without blocking it on a channel send.
+		source.Func(func(_ context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+			r.enqueue = q.Add
+			return nil
+		}),
+	}
 	if err := controller.RegisterTenantScopedWithRawSources(crMgr, &fv1.Function{}, r, "mcp-function", 1, sources, controller.GenerationOrUIDChanged()); err != nil {
 		return fmt.Errorf("error registering mcp function reconciler: %w", err)
 	}
