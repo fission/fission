@@ -273,9 +273,8 @@ func endpointsFromSlice(es *discoveryv1.EndpointSlice) []Endpoint {
 }
 
 // ApplySlice upserts one slice's endpoints and atomically swaps the function's
-// merged list. ApplySlice and DeleteSlice assume callers are serialized per
-// slice (today: the single informer event handler) — concurrent feeders could
-// interleave the shard lookup and the entry rebuild and lose an update.
+// merged list. Events for one slice arrive in order, but different namespace
+// informers may update the same function concurrently.
 func (ix *Index) ApplySlice(es *discoveryv1.EndpointSlice) {
 	key, ok := fnKeyForSlice(es)
 	if !ok {
@@ -296,9 +295,12 @@ func (ix *Index) ApplySlice(es *discoveryv1.EndpointSlice) {
 		s.m[key] = e
 		ix.size.Add(1)
 	}
+	// Lock in the same order as DeleteSlice's recheck and RemoveNamespace.
+	// If the shard were unlocked first, either could unlink e before the
+	// update, leaving the new slice in a detached entry.
+	e.mu.Lock()
 	s.mu.Unlock()
 
-	e.mu.Lock()
 	e.slices[sliceKey] = endpointsFromSlice(es)
 	// Any slice event for this function lifts quarantines (and pending
 	// strikes): dead endpoints have been (or are being) removed by the slice

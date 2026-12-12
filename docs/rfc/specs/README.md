@@ -16,6 +16,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
 | `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
+| `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 
 ## Deployment scale-down
 
@@ -61,7 +62,12 @@ I1 requires delivery of both before readiness.
 I2 checks ownership after each completed callback, including updates that remove the function labels.
 The model assumes serial delivery and omits reads during an update.
 
-Run the corresponding Go regressions with `go test -race -run 'Test(A1|A2|I1|I2)' ./pkg/router/endpointcache`.
+`slicehandoff` checks two namespace handlers that share one function key.
+H1 requires a published slice to remain reachable when the previous slice leaves.
+The model separates the empty-entry check from the final deletion under the shard lock.
+The Go test also covers namespace removal.
+
+Run the corresponding Go regressions with `go test -race -run 'Test(A1|A2|I1|I2|H1)' ./pkg/router/endpointcache`.
 
 ## RFC-0024 async dispatcher
 
@@ -103,6 +109,7 @@ are **expected to fail** — each documents why a guard exists:
 - `poolreap-split.cfg` allows a timestamp refresh after validation and violates `R3IdleAtEviction`.
 - `poolhandoff-extra.cfg` allows one extra send and violates `P1PodCapacity`.
 - `poolhandoff-block.cfg` allows cancellation to strand a sender and violates `P2CancelableSend`.
+- `slicehandoff-detached.cfg` unlocks the shard before locking the entry and violates `H1PublishedSliceReachable`.
 - `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
 - `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
 - `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.
