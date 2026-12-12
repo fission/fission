@@ -458,3 +458,99 @@ func (gpm *GenericPoolManager) deleteObservedService(ctx context.Context, svc *a
 	}
 	return err
 }
+
+func functionServiceLabels() labels.Set {
+	return labels.Set{
+		fv1.MANAGED_BY_LABEL: fv1.MANAGED_BY_VALUE,
+		fv1.EXECUTOR_TYPE:    string(fv1.ExecutorTypePoolmgr),
+	}
+}
+
+// List Services before owners so a publication after the owner snapshot
+// cannot appear orphaned. Group by source namespace to bound API reads even
+// when many Functions share a workload namespace.
+func (gpm *GenericPoolManager) adoptFunctionServices(ctx context.Context, wg *sync.WaitGroup) {
+	gpm.serviceAdoptionAttempted = true
+	opts := metav1.ListOptions{LabelSelector: functionServiceLabels().AsSelector().String()}
+	for _, ns := range gpm.nsResolver.FunctionNamespaces() {
+		list, err := gpm.kubernetesClient.CoreV1().Services(ns).List(ctx, opts)
+		if err != nil {
+			gpm.logger.Error(err, "error listing function services for adoption", "namespace", ns)
+			continue
+		}
+		groups := make(map[string][]*apiv1.Service)
+		for i := range list.Items {
+			svc := &list.Items[i]
+			source := svc.Labels[fv1.FUNCTION_NAMESPACE]
+			if svc.DeletionTimestamp != nil || svc.Spec.ClusterIP != apiv1.ClusterIPNone ||
+				!gpm.nsResolver.IsTenant(source) || gpm.nsResolver.GetFunctionNS(source) != ns {
+				continue
+			}
+			groups[source] = append(groups[source], svc)
+		}
+		for source, services := range groups {
+			gpm.adoptTenantServices(ctx, wg, source, services)
+		}
+	}
+}
+
+func (gpm *GenericPoolManager) adoptTenantServices(ctx context.Context, wg *sync.WaitGroup, source string, services []*apiv1.Service) {
+	core := gpm.fissionClient.CoreV1()
+	functions, err := core.Functions(source).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		gpm.logger.Error(err, "cannot verify function service owners", "namespace", source)
+		return
+	}
+	owners := make(map[string]string, len(functions.Items))
+	for i := range functions.Items {
+		fn := &functions.Items[i]
+		if fn.DeletionTimestamp == nil {
+			owners[fn.Name] = string(fn.UID)
+		}
+	}
+	versions := make(map[string]*fv1.FunctionVersion)
+	for _, svc := range services {
+		if svc.Labels[fv1.FUNCTION_VERSION] == "" {
+			continue
+		}
+		list, err := core.FunctionVersions(source).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			gpm.logger.Error(err, "cannot verify version service owners", "namespace", source)
+			return
+		}
+		for i := range list.Items {
+			v := &list.Items[i]
+			versions[v.Name] = v
+		}
+		break
+	}
+	for _, svc := range services {
+		name, uid := svc.Labels[fv1.FUNCTION_NAME], svc.Labels[fv1.FUNCTION_UID]
+		if name == "" || uid == "" {
+			continue
+		}
+		live := owners[name] == uid
+		if version := svc.Labels[fv1.FUNCTION_VERSION]; version != "" {
+			v := versions[version]
+			live = live && v != nil && v.DeletionTimestamp == nil &&
+				v.Spec.FunctionName == name && string(v.Spec.FunctionUID) == uid &&
+				strconv.FormatInt(v.Spec.FunctionGeneration, 10) == svc.Spec.Selector[fv1.FUNCTION_GENERATION]
+		}
+		wg.Go(func() {
+			// Both mutations use the listed UID and resourceVersion.
+			var err error
+			if !live {
+				err = gpm.deleteObservedService(ctx, svc)
+			} else if svc.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != gpm.instanceID {
+				if svc.Annotations == nil {
+					svc.Annotations = make(map[string]string)
+				}
+				svc.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] = gpm.instanceID
+				_, err = gpm.kubernetesClient.CoreV1().Services(svc.Namespace).Update(ctx, svc, metav1.UpdateOptions{})
+			}
+			if err != nil {
+				gpm.logger.Error(err, "failed to reconcile function service at startup", "service", svc.Name, "namespace", svc.Namespace)
+			}
+		})
+	}
+}

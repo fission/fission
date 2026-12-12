@@ -525,3 +525,78 @@ func TestCleanupFunctionVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestAdoptFunctionServices(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		failedList string
+		want       string
+	}{
+		{name: "older pinned generation", want: "new"},
+		{name: "retired version", want: "absent"},
+		{name: "recreated function", want: "absent"},
+		{name: "different version generation", want: "absent"},
+		{name: "unknown function", failedList: "functions", want: "old"},
+		{name: "unknown version", failedList: "functionversions", want: "old"},
+		{name: "stamp conflict", want: "old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			gpm, kube := gpmForServiceTest(t)
+			gpm.nsResolver = &utils.NamespaceResolver{FunctionNamespace: "work"}
+			gpm.nsResolver.SetTenants(map[string]string{"default": "default"})
+			gpm.instanceID = "old"
+			fn := fnForService("hello", 1)
+			fn.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v1"}
+			require.NoError(t, gpm.ensureFunctionService(ctx, fn))
+			services := kube.CoreV1().Services("work")
+			svc, err := services.Get(ctx, functionServiceName(fn), metav1.GetOptions{})
+			require.NoError(t, err)
+			svc.UID = "listed"
+			svc.ResourceVersion = "42"
+			_, err = services.Update(ctx, svc, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			live := fnForService("hello", 3)
+			v := &fv1.FunctionVersion{Name: "hello-v1", Namespace: fn.Namespace, Spec: fv1.FunctionVersionSpec{
+				FunctionName: fn.Name, FunctionUID: fn.UID, FunctionGeneration: 1,
+			}}
+			switch tc.name {
+			case "recreated function":
+				live.UID = "replacement"
+			case "retired version":
+				v.Name = "hello-v2"
+			case "different version generation":
+				v.Spec.FunctionGeneration = 2
+			case "stamp conflict":
+				kube.PrependReactor("update", "services", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					obj := a.(k8stesting.UpdateAction).GetObject().(*apiv1.Service)
+					assert.Equal(t, svc.UID, obj.UID)
+					assert.Equal(t, svc.ResourceVersion, obj.ResourceVersion)
+					return true, nil, kerrors.NewConflict(apiv1.Resource("services"), svc.Name, assert.AnError)
+				})
+			}
+			core := fakefission.NewClientset(live, v)
+			if tc.failedList != "" {
+				core.PrependReactor("list", tc.failedList, func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, assert.AnError
+				})
+			}
+			gpm.fissionClient = core
+			gpm.instanceID = "new"
+			var wg sync.WaitGroup
+			gpm.adoptFunctionServices(ctx, &wg)
+			wg.Wait()
+			gpm.CleanupOldExecutorObjects(ctx)
+			got, err := services.Get(ctx, svc.Name, metav1.GetOptions{})
+			if tc.want == "absent" {
+				require.True(t, kerrors.IsNotFound(err))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
+			assert.Equal(t, svc.Spec.Selector, got.Spec.Selector)
+		})
+	}
+}

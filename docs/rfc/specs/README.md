@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `serviceadoption.tla` | Headless Service ownership after executor downtime | RFC-0002 and RFC-0025 |
 | `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
@@ -136,6 +137,18 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Service adoption after downtime
+
+`serviceadoption` starts with one headless Service listed by the new executor.
+It checks that startup keeps a live Service, removes a confirmed orphan,
+and leaves a Service unchanged if an owner lookup fails.
+A concurrent update or replacement invalidates both writes.
+The model treats owner identity as a single lookup.
+It excludes further owner changes, retries and startup with adoption disabled.
+
+`TestAdoptFunctionServices` checks owner identity across namespaces and preserves a pinned generation.
+`TestPoolWarmSurvival` checks a live Service and a missing version across an executor rollout.
 
 ## Background Service publication
 
@@ -430,6 +443,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `serviceadoption-blind.cfg` adopts an orphan and violates `RetireOrphan`.
+- `serviceadoption-sweep.cfg` deletes after a failed lookup and violates `PreserveUnknown`.
+- `serviceadoption-delete.cfg` deletes a newer revision and violates `ProtectNewer`.
+- `serviceadoption-stamp.cfg` adopts a newer revision and violates `ProtectNewer`.
 - `versionservice-skip.cfg` leaves a retired Service behind and violates `NoLeak`.
 - `versionservice-late.cfg` lets an active writer finish after cleanup and violates `NoLeak`.
 - `versionservice-reuse.cfg` ignores a recreated version and violates `KeepReplacement`.

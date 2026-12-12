@@ -79,12 +79,14 @@ type (
 		metricsClient    metricsclient.Interface
 		nsResolver       *utils.NamespaceResolver
 
-		fissionClient  versioned.Interface
-		envCacheMu     sync.RWMutex // serialize reconciliation against in-flight cache fills
-		functionEnv    *cache.Cache[client.ObjectKey, *fv1.Environment]
-		fsCache        *fscache.FunctionServiceCache
-		instanceID     string
-		requestChannel chan *request
+		fissionClient versioned.Interface
+		envCacheMu    sync.RWMutex // serialize reconciliation against in-flight cache fills
+		functionEnv   *cache.Cache[client.ObjectKey, *fv1.Environment]
+		fsCache       *fscache.FunctionServiceCache
+		instanceID    string
+		// Startup runs adoption and cleanup serially for each executor type.
+		serviceAdoptionAttempted bool
+		requestChannel           chan *request
 
 		// crClient is the executor Manager's cache-backed client, used by
 		// getFunctionEnv to resolve a function's Environment and by the pool /
@@ -587,36 +589,6 @@ func (gpm *GenericPoolManager) AdoptExistingResources(ctx context.Context) {
 	wg.Wait()
 }
 
-// adoptFunctionServices re-stamps the instanceID annotation of the per-function
-// headless Services (RFC-0002) so the post-adopt stale-instanceID reaper keeps
-// them. Like per-image pool deployments, they are created lazily on first
-// invoke, so nothing else refreshes their annotation across an executor restart.
-func (gpm *GenericPoolManager) adoptFunctionServices(ctx context.Context, wg *sync.WaitGroup) {
-	selector := labels.Set(map[string]string{
-		fv1.MANAGED_BY_LABEL: fv1.MANAGED_BY_VALUE,
-		fv1.EXECUTOR_TYPE:    string(fv1.ExecutorTypePoolmgr),
-	}).AsSelector().String()
-	for _, namespace := range gpm.nsResolver.FunctionNamespaces() {
-		svcList, err := gpm.kubernetesClient.CoreV1().Services(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: selector,
-		})
-		if err != nil {
-			gpm.logger.Error(err, "error listing function services for adoption", "namespace", namespace)
-			continue
-		}
-		for i := range svcList.Items {
-			svc := &svcList.Items[i]
-			wg.Go(func() {
-				patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s":"%s"}}}`, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
-				_, err := gpm.kubernetesClient.CoreV1().Services(svc.Namespace).Patch(ctx, svc.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
-				if err != nil {
-					gpm.logger.Error(err, "error adopting function service", "service", svc.Name, "ns", svc.Namespace)
-				}
-			})
-		}
-	}
-}
-
 // adoptPools re-creates (and thereby re-stamps) each environment's plain warm
 // pool, and returns the env map keyed by namespace/name for the specialized-pod
 // adoption pass.
@@ -889,19 +861,13 @@ func (gpm *GenericPoolManager) CleanupOldExecutorObjects(ctx context.Context) {
 		errs = errors.Join(errs, err)
 	}
 
-	// Per-function headless Services (RFC-0002). The selector includes
-	// managed-by so the legacy useSvc/istio Services (which carry no
-	// instanceID annotation and are skipped by CleanupServices anyway) are
-	// never even listed.
-	fnSvcListOpts := metav1.ListOptions{
-		LabelSelector: labels.Set(map[string]string{
-			fv1.MANAGED_BY_LABEL: fv1.MANAGED_BY_VALUE,
-			fv1.EXECUTOR_TYPE:    string(fv1.ExecutorTypePoolmgr),
-		}).AsSelector().String(),
-	}
-	err = reaper.CleanupServices(ctx, gpm.logger, gpm.kubernetesClient, gpm.instanceID, fnSvcListOpts)
-	if err != nil {
-		errs = errors.Join(errs, err)
+	// Adoption already removed confirmed orphans. A second sweep would
+	// delete live Services on a failed owner lookup or conflicting update.
+	if !gpm.serviceAdoptionAttempted {
+		opts := metav1.ListOptions{LabelSelector: functionServiceLabels().AsSelector().String()}
+		if err := reaper.CleanupServices(ctx, gpm.logger, gpm.kubernetesClient, gpm.instanceID, opts); err != nil {
+			errs = errors.Join(errs, err)
+		}
 	}
 
 	if errs != nil {
