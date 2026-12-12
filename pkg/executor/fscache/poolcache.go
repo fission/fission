@@ -122,7 +122,9 @@ func (c *PoolCache) getSvcValue(ctx context.Context, function crd.CacheKeyUG, re
 			if c.logger.V(1).Enabled() {
 				otelUtils.LoggerWithTraceID(ctx, c.logger).V(1).Info("Increase active requests with getValue", "function", function.String(), "address", addr, "activeRequests", funcSvcGroup.svcs[addr].activeRequests)
 			}
-			return funcSvcGroup.svcs[addr].val, nil, nil
+			svc := funcSvcGroup.svcs[addr].val
+			svc.Atime = time.Now()
+			return new(*svc), nil, nil
 		}
 	}
 	concurrencyUsed := len(funcSvcGroup.svcs) + (funcSvcGroup.svcWaiting - funcSvcGroup.queue.Len())
@@ -318,7 +320,8 @@ func (c *PoolCache) ListAvailableValue(retained func(uid types.UID, gen int64) b
 				if debugLevel {
 					otelUtils.LoggerWithTraceID(context.Background(), c.logger).V(1).Info("Function service with no active requests", "function", key1.String(), "address", key2, "activeRequests", value.activeRequests)
 				}
-				vals = append(vals, value.val)
+				// A tap can refresh the cached service as soon as we unlock.
+				vals = append(vals, new(*value.val))
 				svcCleanQuota--
 			}
 		}
@@ -357,7 +360,7 @@ func (c *PoolCache) SetSvcValue(ctx context.Context, function crd.CacheKeyUG, ad
 			// unbuffered send with cancellation so it cannot strand the
 			// pool mutex. Only a completed rendezvous consumes a slot.
 			select {
-			case waiter.svcChannel <- value:
+			case waiter.svcChannel <- new(*value):
 				info.activeRequests++
 			case <-waiter.ctx.Done():
 			}
@@ -419,13 +422,41 @@ func (c *PoolCache) DeleteValue(ctx context.Context, function crd.CacheKeyUG, ad
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if funcSvcGroup, ok := c.cache[function]; ok {
-		delete(c.cache[function].svcs, address)
-		if funcSvcGroup.deleted && len(c.cache[function].svcs) == 0 {
+	c.deleteLocked(function, address)
+	return nil
+}
+
+// deleteIdle validates a scan candidate under the same lock as admission,
+// taps and deletion. A long request can outlive the idle threshold, and a
+// new pod can reuse the same address between the scan and this call.
+func (c *PoolCache) deleteIdle(candidate *FuncSvc, minAge time.Duration) bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	key := crd.CacheKeyUGFromMeta(candidate.Function)
+	group := c.cache[key]
+	if group == nil {
+		return false
+	}
+	info := group.svcs[candidate.Address]
+	if info == nil || info.activeRequests != 0 {
+		return false
+	}
+	current := info.val
+	if current.Name != candidate.Name || !current.Ctime.Equal(candidate.Ctime) || time.Since(current.Atime) < minAge {
+		return false
+	}
+	c.deleteLocked(key, candidate.Address)
+	return true
+}
+
+func (c *PoolCache) deleteLocked(function crd.CacheKeyUG, address string) {
+	if group := c.cache[function]; group != nil {
+		delete(group.svcs, address)
+		if group.deleted && len(group.svcs) == 0 {
 			delete(c.cache, function)
 		}
 	}
-	return nil
 }
 
 // MarkSpecializationFailure reduces the svcWaiting count

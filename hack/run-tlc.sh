@@ -63,7 +63,7 @@ tlc() {
 
 fail=0
 
-for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg endpointadmission.cfg endpointreplay.cfg poolhandoff.cfg; do
+for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg endpointadmission.cfg endpointreplay.cfg poolhandoff.cfg poolreap.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}"; then
@@ -84,7 +84,10 @@ for pair in \
   "endpointreplay-store:I1ReplayBeforeReady" \
   "endpointreplay-stale:I2SliceOwner" \
   "poolhandoff-extra:P1PodCapacity" \
-  "poolhandoff-block:P2CancelableSend"; do
+  "poolhandoff-block:P2CancelableSend" \
+  "poolreap-busy:R1NoBusyEviction" \
+  "poolreap-reuse:R2SamePod" \
+  "poolreap-split:R3IdleAtEviction"; do
   cfg="${pair%%:*}.cfg"
   spec="${pair%%-*}.tla"
   invariant="${pair##*:}"

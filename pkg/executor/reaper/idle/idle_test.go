@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -24,6 +25,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/pkg/executor/fscache"
 	fissionfake "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 	"github.com/fission/fission/pkg/utils/metrics/metricstest"
@@ -166,6 +168,22 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 		}
 	}
 
+	// Reap validates the listed entry against the live pool cache.
+	// Exercise both indexes, including for pods that should be exempt.
+	reapIdle := func(t *testing.T, s *PoolDeleteStrategy, fc *fscache.FunctionServiceCache, f *fscache.FuncSvc) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			fc.PodToFsvc.Store(f.Name, f)
+			fc.AddFunc(t.Context(), *f, 1, 0)
+			fc.MarkAvailable(crd.CacheKeyUGFromMeta(f.Function), f.Address)
+			synctest.Sleep(time.Hour)
+			listed, err := s.ListIdle()
+			require.NoError(t, err)
+			require.Len(t, listed, 1)
+			require.NoError(t, s.Reap(t.Context(), listed[0]))
+		})
+	}
+
 	t.Run("websocket connection is skipped", func(t *testing.T) {
 		s, fc := newStrategy()
 		f := idleFsvc()
@@ -200,9 +218,7 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 		s.provisionedPods["default/p"] = struct{}{}
 		f := idleFsvc()
 		f.Function.UID = uid
-		f.Atime = time.Now().Add(-time.Hour) // very idle
-		fc.PodToFsvc.Store(f.Name, f)
-		require.NoError(t, s.Reap(t.Context(), f))
+		reapIdle(t, s, fc, f)
 		_, ok := fc.PodToFsvc.Load(f.Name)
 		assert.True(t, ok, "labeled pod must survive Reap")
 	})
@@ -220,9 +236,7 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 		// target drop). Pod must be reaped despite the function opting into PC.
 		f := idleFsvc()
 		f.Function.UID = uid
-		f.Atime = time.Now().Add(-time.Hour) // very idle
-		fc.PodToFsvc.Store(f.Name, f)
-		require.NoError(t, s.Reap(t.Context(), f))
+		reapIdle(t, s, fc, f)
 		_, ok := fc.PodToFsvc.Load(f.Name)
 		assert.False(t, ok, "unlabeled pod of PC function must be reaped")
 	})
@@ -236,10 +250,7 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 		}
 		f := idleFsvc()
 		f.Function.UID = uid
-		f.Atime = time.Now().Add(-time.Hour) // very idle
-		// Seed PodToFsvc so we can assert the entry is removed by Reap.
-		fc.PodToFsvc.Store(f.Name, f)
-		require.NoError(t, s.Reap(t.Context(), f))
+		reapIdle(t, s, fc, f)
 		// PodToFsvc entry must be gone — Reap proceeded past the PC
 		// exemption and called DeleteOldPoolCache → DeleteFunctionSvc,
 		// which removes the PodToFsvc entry.

@@ -14,6 +14,18 @@ The specs are the design source of truth for these protocols: change the protoco
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
+| `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
+
+## Idle pool eviction
+
+The reaper lists idle pods and then checks each candidate before eviction.
+The model follows one address and two pod identities within one function generation.
+R1 protects requests counted by the executor even when they outlive the idle threshold.
+R2 prevents an old scan from evicting a replacement.
+R3 requires a fresh age check under the same lock as deletion.
+The model abstracts router taps as timestamp updates.
+It excludes traffic that the executor has yet to observe, retention policy and Kubernetes cleanup.
+Run `go test -race -run TestPoolReap ./pkg/executor/fscache` to exercise these checks.
 
 ## Pool handoff
 
@@ -73,6 +85,9 @@ java -jar tla2tools.jar -deadlock -config aliasgc-norecheck.cfg aliasgc.tla
 
 are **expected to fail** — each documents why a guard exists:
 
+- `poolreap-busy.cfg` omits the active request check and violates `R1NoBusyEviction`.
+- `poolreap-reuse.cfg` omits the identity check and violates `R2SamePod`.
+- `poolreap-split.cfg` allows a timestamp refresh after validation and violates `R3IdleAtEviction`.
 - `poolhandoff-extra.cfg` allows one extra send and violates `P1PodCapacity`.
 - `poolhandoff-block.cfg` allows cancellation to strand a sender and violates `P2CancelableSend`.
 - `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.

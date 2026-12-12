@@ -62,11 +62,11 @@ type (
 		WebsocketFsvc     sync.Map   // funcSvc-name -> bool: map[string]bool
 		// lock serializes the composite read/modify operations that the
 		// removed single-goroutine actor used to mutually exclude: the
-		// _touchByAddress Atime write against the ListOld/ListOldForPool/Log
+		// _touchByAddress Atime write against the ListOld/Log
 		// scans. The per-key stores (byFunction/byAddress/byFunctionUG and
 		// connFunctionCache) are independently synchronized.
 		//
-		// Boundary note: GetByFunction/GetFuncSvc/GetLiveByFunctionUID/AddFunc
+		// Boundary note: GetByFunction/GetLiveByFunctionUID
 		// also refresh fsvc.Atime, but WITHOUT this lock. That race predates
 		// the actor's removal (the actor never covered those paths either) and
 		// is intentionally left out of scope here; a new Atime writer that
@@ -156,17 +156,11 @@ func (fsc *FunctionServiceCache) ReserveCapacity(key crd.CacheKeyUG, concurrency
 func (fsc *FunctionServiceCache) GetFuncSvc(ctx context.Context, m *metav1.ObjectMeta, requestsPerPod int, concurrency int) (*FuncSvc, error) {
 	key := crd.CacheKeyUGFromMeta(m)
 
-	fsvc, err := fsc.connFunctionCache.GetSvcValue(ctx, key, requestsPerPod, concurrency)
+	svc, err := fsc.connFunctionCache.GetSvcValue(ctx, key, requestsPerPod, concurrency)
 	if err != nil {
 		fsc.logger.Info("Not found in Cache")
-		return nil, err
 	}
-
-	// update atime
-	fsvc.Atime = time.Now()
-
-	fsvcCopy := *fsvc
-	return &fsvcCopy, nil
+	return svc, err
 }
 
 // ListByFunctionUID returns every cached function service whose Function
@@ -262,10 +256,10 @@ func (fsc *FunctionServiceCache) GetLiveByFunctionUID(uid types.UID) (*FuncSvc, 
 
 // AddFunc adds a function service to pool cache.
 func (fsc *FunctionServiceCache) AddFunc(ctx context.Context, fsvc FuncSvc, requestsPerPod, svcsRetain int) {
-	fsc.connFunctionCache.SetSvcValue(ctx, crd.CacheKeyUGFromMeta(fsvc.Function), fsvc.Address, &fsvc, fsvc.CPULimit, requestsPerPod, svcsRetain)
 	now := time.Now()
 	fsvc.Ctime = now
 	fsvc.Atime = now
+	fsc.connFunctionCache.SetSvcValue(ctx, crd.CacheKeyUGFromMeta(fsvc.Function), fsvc.Address, &fsvc, fsvc.CPULimit, requestsPerPod, svcsRetain)
 }
 
 func (fsc *FunctionServiceCache) MarkFuncDeleted(key crd.CacheKeyUG) {
@@ -376,6 +370,10 @@ func (fsc *FunctionServiceCache) DeleteFunctionSvc(ctx context.Context, fsvc *Fu
 			"address", fsvc.Address,
 		)
 	}
+	fsc.forgetPod(fsvc)
+}
+
+func (fsc *FunctionServiceCache) forgetPod(fsvc *FuncSvc) {
 	// PodToFsvc and WebsocketFsvc are keyed by pod name (== fsvc.Name) and were
 	// never cleaned up, leaking one entry per specialized pod as pods churn.
 	// Both poolmgr cleanup paths (idle reaper and specialized-pod cleanup) route
@@ -397,12 +395,11 @@ func (fsc *FunctionServiceCache) DeleteOld(fsvc *FuncSvc, minAge time.Duration) 
 }
 
 // DeleteOldPoolCache deletes aged function service entries from pool cache.
-func (fsc *FunctionServiceCache) DeleteOldPoolCache(ctx context.Context, fsvc *FuncSvc, minAge time.Duration) (bool, error) {
-	if time.Since(fsvc.Atime) < minAge {
+func (fsc *FunctionServiceCache) DeleteOldPoolCache(_ context.Context, fsvc *FuncSvc, minAge time.Duration) (bool, error) {
+	if !fsc.connFunctionCache.deleteIdle(fsvc, minAge) {
 		return false, nil
 	}
-
-	fsc.DeleteFunctionSvc(ctx, fsvc)
+	fsc.forgetPod(fsvc)
 
 	return true, nil
 }
@@ -439,9 +436,6 @@ func (fsc *FunctionServiceCache) ListOld(age time.Duration) ([]*FuncSvc, error) 
 // doc for the RFC-0025 alias-retain semantics; nil keeps the pre-RFC-0025
 // behaviour.
 func (fsc *FunctionServiceCache) ListOldForPool(age time.Duration, retained func(uid types.UID, gen int64) bool) ([]*FuncSvc, error) {
-	fsc.lock.Lock()
-	defer fsc.lock.Unlock()
-
 	fscs := fsc.connFunctionCache.ListAvailableValue(retained)
 	funcObjects := make([]*FuncSvc, 0, len(fscs))
 	for _, fsvc := range fscs {
