@@ -27,6 +27,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolenv.tla` | Consistent environment reads during specialization and deployment updates | Pool manager |
 | `pooladopt.tla` | Restart adoption, pool ownership and concurrent specialization | Pool manager |
 | `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
+| `deploymentcache.tla` | Address sharing and deletion of deployment cache entries | Newdeploy and container executors |
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
@@ -55,6 +56,14 @@ It excludes leader election itself and work already dispatched when leadership c
 Run `go test -race -run 'TestL[12]' ./pkg/executor ./pkg/executor/fscache` to check the HTTP and publication paths.
 
 ## Deployment scale-down
+
+`deploymentcache` models two generations that share one Service address.
+D1 checks that removal preserves the remaining owners.
+The implementation counts those owners and shares one access time across them.
+D2 rejects an idle snapshot after another insertion reuses its function key.
+D3 requires an address tap or a request on either generation to invalidate an older idle scan.
+The model treats publication and a request as separate actions and excludes Kubernetes API calls.
+Run `go test -race -run 'TestD[123]' ./pkg/executor/fscache` for the cache checks.
 
 S1 checks the latest local access time before the executor sends a scale request.
 S2 checks that the deployment UID matches the scanned reference.
@@ -232,6 +241,11 @@ java -jar tla2tools.jar -deadlock -config aliasgc-norecheck.cfg aliasgc.tla
 
 are **expected to fail** — each documents why a guard exists:
 
+- `deploymentcache-single.cfg` overwrites a previous address owner and violates `D1AddressOwners`.
+- `deploymentcache-clear.cfg` removes all owners when one generation leaves and violates `D1AddressOwners`.
+- `deploymentcache-reuse.cfg` evicts a replacement with the same key and violates `D2KeepReplacement`.
+- `deploymentcache-stale.cfg` trusts an old idle scan and violates `D3KeepTouched`.
+- `deploymentcache-hit.cfg` refreshes only one generation on a cache hit and violates `D3KeepTouched`.
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.

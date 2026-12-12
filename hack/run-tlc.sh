@@ -114,7 +114,7 @@ for cfg in \
   queue.cfg workflowfold.cfg workflowbranch.cfg workflowregion.cfg workflowspill.cfg workflowtimer.cfg workflowstart.cfg \
   workflowadvance.cfg workflowdelivery.cfg workflowresponse.cfg workflowbackoff.cfg \
   eventlogsub.cfg quota.cfg aliasgc.cfg \
-  endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg idlescale.cfg \
+  endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg idlescale.cfg \
   poolhandoff.cfg pooladopt.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
   poolreap.cfg poolwait.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
@@ -175,6 +175,11 @@ for pair in \
   "poolreap-busy:R1NoBusyEviction" \
   "poolreap-reuse:R2SamePod" \
   "poolreap-split:R3IdleAtEviction" \
+  "deploymentcache-single:D1AddressOwners" \
+  "deploymentcache-clear:D1AddressOwners" \
+  "deploymentcache-reuse:D2KeepReplacement" \
+  "deploymentcache-stale:D3KeepTouched" \
+  "deploymentcache-hit:D3KeepTouched" \
   "idlescale-touch:S1StillIdle" \
   "idlescale-replace:S2SameDeployment" \
   "idlescale-blind:S3NoLostUpdate" \

@@ -39,13 +39,26 @@ type (
 
 		Ctime time.Time
 		Atime time.Time
+
+		// A deployment snapshot keeps the identity of its cache insertion.
+		// Neither the Service address nor a clock reading is unique.
+		entryID uint64
+	}
+
+	// addressActivity is shared by all entries for one deployment Service.
+	addressActivity struct {
+		owners int
+		atime  time.Time
 	}
 
 	// FunctionServiceCache represents the function service cache
 	FunctionServiceCache struct {
 		logger     logr.Logger
 		byFunction *cache.Cache[crd.CacheKeyUG, *FuncSvc]
-		byAddress  *cache.Cache[string, metav1.ObjectMeta]
+		// Live generations can share one Service. Router taps identify
+		// only the address, so every owner needs the same refresh.
+		byAddress   map[string]*addressActivity
+		nextEntryID uint64
 		// byFunctionUG is the UID-scoped secondary index over byFunction,
 		// keyed — like byFunction itself — by (UID, Generation). It must NOT
 		// collapse to a bare-UID key: RFC-0025 versioned projections share the
@@ -89,7 +102,7 @@ func MakeFunctionServiceCache(logger logr.Logger) *FunctionServiceCache {
 	return &FunctionServiceCache{
 		logger:            logger.WithName("function_service_cache"),
 		byFunction:        cache.MakeCache[crd.CacheKeyUG, *FuncSvc](0, 0),
-		byAddress:         cache.MakeCache[string, metav1.ObjectMeta](0, 0),
+		byAddress:         make(map[string]*addressActivity),
 		byFunctionUG:      cache.MakeCache[crd.CacheKeyUG, metav1.ObjectMeta](0, 0),
 		connFunctionCache: NewPoolCache(logger.WithName("conn_function_cache")),
 	}
@@ -134,11 +147,8 @@ func (fsc *FunctionServiceCache) GetByFunction(m *metav1.ObjectMeta) (*FuncSvc, 
 		return nil, err
 	}
 
-	// update atime
-	fsvc.Atime = time.Now()
-
-	fsvcCopy := *fsvc
-	return &fsvcCopy, nil
+	fsc.byAddress[fsvc.Address].atime = time.Now()
+	return fsc.snapshotLocked(fsvc), nil
 }
 
 // ReserveCapacity atomically checks the function's concurrency cap and
@@ -182,8 +192,7 @@ func (fsc *FunctionServiceCache) ListByFunctionUID(uid types.UID) []*FuncSvc {
 		if err != nil {
 			continue
 		}
-		fsvcCopy := *fsvc
-		fsvcs = append(fsvcs, &fsvcCopy)
+		fsvcs = append(fsvcs, fsc.snapshotLocked(fsvc))
 	}
 	return fsvcs
 }
@@ -212,8 +221,7 @@ func (fsc *FunctionServiceCache) ListByFunctionVersion(namespace, versionName st
 		if err != nil {
 			continue
 		}
-		fsvcCopy := *fsvc
-		fsvcs = append(fsvcs, &fsvcCopy)
+		fsvcs = append(fsvcs, fsc.snapshotLocked(fsvc))
 	}
 	return fsvcs
 }
@@ -250,11 +258,8 @@ func (fsc *FunctionServiceCache) GetLiveByFunctionUID(uid types.UID) (*FuncSvc, 
 		return nil, err
 	}
 
-	// update atime
-	fsvc.Atime = time.Now()
-
-	fsvcCopy := *fsvc
-	return &fsvcCopy, nil
+	fsc.byAddress[fsvc.Address].atime = time.Now()
+	return fsc.snapshotLocked(fsvc), nil
 }
 
 // AdoptPoolPod restores a specialized pod without charging a request or
@@ -341,19 +346,22 @@ func (fsc *FunctionServiceCache) Add(fsvc FuncSvc) (*FuncSvc, error) {
 	existing, err := fsc.byFunction.Set(crd.CacheKeyUGFromMeta(fsvc.Function), &fsvc)
 	if err != nil {
 		if IsNameExistError(err) {
-			existing.Atime = time.Now()
-			fCopy := *existing
-			return &fCopy, nil
+			fsc.byAddress[existing.Address].atime = time.Now()
+			return fsc.snapshotLocked(existing), nil
 		}
 		return nil, err
 	}
 	now := time.Now()
 	fsvc.Ctime = now
-	fsvc.Atime = now
-
-	// Add to byAddress cache. Ignore NameExists errors
-	// because of multiple-specialization. See issue #331.
-	fsc.byAddress.Upsert(fsvc.Address, *fsvc.Function)
+	fsc.nextEntryID++
+	fsvc.entryID = fsc.nextEntryID
+	activity := fsc.byAddress[fsvc.Address]
+	if activity == nil {
+		activity = &addressActivity{}
+		fsc.byAddress[fsvc.Address] = activity
+	}
+	activity.owners++
+	activity.atime = now
 
 	// Add to byFunctionUG index. Ignore NameExists errors
 	// because of multiple-specialization. See issue #331.
@@ -373,32 +381,22 @@ func (fsc *FunctionServiceCache) Add(fsvc FuncSvc) (*FuncSvc, error) {
 // specialization time.
 func (fsc *FunctionServiceCache) TouchByAddress(address string) error {
 	fsc.lock.Lock()
-	err := fsc._touchByAddress(address)
-	fsc.lock.Unlock()
-	if err != nil {
-		// Only an unknown address falls through to the pool cache; any other
-		// error class must surface rather than be masked by the fallback's
-		// own not-found. (The pool cache does its own locking, so the fallback
-		// runs without fsc.lock held.)
-		if !IsNotFoundError(err) {
-			return err
-		}
+	activity := fsc.byAddress[address]
+	if activity == nil {
+		fsc.lock.Unlock()
 		return fsc.connFunctionCache.TouchByAddress(address)
 	}
+	activity.atime = time.Now()
+	fsc.lock.Unlock()
 	return nil
 }
 
-func (fsc *FunctionServiceCache) _touchByAddress(address string) error {
-	m, err := fsc.byAddress.Get(address)
-	if err != nil {
-		return err
-	}
-	fsvc, err := fsc.byFunction.Get(crd.CacheKeyUGFromMeta(&m))
-	if err != nil {
-		return err
-	}
-	fsvc.Atime = time.Now()
-	return nil
+// snapshotLocked copies the shared access time so a caller never reads a
+// timestamp being updated by another generation or router tap.
+func (fsc *FunctionServiceCache) snapshotLocked(svc *FuncSvc) *FuncSvc {
+	snapshot := *svc
+	snapshot.Atime = fsc.byAddress[svc.Address].atime
+	return &snapshot
 }
 
 // DeleteEntry deletes a function service from cache. The byFunctionUG
@@ -411,10 +409,28 @@ func (fsc *FunctionServiceCache) DeleteEntry(fsvc *FuncSvc) {
 	fsc.lock.Lock()
 	defer fsc.lock.Unlock()
 
-	fsc.byFunction.Delete(crd.CacheKeyUGFromMeta(fsvc.Function))
-	fsc.byAddress.Delete(fsvc.Address)
-	fsc.byFunctionUG.Delete(crd.CacheKeyUGFromMeta(fsvc.Function))
-	metrics.ObserveFunctionRunningSeconds(context.Background(), fsvc.Function.Name, fsvc.Function.Namespace, fsvc.Atime.Sub(fsvc.Ctime).Seconds())
+	current, err := fsc.byFunction.Get(crd.CacheKeyUGFromMeta(fsvc.Function))
+	if err != nil || current.Address != fsvc.Address {
+		return
+	}
+	// A direct invalidation may supply the original value passed to Add.
+	// A cache snapshot must still identify the same insertion.
+	if fsvc.entryID != 0 && current.entryID != fsvc.entryID {
+		return
+	}
+	fsc.removeDeploymentLocked(current)
+}
+
+func (fsc *FunctionServiceCache) removeDeploymentLocked(svc *FuncSvc) {
+	key := crd.CacheKeyUGFromMeta(svc.Function)
+	fsc.byFunction.Delete(key)
+	fsc.byFunctionUG.Delete(key)
+	activity := fsc.byAddress[svc.Address]
+	activity.owners--
+	if activity.owners == 0 {
+		delete(fsc.byAddress, svc.Address)
+	}
+	metrics.ObserveFunctionRunningSeconds(context.Background(), svc.Function.Name, svc.Function.Namespace, activity.atime.Sub(svc.Ctime).Seconds())
 }
 
 // DeleteFunctionSvc removes only the pod that triggered cleanup.
@@ -440,14 +456,16 @@ func (fsc *FunctionServiceCache) forgetPod(fsvc *FuncSvc) {
 	}
 }
 
-// DeleteOld deletes aged function service entries from cache.
+// DeleteOld removes an idle deployment snapshot if it is still current.
 func (fsc *FunctionServiceCache) DeleteOld(fsvc *FuncSvc, minAge time.Duration) (bool, error) {
-	if time.Since(fsvc.Atime) < minAge {
+	fsc.lock.Lock()
+	defer fsc.lock.Unlock()
+
+	current := fsc.idleDeploymentLocked(fsvc, minAge)
+	if current == nil {
 		return false, nil
 	}
-
-	fsc.DeleteEntry(fsvc)
-
+	fsc.removeDeploymentLocked(current)
 	return true, nil
 }
 
@@ -478,8 +496,8 @@ func (fsc *FunctionServiceCache) ListOld(age time.Duration) ([]*FuncSvc, error) 
 			fsc.logger.Error(err, "error while getting service")
 			continue
 		}
-		if time.Since(fsvc.Atime) > age {
-			funcObjects = append(funcObjects, new(*fsvc))
+		if time.Since(fsc.byAddress[fsvc.Address].atime) > age {
+			funcObjects = append(funcObjects, fsc.snapshotLocked(fsvc))
 		}
 	}
 	return funcObjects, nil
@@ -490,9 +508,16 @@ func (fsc *FunctionServiceCache) ListOld(age time.Duration) ([]*FuncSvc, error) 
 func (fsc *FunctionServiceCache) StillIdle(candidate *FuncSvc, threshold time.Duration) bool {
 	fsc.lock.Lock()
 	defer fsc.lock.Unlock()
+	return fsc.idleDeploymentLocked(candidate, threshold) != nil
+}
+
+func (fsc *FunctionServiceCache) idleDeploymentLocked(candidate *FuncSvc, threshold time.Duration) *FuncSvc {
 	current, err := fsc.byFunction.Get(crd.CacheKeyUGFromMeta(candidate.Function))
-	return err == nil && current.Ctime.Equal(candidate.Ctime) && current.Address == candidate.Address &&
-		time.Since(current.Atime) >= threshold
+	if err != nil || current.entryID != candidate.entryID || current.Address != candidate.Address ||
+		time.Since(fsc.byAddress[current.Address].atime) < threshold {
+		return nil
+	}
+	return current
 }
 
 // ListOldForPool returns a list of aged function services in cache for
