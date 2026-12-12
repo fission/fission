@@ -51,12 +51,22 @@ type FunctionToolReconciler struct {
 
 	// Owned by the single Function worker. Retain only keys, since the
 	// Function, alias or snapshot can change while a name is contested.
-	waiting map[types.NamespacedName]string
-	enqueue func(ctrl.Request)
+	waiting  map[types.NamespacedName]string
+	enqueue  func(ctrl.Request)
+	isTenant func(string) bool // nil for a namespace-scoped cache
 }
 
 func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.isTenant != nil && req.NamespacedName == (types.NamespacedName{}) {
+		r.withdrawInactive()
+		return ctrl.Result{}, nil
+	}
 	delete(r.waiting, req.NamespacedName)
+	// An alias notification or a name retry can outlive tenant membership.
+	if r.isTenant != nil && !r.isTenant(req.Namespace) {
+		r.removeTool(req.NamespacedName)
+		return ctrl.Result{}, nil
+	}
 	fn := &fv1.Function{}
 	if err := r.client.Get(ctx, req.NamespacedName, fn); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -237,6 +247,21 @@ func (r *FunctionToolReconciler) resolveEntry(ctx context.Context, fn *fv1.Funct
 	entry := toolEntryFromFunction(versioning.VersionedFunction(fn, v))
 	entry.Alias = tc.Alias
 	return entry, nil
+}
+
+// Run on the Function worker so an earlier read cannot publish after
+// cleanup. Discard inactive contenders before releasing any names.
+func (r *FunctionToolReconciler) withdrawInactive() {
+	for nn := range r.waiting {
+		if !r.isTenant(nn.Namespace) {
+			delete(r.waiting, nn)
+		}
+	}
+	for _, nn := range r.reg.registeredFunctions() {
+		if !r.isTenant(nn.Namespace) {
+			r.removeTool(nn)
+		}
+	}
 }
 
 func (r *FunctionToolReconciler) waitForName(nn types.NamespacedName, name string) {

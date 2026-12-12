@@ -115,15 +115,22 @@ func tenantScopedPredicates(predicates []predicate.Predicate) []predicate.Predic
 }
 
 // TenantOnboardPredicate fires the FissionTenant re-enqueue watch on a tenant's
-// create and update (onboarding / re-onboarding), but not delete: offboarding
+// creation and replacement. A late finalizer or status update must not
+// restore membership after the resolver processes deletion. Offboarding
 // just stops admitting new events (the resolver-sync controller drops the
 // namespace from the live set), and there is nothing to re-converge. Exported so
 // reconcilers that build their own controller (e.g. the executor funcreconciler)
 // can wire the same FissionTenant watch as RegisterTenantScoped.
 func TenantOnboardPredicate() predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return true },
-		UpdateFunc:  func(event.UpdateEvent) bool { return true },
+		CreateFunc: func(e event.CreateEvent) bool {
+			return e.Object != nil && e.Object.GetDeletionTimestamp().IsZero()
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			// The target namespace is immutable. A coalesced replacement can
+			// reuse both name and generation, but has a new UID.
+			return e.ObjectNew != nil && e.ObjectNew.GetDeletionTimestamp().IsZero() && GenerationOrUIDChanged().Update(e)
+		},
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
@@ -158,7 +165,7 @@ func TenantReenqueueHandler(reader client.Reader, scheme *runtime.Scheme, proto 
 func tenantReenqueueMapFunc(reader client.Reader, scheme *runtime.Scheme, proto client.Object) handler.MapFunc {
 	return func(ctx context.Context, tenantObj client.Object) []reconcile.Request {
 		ft, ok := tenantObj.(*fv1.FissionTenant)
-		if !ok || ft.Spec.Namespace == "" {
+		if !ok || ft.Spec.Namespace == "" || !ft.DeletionTimestamp.IsZero() {
 			return nil
 		}
 		ns := ft.Spec.Namespace

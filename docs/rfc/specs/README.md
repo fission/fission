@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
 | `toolname.tla` | MCP tool name conflicts and owner withdrawal | RFC-0011 |
 | `triggerowner.tla` | HTTPTrigger replacement and stale reconciliation | RFC-0013 |
 | `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
@@ -149,6 +150,17 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Tenant removal and queued MCP updates
+
+`tooltenant` starts with an advertised tool and a pending Function event.
+It interleaves a membership change and cleanup with the worker's read and publication.
+After all work finishes, the removed tenant's tool must be absent even without a Function delete event.
+The model starts at the resolver update and assumes one replica with successful event delivery.
+It excludes API failures, multiple tenant changes and re-onboarding.
+`TestTenantOnboardPredicate` checks that status and finalizer updates cannot restore membership.
+`TestToolTenantWithdrawal` checks queued requests and transfer to another tenant.
+`TestMCPDynamicTenant` stages a new tool between disable and re-enable on a dynamic cluster.
 
 ## Releasing a contested MCP tool name
 
@@ -601,6 +613,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `tooltenant-finalizer.cfg` restores membership on a late finalizer update and violates `Membership`.
+- `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
+- `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
+- `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
 - `toolname-conflict.cfg` forgets a rejected contender and violates `Winner`.
 - `toolname-eviction.cfg` forgets an evicted contender and violates `Winner`.
 - `toolname-wake.cfg` omits the retry on release and violates `Winner`.

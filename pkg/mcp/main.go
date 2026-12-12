@@ -37,6 +37,8 @@ import (
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 	"github.com/fission/fission/pkg/router/streaming"
 	storagesvcClient "github.com/fission/fission/pkg/storagesvc/client"
+	"github.com/fission/fission/pkg/tenant"
+	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/crmanager"
 	"github.com/fission/fission/pkg/utils/httpserver"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
@@ -139,7 +141,22 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	}
 	// Both watches feed one worker. Even different Functions can compete for
 	// a tool name, so registry changes and SDK publication must stay ordered.
-	changes := make(chan event.GenericEvent)
+	changes := make(chan event.GenericEvent, 1)
+	if utils.CrdWatchClusterWide() {
+		r.isTenant = utils.DefaultNSResolver().IsTenant
+		// Enqueue cleanup after resolver updates. An empty key cannot identify
+		// a Function. Retry a busy channel via the resolver's hook backoff.
+		if err := tenant.AddResolverSync(crMgr, func() bool {
+			select {
+			case changes <- event.GenericEvent{Object: &fv1.Function{}}:
+				return false
+			default:
+				return true
+			}
+		}); err != nil {
+			return fmt.Errorf("registering MCP tenant sync: %w", err)
+		}
+	}
 	sources := []source.TypedSource[reconcile.Request]{
 		source.Channel(changes, &handler.EnqueueRequestForObject{}),
 		// Sources start before the worker. Use the same deduplicating queue for

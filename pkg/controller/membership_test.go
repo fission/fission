@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -108,4 +109,23 @@ func TestGenerationOrUIDChanged(t *testing.T) {
 	next.Generation = 1
 	next.UID = "new"
 	assert.True(t, p.Update(update))
+}
+
+func TestTenantOnboardPredicate(t *testing.T) {
+	t.Parallel()
+	p := TenantOnboardPredicate()
+	old := &fv1.FissionTenant{Name: "team", UID: "one", Generation: 1}
+	next := old.DeepCopy()
+	assert.True(t, p.Create(event.CreateEvent{Object: old}))
+	update := event.UpdateEvent{ObjectOld: old, ObjectNew: next}
+	next.ResourceVersion = "2"
+	assert.False(t, p.Update(update))
+	next.UID = "two"
+	assert.True(t, p.Update(update))
+	now := metav1.Now()
+	next.DeletionTimestamp = &now
+	next.Generation++
+	assert.False(t, p.Update(update))
+	assert.False(t, p.Create(event.CreateEvent{Object: next}))
+	assert.False(t, p.Delete(event.DeleteEvent{Object: next}))
 }

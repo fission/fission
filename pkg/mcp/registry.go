@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sync"
@@ -169,6 +170,13 @@ func (r *Registry) hasResolvedAlias(nn types.NamespacedName, uid types.UID, alia
 	name, ok := r.byFn[nn]
 	entry := r.byName[name]
 	return ok && entry.FunctionUID == uid && entry.Alias == alias
+}
+
+// Copy the keys before removing tools so cleanup never upgrades an RLock.
+func (r *Registry) registeredFunctions() []types.NamespacedName {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Collect(maps.Keys(r.byFn))
 }
 
 // HasFunction reports whether this function has a registered tool.

@@ -600,3 +600,49 @@ func TestToolNameHandoff(t *testing.T) {
 		}
 	}
 }
+
+// The tenant can disappear after a tool event enters the worker queue.
+// Cleanup must preserve unrelated tools and wake only live contenders.
+func TestToolTenantWithdrawal(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tool := func(ns, name, claim string) *fv1.Function {
+		fn := exposedFn(name, &fv1.ToolConfig{ToolName: claim, Description: name})
+		fn.Namespace = ns
+		return fn
+	}
+	owner := tool("before", "one", "shared")
+	stale := tool("before", "two", "shared")
+	active := tool("current", "three", "shared")
+	other := tool("current", "four", "other")
+	r, reg, _ := newReconciler(t, owner, stale, active, other)
+	members := map[string]bool{"before": true, "current": true}
+	r.isTenant = func(ns string) bool { return members[ns] }
+	var pending []ctrl.Request
+	r.enqueue = func(req ctrl.Request) { pending = append(pending, req) }
+	run := func(req ctrl.Request) {
+		t.Helper()
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+	request := func(fn *fv1.Function) ctrl.Request {
+		return ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fn)}
+	}
+	for _, fn := range []*fv1.Function{owner, stale, active, other} {
+		run(request(fn))
+	}
+	require.Equal(t, 2, reg.Len())
+	delete(members, "before")
+	run(ctrl.Request{})
+	assert.False(t, reg.HasFunction(client.ObjectKeyFromObject(owner)))
+	require.Equal(t, []ctrl.Request{request(active)}, pending)
+	run(pending[0])
+	run(request(stale))
+	run(request(owner))
+	assert.Empty(t, r.waiting)
+	assert.Equal(t, 2, reg.Len())
+	current, ok := reg.Lookup("shared")
+	require.True(t, ok)
+	assert.Equal(t, active.Namespace, current.Namespace)
+	assert.True(t, reg.HasFunction(client.ObjectKeyFromObject(other)))
+}
