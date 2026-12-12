@@ -27,7 +27,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/pkg/executor/fscache"
 	executorUtil "github.com/fission/fission/pkg/executor/util"
 	fetcherConfig "github.com/fission/fission/pkg/fetcher/config"
@@ -80,18 +79,6 @@ type (
 		// per-image idle reaper (RFC-0012): stored at creation and on every
 		// GET_POOL. Atomic so the reap pass can read it lock-free.
 		lastActive atomic.Int64
-		// podFSVCMap maps a specialized pod's name to the function it
-		// serves and its address, for the pool CPU-usage collector. Values
-		// are always podFuncSvc.
-		// TODO: move this field into fsCache
-		podFSVCMap sync.Map
-	}
-
-	// podFuncSvc is the podFSVCMap value: which function a specialized pod
-	// serves and where it is reachable.
-	podFuncSvc struct {
-		function crd.CacheKeyUG
-		address  string
 	}
 )
 
@@ -149,7 +136,6 @@ func MakeGenericPool(
 		readyPodQueue:         workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "readyPodQueue"}),
 		poolInstanceID:        uniuri.NewLen(8),
 		instanceID:            instanceID,
-		podFSVCMap:            sync.Map{},
 		podSpecPatch:          podSpecPatch,
 		enableOwnerReferences: utils.IsOwnerReferencesEnabled(),
 		lock:                  sync.Mutex{},
@@ -179,7 +165,7 @@ func (gp *GenericPool) setup(ctx context.Context) error {
 	// request-scoped ctx, which would cancel once the triggering request ends.
 	poolCtx, cancel := context.WithCancel(context.Background())
 	gp.cancelPoolCtx = cancel
-	go gp.updateCPUUtilizationSvc(poolCtx)
+	go gp.updateCPUUtilizationSvc(poolCtx, gp.env.UID)
 	return nil
 }
 
@@ -320,7 +306,6 @@ func (gp *GenericPool) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 	}
 
 	gp.fsCache.PodToFsvc.Store(pod.GetObjectMeta().GetName(), fsvc)
-	gp.podFSVCMap.Store(pod.Name, podFuncSvc{function: crd.CacheKeyUGFromMeta(fsvc.Function), address: fsvc.Address})
 	if reserved {
 		gp.fsCache.AddFunc(ctx, *fsvc, fn.GetRequestPerPod(), fn.GetRetainPods())
 	} else {

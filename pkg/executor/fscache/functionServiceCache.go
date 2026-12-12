@@ -302,9 +302,26 @@ func (fsc *FunctionServiceCache) MarkFuncDeleted(key crd.CacheKeyUG) {
 	fsc.connFunctionCache.MarkFuncDeleted(key)
 }
 
-// SetCPUUtilizaton updates/sets CPUutilization in the pool cache
-func (fsc *FunctionServiceCache) SetCPUUtilizaton(key crd.CacheKeyUG, svcHost string, cpuUsage resource.Quantity) {
-	fsc.connFunctionCache.SetCPUUtilization(key, svcHost, cpuUsage)
+// UpdatePodCPU uses the same pod index for adopted and freshly specialized
+// pods. A delayed sample must not penalize a new pod at the old address.
+func (fsc *FunctionServiceCache) UpdatePodCPU(env types.UID, namespace, name string, usage resource.Quantity) {
+	value, _ := fsc.PodToFsvc.Load(name)
+	pod, ok := value.(*FuncSvc)
+	if !ok || pod.Environment == nil || pod.Environment.UID != env ||
+		len(pod.KubernetesObjects) == 0 || pod.KubernetesObjects[0].Namespace != namespace {
+		return
+	}
+
+	c := fsc.connFunctionCache
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	group := c.cache[crd.CacheKeyUGFromMeta(pod.Function)]
+	if group == nil {
+		return
+	}
+	if info := group.svcs[pod.Address]; info != nil && samePoolPod(info.val, pod) {
+		info.currentCPUUsage = usage
+	}
 }
 
 // MarkAvailable marks the value at key [function][address] as available.
