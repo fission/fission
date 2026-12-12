@@ -132,15 +132,12 @@ type (
 		// functions are addressed via Istio services instead.
 		functionServicesEnabled bool
 
-		// fnSvcEnsured debounces ensureFunctionService per (function UID,
-		// version) -- see fnSvcKey: map[fnSvcKey]time.Time keyed on the
-		// struct (uid, versionLabel) pair (unversioned functions get
-		// version==""), holding the last successful-or-in-flight ensure per
-		// key so one version's debounce window never starves another's
-		// (RFC-0025). Entries are dropped on function delete
-		// (deleteFnSvcEnsuredForUID sweeps every version's entry for the
-		// UID) and on ensure failure (so the next request retries).
+		// fnSvcEnsured holds one *fnSvcAttempt per (Function UID, version).
+		// A generation change bypasses the debounce window immediately.
 		fnSvcEnsured sync.Map
+		// Serialize background writes with deletion for the same UID. A
+		// fixed set of locks bounds memory as Functions come and go.
+		fnSvcLocks [256]sync.Mutex
 
 		// provisioner maintains warm specialized pods for functions opted
 		// into ProvisionedConcurrency (RFC-0026). nil if the feature is

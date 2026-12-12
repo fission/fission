@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
 | `podcleanup.tla` | Delayed deletion of specialized pods | Pool manager |
 | `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
@@ -121,6 +122,21 @@ A failed list preserves all candidates.
 The model assumes one visible pod, a consistent scan and expired idle windows.
 It excludes informer lag during a scan and concurrent claims after the read.
 See `poolclaim` for the patch version check and `TestPoolClaim` and `TestReapSharedImage` for the Go tests.
+
+## Background Service publication
+
+The `servicepublish` model follows one Function UID and version through two generations,
+an older retry, deletion and a delayed request.
+The new generation must get its own publication attempt inside the previous debounce window.
+An old failure must preserve that attempt, and an old worker must not reverse a completed selector update.
+Cleanup waits for an active write before it lists Services.
+A worker that starts later must check that the Function still exists.
+
+The model covers a single executor and assumes successful API operations apart from the modeled failure.
+It excludes leader changes, ambiguous write timeouts and EndpointSlice propagation.
+`TestServiceAttemptHistory` checks concurrent claims with Porcupine.
+`TestServicePublication`, `TestServiceAttemptFailure` and `TestServiceCreateConflict` exercise the worker.
+`TestPoolmgrFunctionEndpointSlice` checks the published selector after a code update in Kubernetes.
 
 ## Tenant pods and Services
 
@@ -400,6 +416,11 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `servicepublish-debounce.cfg` suppresses the new generation and violates `NewGenerationScheduled`.
+- `servicepublish-stale.cfg` trusts a late request after cleanup and violates `NoResurrection`.
+- `servicepublish-overlap.cfg` lets cleanup finish during a write and violates `NoResurrection`.
+- `servicepublish-failure.cfg` drops the newer claim on failure and violates `PreserveNewer`.
+- `servicepublish-late.cfg` runs an obsolete job after a newer write and violates `MonotoneSelector`.
 - `poolplacement-tenant.cfg` searches the default workload namespace for a tenant pod and violates `PodFound`.
 - `poolplacement-reference.cfg` uses an omitted reference namespace and violates `ServicePlaced`.
 - `poolplacement-owner.cfg` ignores a new Function UID before the read and violates `KeepReplacement`.

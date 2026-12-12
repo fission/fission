@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -26,6 +26,7 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	executorUtil "github.com/fission/fission/pkg/executor/util"
+	fakefission "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 	"github.com/fission/fission/pkg/utils"
 )
 
@@ -379,27 +380,33 @@ func TestFnSvcEnsureKey(t *testing.T) {
 // ensure.
 func TestMaybeEnsureFunctionServiceDebouncePerVersion(t *testing.T) {
 	t.Parallel()
-	gpm, kubeClient := gpmForServiceTest(t)
-	gpm.functionServicesEnabled = true
+	synctest.Test(t, func(t *testing.T) {
+		gpm, kubeClient := gpmForServiceTest(t)
+		gpm.functionServicesEnabled = true
 
-	fnV1 := fnForService("hello", 3)
-	fnV1.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v1"}
-	fnV2 := fnForService("hello", 3)
-	fnV2.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v2"}
+		fnV1 := fnForService("hello", 3)
+		fnV1.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v1"}
+		fnV2 := fnForService("hello", 3)
+		fnV2.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v2"}
 
-	// v1's ensure is already inside its 30s debounce window.
-	gpm.fnSvcEnsured.Store(fnSvcEnsureKey(fnV1), time.Now())
+		live := fnForService("hello", 4)
+		gpm.fissionClient = fakefission.NewClientset(live, &fv1.FunctionVersion{
+			Name: "hello-v2", Namespace: live.Namespace,
+			Spec: fv1.FunctionVersionSpec{
+				FunctionName: live.Name, FunctionUID: live.UID, FunctionGeneration: fnV2.Generation,
+			},
+		})
 
-	gpm.maybeEnsureFunctionService(fnV2)
+		// v1's ensure is already inside its 30s debounce window.
+		require.NotNil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(fnV1), fnV1.Generation))
 
-	require.Eventually(t, func() bool {
+		gpm.maybeEnsureFunctionService(fnV2)
+
+		synctest.Wait()
 		_, err := kubeClient.CoreV1().Services("default").Get(t.Context(), functionServiceName(fnV2), metav1.GetOptions{})
-		return err == nil
-	}, 2*time.Second, 10*time.Millisecond, "v2's Service must be ensured despite v1's debounce window")
-
-	// v1 itself must still be debounced (not re-ensured) inside its window.
-	_, err := kubeClient.CoreV1().Services("default").Get(t.Context(), functionServiceName(fnV1), metav1.GetOptions{})
-	assert.True(t, kerrors.IsNotFound(err), "v1 must remain debounced inside its window")
+		require.NoError(t, err, "v2 must be published during v1's debounce window")
+		assert.Nil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(fnV1), fnV1.Generation))
+	})
 }
 
 // TestDeleteFnSvcEnsuredForUID pins the companion sweep: markFuncDeleted only
@@ -417,9 +424,9 @@ func TestDeleteFnSvcEnsuredForUID(t *testing.T) {
 	other := fnForService("other", 1)
 	other.UID = "uid-other"
 
-	gpm.fnSvcEnsured.Store(fnSvcEnsureKey(fnV1), time.Now())
-	gpm.fnSvcEnsured.Store(fnSvcEnsureKey(fnV2), time.Now())
-	gpm.fnSvcEnsured.Store(fnSvcEnsureKey(other), time.Now())
+	require.NotNil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(fnV1), fnV1.Generation))
+	require.NotNil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(fnV2), fnV2.Generation))
+	require.NotNil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(other), other.Generation))
 
 	gpm.deleteFnSvcEnsuredForUID(fnV1.UID)
 

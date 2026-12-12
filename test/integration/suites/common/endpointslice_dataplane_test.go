@@ -8,6 +8,7 @@ package common_test
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ import (
 func TestPoolmgrFunctionEndpointSlice(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -72,6 +73,22 @@ func TestPoolmgrFunctionEndpointSlice(t *testing.T) {
 	// is on; via the executor otherwise — both must serve).
 	body = f.Router(t).GetEventually(t, ctx, "/"+fnName, framework.BodyContains("hello"))
 	require.Contains(t, body, "hello")
+
+	// A generation change must bypass the previous debounce window.
+	// Stop invoking once the new code is served. A later cache hit must
+	// not be necessary to repair the selector.
+	next := writeNodeReturning(t, "updated", "updated")
+	ns.CLI(t, ctx, "fn", "update", "--name", fnName, "--code", next)
+	generation := strconv.FormatInt(ns.GetFunction(t, ctx, fnName).Generation, 10)
+	require.NotEqual(t, svc.Spec.Selector[fv1.FUNCTION_GENERATION], generation)
+	f.Router(t).GetEventually(t, ctx, "/"+fnName, framework.BodyContains("updated"))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got, err := ns.GetFunctionService(ctx, fnName)
+		require.NoError(c, err)
+		require.NotNil(c, got)
+		assert.Equal(c, generation, got.Spec.Selector[fv1.FUNCTION_GENERATION])
+	}, time.Minute, time.Second)
+	ns.WaitForFunctionEndpointsReady(t, ctx, fnName, 1, time.Minute)
 
 	// Function deletion removes the Service (reconciler hook / owner ref).
 	ns.CLI(t, ctx, "fn", "delete", "--name", fnName)
