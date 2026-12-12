@@ -8,6 +8,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `queue.tla` | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
 | `workflowfold.tla` | CAS-append event-log fold: racing reconcilers, crash/replan, retries, cancel, terminal stability | RFC-0021 `EventLog`, RFC-0022 engine |
 | `workflowbranch.tla` | Parallel-region protocol: concurrent branches over one CAS log, join discipline (unique, all-branches-ok), fail-fast, nothing-after-join | RFC-0022 phase 3 Parallel/Map |
+| `workflowresponse.tla` | Shutdown and timeout during HTTP response reads | RFC-0022 workflow engine |
 | `workflowdelivery.tla` | Function delivery identity across replay and retry | RFC-0022 workflow engine |
 | `workflowadvance.tla` | Choice and Catch cycles during replay | RFC-0022 workflow engine |
 | `workflowstart.tla` | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
@@ -120,10 +121,14 @@ It checks that different attempts have different keys and that a replay after lo
 It assumes atomic recording by the function.
 The Go tests check the HTTP header and the Node.js integration tests check delivery through the router.
 
+`workflowresponse` interrupts one request before or after the function sends its headers.
+The model assumes a store can accept an append after context cancellation.
+The controller must leave the attempt open on shutdown, route a timeout to its handler and classify a disconnect as a function error.
+
 Run the corresponding Go tests with the race detector.
 
 ```sh
-go test -race -run 'Test(W9|W1[0156789]|W20|LateWorkflowTimer|LegacyTimerAfterJoin|Cleanup)' ./pkg/workflow
+go test -race -run 'Test(W9|W1[0156789]|W20|WorkflowResponseInterruption|LateWorkflowTimer|LegacyTimerAfterJoin|Cleanup)' ./pkg/workflow
 ```
 
 ## Router endpoint cache
@@ -251,6 +256,8 @@ are **expected to fail** — each documents why a guard exists:
 - `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
 - `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
 - `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.
+- `workflowresponse-stop.cfg` records a failed attempt on shutdown and violates `W22ShutdownReplay`.
+- `workflowresponse-deadline.cfg` bypasses the timeout handler and violates `W23CatchTimeout`.
 - `workflowdelivery-legacy.cfg` omits state and region and violates `W20DistinctAttempts`.
 - `workflowdelivery-region.cfg` omits the region instance and violates `W20DistinctAttempts`.
 - `workflowdelivery-head.cfg` includes the current log position and violates `W21StableRedelivery`.

@@ -295,7 +295,13 @@ func (inv *Invoker) execute(iv invocation) outcome {
 		req.Header.Set("X-Fission-Workflow-Branch", iv.branch)
 	}
 
+	// The step deadline and shutdown context cover the entire exchange,
+	// including reads after the function has flushed its headers.
 	resp, err := inv.client.Do(req)
+	if err == nil {
+		defer resp.Body.Close()
+		body, err = io.ReadAll(io.LimitReader(resp.Body, maxResultBytes+1))
+	}
 	if err != nil {
 		if inv.baseCtx.Err() != nil {
 			// Process shutdown, not a step timeout: a pod restart must never
@@ -305,11 +311,6 @@ func (inv *Invoker) execute(iv invocation) outcome {
 		if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			return outcome{errorType: fv1.WorkflowErrTimeout, cause: causeOf(err)}
 		}
-		return outcome{errorType: fv1.WorkflowErrFunctionError, cause: causeOf(err)}
-	}
-	defer resp.Body.Close()
-	body, err = io.ReadAll(io.LimitReader(resp.Body, maxResultBytes+1))
-	if err != nil {
 		return outcome{errorType: fv1.WorkflowErrFunctionError, cause: causeOf(err)}
 	}
 	if len(body) > maxResultBytes {
