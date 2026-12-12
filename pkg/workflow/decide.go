@@ -136,9 +136,9 @@ func decideStep(s *RunState, branch, current string, rand func() float64) action
 	if !resolved {
 		return action{kind: actInvoke, branch: branch, state: current, attempt: attempt}
 	}
-	if res.Succeeded {
-		// Only reachable when a loop revisits a state (the fold advances past
-		// a fresh success): open the next attempt window.
+	if res.Succeeded || !s.shouldRetry(current, attempt, res.ErrorType) {
+		// The fold advanced past this result. A loop has returned to
+		// the task, so the previous visit needs no backoff timer.
 		return action{kind: actScheduleStep, branch: branch, state: current, attempt: attempt + 1}
 	}
 

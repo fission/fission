@@ -489,7 +489,7 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, doc any, deref
 // reschedules). Otherwise: the first matching Catch route advances with the
 // error object as the flowing document, or the failure goes run-level.
 func (s *RunState) applyStepFailure(e Event, deref derefFn) error {
-	if isRetryable(e.ErrorType) && int(e.Attempt) < s.maxAttempts(e.State) {
+	if s.shouldRetry(e.State, e.Attempt, e.ErrorType) {
 		return nil
 	}
 	st := s.Spec.States[e.State]
@@ -527,6 +527,12 @@ func (s *RunState) applyStepFailure(e Event, deref derefFn) error {
 	s.PendingError = e.ErrorType
 	s.Cause = e.Cause
 	return nil
+}
+
+// shouldRetry keeps failure routing and timer decisions consistent even
+// when a Catch path returns to a state that has a recorded failure.
+func (s *RunState) shouldRetry(state string, attempt int32, errorType string) bool {
+	return isRetryable(errorType) && int(attempt) < s.maxAttempts(state)
 }
 
 // isRetryable: only transport-class failures retry; permanent classes and

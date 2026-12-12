@@ -517,3 +517,37 @@ func TestW11ReplayWinningBytes(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, string(got) == string(winner), "late result overwrote the accepted result")
 }
+
+func TestEngineRetryThenCatchAndReturn(t *testing.T) {
+	t.Parallel()
+	spec := pipelineSpec()
+	a, b := spec.States["a"], spec.States["b"]
+	a.Next, b.Next = "done", "a"
+	a.Retry = &fv1.RetryPolicy{
+		MaxAttempts: new(2),
+		BackoffBase: &metav1.Duration{Duration: time.Millisecond},
+	}
+	a.Catch = []fv1.WorkflowCatchRoute{{ErrorType: fv1.WorkflowErrAll, Next: "b"}}
+	spec.States["a"], spec.States["b"] = a, b
+	h := newHarness(t, spec)
+	// Script by durable attempt so a duplicate request cannot change the
+	// outcome. The third invocation is the visit after b recovered.
+	h.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/fn-a") && r.Header.Get("X-Fission-Workflow-Attempt") != "3" {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+	state := h.drive(t, h.engine, 10*time.Second)
+	require.Equal(t, fv1.WorkflowRunSucceeded, state.Terminal)
+	history := h.log(t)
+	assert.Equal(t, 3, attempts(history, "a"))
+	assert.Equal(t, 1, attempts(history, "b"))
+	var timers []int32
+	for _, ev := range history {
+		if ev.Type == EvTimerFired {
+			timers = append(timers, ev.Attempt)
+		}
+	}
+	assert.Equal(t, []int32{1}, timers, "only the retry before Catch needs backoff")
+}
