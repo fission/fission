@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `routeowner.tla` | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
 | `claimcleanup.tla` | Failed specialization and Istio target cleanup | Pool manager |
 | `podaddress.tla` | Pod ownership at adoption and address validation on a cache hit | Pool manager |
 | `podpublish.tla` | Post-specialization writes during drain and pod replacement | RFC-0002 |
@@ -142,6 +143,19 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Route ownership after Function replacement
+
+`routeowner` starts with live and pinned routes.
+The Function disappears or a replacement takes its name at the same generation.
+An event or a resync must refresh both live handlers and remove the old version and alias routes.
+A suffix already registered for the new UID must survive the old owner's cleanup.
+
+The model assumes a settled informer snapshot for each pass.
+It excludes concurrent writes during the pass and the time before the mux swap.
+`TestRouteFunctionRecreation` covers deletion, combined events and resync.
+`TestReplaceSameGenerationHandlers` checks handler swaps.
+`TestOwnedFunctionKeepsNewSuffix` checks the ordering of route registration and cleanup.
 
 ## Cleaning up a failed claim
 
@@ -511,6 +525,11 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `routeowner-public.cfg` keeps the old trigger handler and violates `PublicCurrent`.
+- `routeowner-internal.cfg` keeps the old internal handler and violates `InternalCurrent`.
+- `routeowner-pin.cfg` projects an old snapshot onto the replacement and violates `DropPin`.
+- `routeowner-suffix.cfg` leaves an old internal route and violates `DropSuffix`.
+- `routeowner-fresh.cfg` removes a replacement's route and violates `KeepFresh`.
 - `claimcleanup-uid.cfg` deletes a replacement and violates `KeepReplacement`.
 - `claimcleanup-retry.cfg` loses the UID on a retry and violates `KeepReplacement`.
 - `claimcleanup-transient.cfg` abandons a failed delete and violates `RetireClaim`.

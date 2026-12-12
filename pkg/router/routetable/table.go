@@ -61,7 +61,7 @@ func (r *HandlerRef) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 // RouteSpec is one HTTPTrigger's derived route: identity + change-detection
 // fields, the match shape, and the swappable handler. Shape equality drives
-// the materializer; (TriggerGen, FnGens, AliasGens, StickyGen) equality
+// the materializer; (TriggerGen, FnUIDs, FnGens, AliasGens, StickyGen) equality
 // drives handler swaps.
 type RouteSpec struct {
 	// Identity / change detection. Generations (not ResourceVersions) on
@@ -82,6 +82,8 @@ type RouteSpec struct {
 	// NoChange. reindexLocked strips the "@version" suffix back to the live
 	// function's name when populating fnIndex — see its doc comment.
 	FnGens map[string]int64
+	// FnUIDs distinguishes a replacement at the same generation.
+	FnUIDs map[string]types.UID
 
 	// Match shape. Exactly one of ExactPath / PrefixPath may be empty; a
 	// non-slash trigger Prefix sets BOTH (the dual-registration pair —
@@ -169,7 +171,8 @@ type InternalKey struct {
 // so it never shape-changes in place — only insert and delete touch the
 // internal mux.
 type InternalSpec struct {
-	Key InternalKey
+	Key         InternalKey
+	FunctionUID types.UID
 	// Revision is any value whose change means the handler must be rebuilt —
 	// the live Function's Generation for plain internal routes, a derived
 	// identity hash for alias/version routes.
@@ -266,12 +269,13 @@ func (t *Table) ApplyTrigger(spec *RouteSpec, build func() http.Handler) ApplyRe
 		return ShapeChanged
 	}
 	if old.shapeEqual(spec) {
-		if old.TriggerGen == spec.TriggerGen && maps.Equal(old.FnGens, spec.FnGens) &&
+		if old.TriggerGen == spec.TriggerGen && maps.Equal(old.FnUIDs, spec.FnUIDs) && maps.Equal(old.FnGens, spec.FnGens) &&
 			maps.Equal(old.AliasGens, spec.AliasGens) && old.StickyGen == spec.StickyGen {
 			return NoChange
 		}
 		old.Handler.Swap(build())
 		old.TriggerGen = spec.TriggerGen
+		old.FnUIDs = spec.FnUIDs
 		old.FnGens = spec.FnGens
 		old.AliasGens = spec.AliasGens
 		old.StickyGen = spec.StickyGen
@@ -340,19 +344,55 @@ func (t *Table) DeleteTriggerByName(key types.NamespacedName) ApplyResult {
 // which makes each distinct FunctionVersion's Generation unique) is a pure
 // handler swap; same revision is NoChange.
 func (t *Table) ApplyFunction(key InternalKey, revision int64, build func() http.Handler) ApplyResult {
+	return t.ApplyOwnedFunction(key, "", revision, build)
+}
+
+// ApplyOwnedFunction additionally checks the live Function UID. A replacement
+// can arrive without a separate delete event. Only then scan for old suffixes,
+// preserving alias/version routes already reconciled for the new owner.
+func (t *Table) ApplyOwnedFunction(key InternalKey, uid types.UID, revision int64, build func() http.Handler) ApplyResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	old, ok := t.internal[key]
 	if !ok {
-		t.internal[key] = &InternalSpec{Key: key, Revision: revision, Handler: NewHandlerRef(build())}
+		t.internal[key] = &InternalSpec{Key: key, FunctionUID: uid, Revision: revision, Handler: NewHandlerRef(build())}
 		return ShapeChanged
 	}
-	if old.Revision == revision {
+	if old.FunctionUID == uid && old.Revision == revision {
 		return NoChange
 	}
 	old.Handler.Swap(build())
 	old.Revision = revision
+	replaced := old.FunctionUID != uid
+	old.FunctionUID = uid
+	if replaced && key.Suffix == "" {
+		changed := false
+		for k, route := range t.internal {
+			if k.NamespacedName == key.NamespacedName && route.FunctionUID != uid {
+				delete(t.internal, k)
+				changed = true
+			}
+		}
+		if changed {
+			return ShapeChanged
+		}
+	}
 	return HandlerSwapped
+}
+
+// DeleteFunctionRoutes removes the plain route and all its pins when
+// the live Function disappears, even if the alias and version CRs remain.
+func (t *Table) DeleteFunctionRoutes(key types.NamespacedName) ApplyResult {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	result := NoChange
+	for k := range t.internal {
+		if k.NamespacedName == key {
+			delete(t.internal, k)
+			result = ShapeChanged
+		}
+	}
+	return result
 }
 
 // DeleteFunction removes one internal-listener route by its exact key.

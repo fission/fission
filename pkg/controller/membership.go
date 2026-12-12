@@ -25,6 +25,15 @@ import (
 	"github.com/fission/fission/pkg/utils"
 )
 
+// GenerationOrUIDChanged admits spec changes and delete/recreate pairs
+// delivered as one update. Status writes leave both fields unchanged.
+func GenerationOrUIDChanged() predicate.Predicate {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		return e.ObjectOld != nil && e.ObjectNew != nil &&
+			(e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() || e.ObjectOld.GetUID() != e.ObjectNew.GetUID())
+	}}
+}
+
 // MembershipPredicate admits an object only when its namespace is in the
 // resolver's live tenant set. It is composed onto a reconciler's watch so that,
 // with a cluster-wide Fission-CRD cache (the Tier-A dynamic-watch model, where

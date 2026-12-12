@@ -29,6 +29,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -910,4 +911,40 @@ func TestAliasAsyncGCFallback(t *testing.T) {
 	fallbackAfter := scrapeCounterSum(t, ctx, f, "router", "fission_async_version_fallback_total")
 	assert.Greaterf(t, fallbackAfter, fallbackBefore,
 		"fission_async_version_fallback_total must increment when a version-pinned async delivery 404s and falls back")
+}
+
+// A version can outlive its Function while Kubernetes collects dependents.
+// Keep the version explicitly to exercise that window without racing GC.
+// The fixture deletes it during teardown.
+func TestRouteFunctionRecreation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+	f := framework.Connect(t)
+	af := newAliasFixture(t, f, "routeuid", "prod")
+	af.publishTwoVersions(t, ctx, f.Images().RequireNode(t), framework.FunctionOptions{Code: writeNodeReturning(t, "a", "old version")}, "--code", writeNodeReturning(t, "b", "old live"))
+	fc := f.FissionClient().CoreV1()
+	versions := fc.FunctionVersions(af.ns.Name)
+	functions := fc.Functions(af.ns.Name)
+	v, err := versions.Get(ctx, af.V1Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	v.OwnerReferences = nil
+	_, err = versions.Update(ctx, v, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	path := utils.UrlForFunction(af.FnName, af.ns.Name)
+	pinned := utils.UrlForFunctionRef(af.FnName, af.ns.Name, v.Name)
+	r := f.Router(t)
+	r.GetEventually(t, ctx, pinned, framework.BodyContains("old version"))
+	require.NoError(t, functions.Delete(ctx, af.FnName, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := functions.Get(ctx, af.FnName, metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	}, time.Minute, time.Second)
+	af.ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: af.FnName, Env: af.EnvName, Code: writeNodeReturning(t, "replacement", "new live")})
+	r.GetEventually(t, ctx, path, framework.BodyContains("new live"))
+	_, err = versions.Get(ctx, v.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	status, _, err := r.Get(ctx, pinned)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNotFound, status)
 }

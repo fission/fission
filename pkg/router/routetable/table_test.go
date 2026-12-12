@@ -435,3 +435,23 @@ func TestSnapshotDeterminismAndIsolation(t *testing.T) {
 	assert.Equal(t, 3, pub)
 	assert.Equal(t, 0, internal)
 }
+
+func TestOwnedFunctionKeepsNewSuffix(t *testing.T) {
+	t.Parallel()
+	tbl := New()
+	key := InternalKey{NamespacedName: types.NamespacedName{Namespace: "default", Name: "hello"}}
+	old, fresh, other := key, key, key
+	old.Suffix = "old"
+	fresh.Suffix = "new"
+	other.Namespace = "other"
+	build := func() http.Handler { return tagHandler("ok") }
+	tbl.ApplyOwnedFunction(key, "first", 1, build)
+	tbl.ApplyOwnedFunction(old, "first", 1, build)
+	tbl.ApplyOwnedFunction(fresh, "second", 1, build)
+	tbl.ApplyOwnedFunction(other, "other", 1, build)
+	require.Equal(t, ShapeChanged, tbl.ApplyOwnedFunction(key, "second", 1, build))
+	assert.ElementsMatch(t, []InternalKey{key, fresh, other}, tbl.InternalKeys())
+	assert.Equal(t, NoChange, tbl.ApplyOwnedFunction(key, "second", 1, build))
+	require.Equal(t, ShapeChanged, tbl.DeleteFunctionRoutes(key.NamespacedName))
+	assert.Equal(t, []InternalKey{other}, tbl.InternalKeys())
+}

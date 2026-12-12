@@ -221,9 +221,9 @@ func (frr *functionReferenceResolver) resolveVersionWithLive(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	if v.Spec.FunctionName != name {
-		return nil, fmt.Errorf("function version %s/%s belongs to function %q, not %q: %w",
-			namespace, version, v.Spec.FunctionName, name, errFunctionNotFound)
+	if !versioning.OwnedBy(v, live) {
+		return nil, fmt.Errorf("function version %s/%s does not belong to the current function %q: %w",
+			namespace, version, name, errFunctionNotFound)
 	}
 
 	return versioning.VersionedFunction(live, v), nil

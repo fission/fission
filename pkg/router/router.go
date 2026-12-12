@@ -767,9 +767,9 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		"router-httptrigger"); err != nil {
 		return fmt.Errorf("error registering httptrigger reconciler: %w", err)
 	}
-	if err := controller.RegisterTenantScoped(crMgr, &fv1.Function{},
+	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.Function{},
 		&functionReconciler{logger: logger.WithName("function_reconciler"), client: crMgr.GetClient(), ts: triggers},
-		"router-function"); err != nil {
+		"router-function", 0, controller.GenerationOrUIDChanged()); err != nil {
 		return fmt.Errorf("error registering function reconciler: %w", err)
 	}
 

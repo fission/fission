@@ -158,8 +158,10 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 
 	shape := deriveRouteShape(trigger)
 	fnGens := make(map[string]int64, len(rr.functionMap))
+	fnUIDs := make(map[string]types.UID, len(rr.functionMap))
 	for name, fn := range rr.functionMap {
 		fnGens[name] = fn.Generation
+		fnUIDs[name] = fn.UID
 	}
 	fnTimeout := fnTimeoutMap(rr.functionMap)
 	// StickyGen folds the sticky-config source function's Generation into the
@@ -179,6 +181,7 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 		Name:       trigger.Name,
 		TriggerGen: trigger.Generation,
 		FnGens:     fnGens,
+		FnUIDs:     fnUIDs,
 		AliasGens:  rr.AliasGens,
 		StickyGen:  stickyGen,
 		ExactPath:  shape.exactPath,
@@ -237,7 +240,7 @@ func (ts *HTTPTriggerSet) deleteTriggerIncremental(key types.NamespacedName) rou
 func (ts *HTTPTriggerSet) applyFunctionIncremental(ctx context.Context, fn *fv1.Function) (routetable.ApplyResult, error) {
 	key := types.NamespacedName{Namespace: fn.Namespace, Name: fn.Name}
 	fnTimeout := singleFnTimeout(fn)
-	res := ts.routeTable.ApplyFunction(routetable.InternalKey{NamespacedName: key}, fn.Generation, func() http.Handler {
+	res := ts.routeTable.ApplyOwnedFunction(routetable.InternalKey{NamespacedName: key}, fn.UID, fn.Generation, func() http.Handler {
 		return ts.buildInternalFunctionHandler(fn, fnTimeout)
 	})
 	routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", res.String())))
@@ -252,7 +255,7 @@ func (ts *HTTPTriggerSet) applyFunctionIncremental(ctx context.Context, fn *fv1.
 // cascades to its triggers (whose resolve now fails NotFound, dropping their
 // routes and marking FunctionNotFound).
 func (ts *HTTPTriggerSet) deleteFunctionIncremental(ctx context.Context, key types.NamespacedName) error {
-	if ts.routeTable.DeleteFunction(routetable.InternalKey{NamespacedName: key}) == routetable.ShapeChanged {
+	if ts.routeTable.DeleteFunctionRoutes(key) == routetable.ShapeChanged {
 		ts.signalMaterialize()
 		ts.updateRoutesGauge()
 	}
@@ -395,7 +398,7 @@ func (ts *HTTPTriggerSet) applyAliasInternalRoute(ctx context.Context, alias *fv
 	}
 
 	fnTimeout := fnTimeoutMap(rr.functionMap)
-	res := ts.routeTable.ApplyFunction(key, aliasRouteGeneration(alias, rr), func() http.Handler {
+	res := ts.routeTable.ApplyOwnedFunction(key, rr.stickySource.UID, aliasRouteGeneration(alias, rr), func() http.Handler {
 		return ts.buildInternalAliasHandler(alias.Name, rr, fnTimeout)
 	})
 	routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", res.String())))
@@ -521,7 +524,7 @@ func (ts *HTTPTriggerSet) applyVersionIncremental(ctx context.Context, v *fv1.Fu
 	}
 
 	fnTimeout := singleFnTimeout(fn)
-	res := ts.routeTable.ApplyFunction(key, fn.Generation, func() http.Handler {
+	res := ts.routeTable.ApplyOwnedFunction(key, fn.UID, fn.Generation, func() http.Handler {
 		return ts.buildInternalFunctionHandler(fn, fnTimeout)
 	})
 	routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", res.String())))
@@ -820,7 +823,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 		fnTimeout := singleFnTimeout(fn)
 		// Apply the internal route directly (no trigger cascade — the
 		// triggers are re-applied below in this same pass).
-		res := ts.routeTable.ApplyFunction(routetable.InternalKey{NamespacedName: key}, fn.Generation, func() http.Handler {
+		res := ts.routeTable.ApplyOwnedFunction(routetable.InternalKey{NamespacedName: key}, fn.UID, fn.Generation, func() http.Handler {
 			return ts.buildInternalFunctionHandler(fn, fnTimeout)
 		})
 		if res != routetable.NoChange {
