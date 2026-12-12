@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `claimcleanup.tla` | Failed specialization and Istio target cleanup | Pool manager |
 | `podaddress.tla` | Pod ownership at adoption and address validation on a cache hit | Pool manager |
 | `podpublish.tla` | Post-specialization writes during drain and pod replacement | RFC-0002 |
 | `idledrain.tla` | Idle pod identity during drain and deletion | RFC-0002 |
@@ -141,6 +142,19 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Cleaning up a failed claim
+
+`claimcleanup` follows a claimed pod after failed specialization,
+or an Istio target that must retire before the next claim.
+A replacement can take the name before the first delete or during a retry.
+Each delete must retain the UID of the observed pod.
+If the UID changes, Istio must stop and list the targets again on the next request.
+
+The model permits one transient failure or one lost response.
+It treats an accepted deletion as removal and excludes termination grace and Service propagation.
+`TestFailedClaimCleanup` checks cancellation and retries.
+`TestIstioClaimCleanupConflict` checks that a conflict stops specialization.
 
 ## Cached pod addresses
 
@@ -497,6 +511,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `claimcleanup-uid.cfg` deletes a replacement and violates `KeepReplacement`.
+- `claimcleanup-retry.cfg` loses the UID on a retry and violates `KeepReplacement`.
+- `claimcleanup-transient.cfg` abandons a failed delete and violates `RetireClaim`.
+- `claimcleanup-conflict.cfg` claims after a conflict and violates `NoAmbiguousClaim`.
 - `podaddress-stamp.cfg` adopts a replacement and violates `StampObserved`.
 - `podaddress-uid.cfg` trusts a reused address and violates `RouteObserved`.
 - `podaddress-host.cfg` accepts a partial IP match and violates `ExactAddress`.

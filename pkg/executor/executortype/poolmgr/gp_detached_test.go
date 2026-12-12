@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -136,4 +137,71 @@ func TestPodRuntimeAddress(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "10.0.0.1:8888", podRuntimeAddress("10.0.0.1"))
 	assert.Equal(t, "[2001:db8::1]:8888", podRuntimeAddress("2001:db8::1"))
+}
+
+func TestFailedClaimCleanup(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"transient", "lost reply", "replacement on retry"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				pod := &apiv1.Pod{Name: "failed", Namespace: "default", UID: "first"}
+				kc := fake.NewSimpleClientset(pod)
+				gp := &GenericPool{kubernetesClient: kc, logger: logr.Discard(), fnNamespace: pod.Namespace}
+				res := apiv1.SchemeGroupVersion.WithResource("pods")
+				first := true
+				kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+					assert.Equal(t, &metav1.Preconditions{UID: &pod.UID}, pre)
+					if first {
+						first = false
+						if phase != "transient" {
+							assert.NoError(t, kc.Tracker().Delete(res, pod.Namespace, pod.Name))
+						}
+						if phase == "replacement on retry" {
+							next := pod.DeepCopy()
+							next.UID = "second"
+							assert.NoError(t, kc.Tracker().Create(res, next, pod.Namespace))
+						}
+						return true, nil, assert.AnError
+					}
+					if phase == "replacement on retry" && pre != nil && pre.UID != nil && *pre.UID == pod.UID {
+						return true, nil, apierrors.NewConflict(res.GroupResource(), pod.Name, assert.AnError)
+					}
+					return false, nil, nil
+				})
+				parent, cancel := context.WithCancel(t.Context())
+				cancel()
+				gp.scheduleDeletePod(parent, pod.Name, pod.UID)
+				time.Sleep(detachedWriteTimeout)
+				synctest.Wait()
+				require.Len(t, kc.Actions(), 2)
+				got, err := kc.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+				if phase == "replacement on retry" {
+					require.NoError(t, err)
+					assert.Equal(t, "second", string(got.UID))
+				} else {
+					assert.True(t, apierrors.IsNotFound(err))
+				}
+			})
+		})
+	}
+}
+
+func TestIstioClaimCleanupConflict(t *testing.T) {
+	t.Parallel()
+	fn := fnForService("hello", 1)
+	pod := &apiv1.Pod{Name: "old", Namespace: fn.Namespace, UID: "listed", Labels: map[string]string{
+		fv1.FUNCTION_NAME: fn.Name, fv1.FUNCTION_UID: string(fn.UID),
+	}}
+	kc := fake.NewSimpleClientset(pod)
+	gp := &GenericPool{kubernetesClient: kc, logger: logr.Discard(), fnNamespace: pod.Namespace, env: newTestEnv(), useIstio: true}
+	conflict := apierrors.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)
+	kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		assert.Equal(t, &metav1.Preconditions{UID: &pod.UID}, a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions)
+		return true, nil, conflict
+	})
+	_, err := gp.snapshot().getFuncSvc(t.Context(), fn, false)
+	require.ErrorIs(t, err, conflict)
+	require.Len(t, kc.Actions(), 2, "a conflicted target requires a fresh list before another claim")
 }

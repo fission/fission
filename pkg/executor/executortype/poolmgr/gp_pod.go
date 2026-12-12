@@ -13,9 +13,11 @@ import (
 	"time"
 
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sTypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -252,16 +254,30 @@ func (gp poolSnapshot) specializedPodLabels(metadata *metav1.ObjectMeta) map[str
 	return label
 }
 
-func (gp *GenericPool) scheduleDeletePod(ctx context.Context, name string) {
-	// The sleep allows debugging or collecting logs from the pod before it's
-	// cleaned up.  (We need a better solutions for both those things; log
-	// aggregation and storage will help.)
-	gp.logger.Info("error in pod - scheduling cleanup", "pod", name)
-	err := gp.kubernetesClient.CoreV1().Pods(gp.fnNamespace).Delete(ctx, name, metav1.DeleteOptions{})
-	if err != nil {
-		gp.logger.Error(err,
-			"error deleting pod", "name", name,
-			"namespace", gp.fnNamespace,
-		)
+// A failed specialization has no cache entry for the idle reaper to
+// revisit. Finish cleanup even if the specialization request was cancelled.
+func (gp *GenericPool) scheduleDeletePod(ctx context.Context, name string, uid k8sTypes.UID) {
+	gp.runDetached(ctx, "delete failed pool pod "+name, func(dctx context.Context) {
+		if err := gp.deletePoolPod(dctx, name, uid); err != nil && !apierrors.IsConflict(err) {
+			gp.logger.Error(err, "error deleting failed pool pod", "pod", name, "namespace", gp.fnNamespace)
+		}
+	})
+}
+
+// Keep the observed UID even if a delete succeeded but its reply was lost.
+// A conflict tells the Istio caller to re-list before another claim.
+func (gp *GenericPool) deletePoolPod(ctx context.Context, name string, uid k8sTypes.UID) error {
+	if uid == "" {
+		return fmt.Errorf("missing UID for pool pod %s/%s", gp.fnNamespace, name)
 	}
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
+	return retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return ctx.Err() == nil && !apierrors.IsConflict(err) && !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err)
+	}, func() error {
+		err := gp.kubernetesClient.CoreV1().Pods(gp.fnNamespace).Delete(ctx, name, opts)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	})
 }

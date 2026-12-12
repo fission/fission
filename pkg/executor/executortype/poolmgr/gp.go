@@ -219,8 +219,8 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 		// and make sure that there is only one pod behind the service
 
 		sel := map[string]string{
-			"functionName": fn.Name,
-			"functionUid":  string(fn.UID),
+			fv1.FUNCTION_NAME: fn.Name,
+			fv1.FUNCTION_UID:  string(fn.UID),
 		}
 		podList, err := gp.kubernetesClient.CoreV1().Pods(gp.fnNamespace).List(ctx, metav1.ListOptions{
 			LabelSelector: labels.Set(sel).AsSelector().String(),
@@ -229,10 +229,13 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 			return nil, err
 		}
 
-		// Remove old versions function pods
-		for _, pod := range podList.Items {
-			// Delete pod no matter what status it is
-			gp.kubernetesClient.CoreV1().Pods(gp.fnNamespace).Delete(ctx, pod.ObjectMeta.Name, metav1.DeleteOptions{}) // nolint errcheck
+		// If the target changed, a new claim must start with a fresh
+		// list. Continuing would leave two pods behind the Istio Service.
+		for i := range podList.Items {
+			pod := &podList.Items[i]
+			if err := gp.deletePoolPod(ctx, pod.Name, pod.UID); err != nil {
+				return nil, fmt.Errorf("retire Istio target %s: %w", pod.Name, err)
+			}
 		}
 	}
 
@@ -261,7 +264,7 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 	// follow-up work.
 	err = gp.specializePod(ctx, pod, fn)
 	if err != nil {
-		go gp.scheduleDeletePod(context.Background(), pod.Name)
+		gp.scheduleDeletePod(ctx, pod.Name, pod.UID)
 		return nil, err
 	}
 	logger.Info("specialized pod", "pod", pod.Name, "podNamespace", pod.Namespace, "podIP", pod.Status.PodIP)
@@ -275,11 +278,11 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 
 		svc, err := gp.createSvc(ctx, svcName, funcLabels)
 		if err != nil {
-			go gp.scheduleDeletePod(context.Background(), pod.Name)
+			gp.scheduleDeletePod(ctx, pod.Name, pod.UID)
 			return nil, err
 		}
 		if svc.Name != svcName {
-			go gp.scheduleDeletePod(context.Background(), pod.Name)
+			gp.scheduleDeletePod(ctx, pod.Name, pod.UID)
 			return nil, fmt.Errorf("sanity check failed for svc %s", svc.Name)
 		}
 
