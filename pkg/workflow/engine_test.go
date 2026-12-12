@@ -163,12 +163,9 @@ func (h *harness) callCount(name string) int {
 // Assert retry policy here rather than on the harness call counter. The
 // engine guarantees exactly one EvStepScheduled and one result per attempt
 // (W1/W2) — it does not guarantee exactly one HTTP delivery per attempt.
-// execute() sets X-Fission-Workflow-{Run,Attempt} precisely because
-// delivery is at-least-once and functions are expected to dedup on that
-// pair: a redelivered attempt re-runs the side effect, and its result then
-// loses the append guard, leaving the log correct and the call counter
-// high. Asserting an exact call count therefore tests a property the
-// design deliberately does not offer, and fails under CI contention.
+// Functions can use X-Fission-Workflow-Attempt-Key to deduplicate
+// deliveries. The harness counts every call, including duplicate results
+// discarded by the append guard.
 func attempts(log []Event, state string) int {
 	n := 0
 	for _, e := range log {

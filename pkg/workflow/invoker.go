@@ -198,8 +198,8 @@ func (inv *Invoker) run(iv invocation) {
 }
 
 // attemptKey identifies one attempt of one step for the inflight and done
-// sets. Dispatch, markDone and the tests must all build it here: two spellings
-// that drift apart would make the completed-attempt guard silently miss.
+// sets and the function-facing attempt header. Use one spelling throughout.
+// Changing this encoding across releases would break replay deduplication.
 //
 // The region instance is part of the key: every Parallel/Map region starts
 // fresh branch mini-runs, so successive regions (or one region re-entered by
@@ -286,7 +286,9 @@ func (inv *Invoker) execute(iv invocation) outcome {
 		return outcome{errorType: fv1.WorkflowErrFunctionError, cause: causeOf(err)}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	// Idempotency contract: functions dedup on (run, attempt).
+	// An attempt number is local to a state and branch instance. Send
+	// the stable identity used by Dispatch, including the region.
+	req.Header.Set("X-Fission-Workflow-Attempt-Key", attemptKey(iv))
 	req.Header.Set("X-Fission-Workflow-Run", iv.runUID)
 	req.Header.Set("X-Fission-Workflow-Attempt", strconv.Itoa(int(iv.attempt)))
 	if iv.branch != "" {

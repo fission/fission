@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -355,4 +356,51 @@ func TestW10OwnTimer(t *testing.T) {
 		regions = append(regions, tm.Region)
 	}
 	require.ElementsMatch(t, []string{"fan@0", "fan@5"}, regions)
+}
+
+func TestW20DistinctAttemptsAndW21StableRedelivery(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(r.Header)
+	}))
+	t.Cleanup(srv.Close)
+	spec := pipelineSpec()
+	deliver := func(iv invocation) string {
+		t.Helper()
+		inv := NewInvoker(InvokerOptions{Client: srv.Client(), RouterURL: srv.URL, BaseCtx: t.Context()})
+		result := inv.execute(iv)
+		require.True(t, result.succeeded, "%s", result.cause)
+		var headers http.Header
+		require.NoError(t, json.Unmarshal(result.body, &headers))
+		assert.Equal(t, iv.runUID, headers.Get("X-Fission-Workflow-Run"))
+		assert.Equal(t, iv.branch, headers.Get("X-Fission-Workflow-Branch"))
+		assert.Equal(t, strconv.Itoa(int(iv.attempt)), headers.Get("X-Fission-Workflow-Attempt"))
+		return headers.Get("X-Fission-Workflow-Attempt-Key")
+	}
+
+	// Every state calls the same function. Vary each identity field alone.
+	seen := make(map[string]bool)
+	for _, iv := range []invocation{
+		{runUID: "r1", state: "x", attempt: 1},
+		{runUID: "r2", state: "x", attempt: 1},
+		{runUID: "r1", state: "y", attempt: 1},
+		{runUID: "r1", state: "x", attempt: 2},
+		{runUID: "r1", state: "x", attempt: 1, branch: "0", region: "fan@1"},
+		{runUID: "r1", state: "x", attempt: 1, branch: "1", region: "fan@1"},
+		{runUID: "r1", state: "x", attempt: 1, branch: "0", region: "fan@5"},
+	} {
+		iv.stateSpec = spec.States["a"]
+		iv.namespace = "default"
+		iv.expectedSeq = 7
+		key := deliver(iv)
+		require.NotEmpty(t, key)
+		assert.NotContains(t, seen, key)
+		seen[key] = true
+		iv.expectedSeq++ // another branch made progress before replay
+		assert.Equal(t, key, deliver(iv))
+	}
+
+	// Pin the wire format across controller upgrades.
+	assert.Contains(t, seen, "r1///x/1")
+	assert.Contains(t, seen, "r1/fan@5/0/x/1")
 }

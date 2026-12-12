@@ -215,7 +215,17 @@ The reconcile loop is a pure fold:
    Request body = the state's shaped input; per-step `Timeout` on the request context.
 5. The worker `Append`s `StepSucceeded{outputRef}` or `StepFailed{errorType, cause}` (classified per the error model above) with CAS again, and pushes the wake channel; the next reconcile continues the fold.
 
-Crash safety: if the controller dies between `StepScheduled` and the completion event, restart re-reads the log, sees a scheduled-but-unfinished step, and re-invokes it — hence at-least-once, hence documented idempotency expectations (`X-Fission-Workflow-Run` + `X-Fission-Workflow-Attempt` headers are sent so functions can dedup).
+If the controller stops after `StepScheduled` and before the result event, the next controller can invoke the same attempt again.
+Functions that need to suppress duplicate deliveries can use `X-Fission-Workflow-Attempt-Key` as an opaque key.
+Record this key atomically with the effect and retain the result so a repeated delivery can return it.
+The key identifies the run UID, region instance, branch, state and attempt number.
+A policy retry starts a new attempt with a different key.
+For effects that must occur only once across retries, use a business identifier that spans attempts.
+
+The existing `X-Fission-Workflow-Run`, `X-Fission-Workflow-Attempt` and optional `X-Fission-Workflow-Branch` headers remain available.
+They cannot distinguish two states that call the same function or a later visit to the same parallel region.
+Older controllers omit the new header.
+During a rolling upgrade, use an application key if you need to deduplicate across controller versions.
 Retry policy failures append `StepFailed` and either reschedule (attempt+1, backoff delay via a Queue message, below) or route through `Catch`; exhausted retries with no catch fail the run.
 Large step outputs (> 64KiB) are stored as a KV entry (`Scope{Namespace: ns, Owner: "workflowrun/<name>", Keyspace: "io"}`, matching RFC-0021's `<kind>/<name>` owner format) and referenced from the event, keeping the log lean.
 
