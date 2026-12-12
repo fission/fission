@@ -88,9 +88,10 @@ func (c *PoolCache) MarkFuncDeleted(function crd.CacheKeyUG) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	for key := range c.cache {
+	for key, group := range c.cache {
 		if key.UID == function.UID {
-			c.cache[key].deleted = true
+			group.deleted = true
+			c.pruneDeletedLocked(key, group)
 		}
 	}
 }
@@ -407,11 +408,10 @@ func (c *PoolCache) SetCPUUtilization(function crd.CacheKeyUG, address string, c
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if _, ok := c.cache[function]; !ok {
-		c.cache[function] = NewFuncSvcGroup()
-	}
-	if _, ok := c.cache[function].svcs[address]; ok {
-		c.cache[function].svcs[address].currentCPUUsage = cpuUsage
+	if group := c.cache[function]; group != nil {
+		if svc := group.svcs[address]; svc != nil {
+			svc.currentCPUUsage = cpuUsage
+		}
 	}
 }
 
@@ -478,9 +478,15 @@ func (c *PoolCache) deleteIdle(candidate *FuncSvc, minAge time.Duration) bool {
 func (c *PoolCache) deleteLocked(function crd.CacheKeyUG, address string) {
 	if group := c.cache[function]; group != nil {
 		delete(group.svcs, address)
-		if group.deleted && len(group.svcs) == 0 {
-			delete(c.cache, function)
-		}
+		c.pruneDeletedLocked(function, group)
+	}
+}
+
+// The last pod can disappear while a specialization still owns the
+// group's queue. Keep the queue and deletion flag until it finishes.
+func (c *PoolCache) pruneDeletedLocked(function crd.CacheKeyUG, group *funcSvcGroup) {
+	if group.deleted && len(group.svcs) == 0 && group.svcWaiting == 0 {
+		delete(c.cache, function)
 	}
 }
 
@@ -496,6 +502,7 @@ func (c *PoolCache) MarkSpecializationFailure(function crd.CacheKeyUG) {
 		if grp.svcWaiting > grp.queue.Len() {
 			grp.svcWaiting--
 			grp.wakeStranded()
+			c.pruneDeletedLocked(function, grp)
 		}
 	}
 }

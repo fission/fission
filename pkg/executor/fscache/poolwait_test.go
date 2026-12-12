@@ -96,3 +96,53 @@ func TestL2UnreservedPublication(t *testing.T) {
 	fc.MarkSpecializationFailure(key)
 	require.NoError(t, fc.ReserveCapacity(key, 2, 0))
 }
+
+func TestW1LastPodDeletion(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := NewPoolCache(logr.Discard())
+		key := crd.CacheKeyUG{UID: "fn"}
+		for range 2 {
+			require.NoError(t, c.ReserveCapacity(key, 2, 0))
+		}
+		c.SetSvcValue(t.Context(), key, "old", &FuncSvc{}, resource.Quantity{}, 2, 0)
+		c.SetCPUUtilization(key, "old", resource.MustParse("1"))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := c.GetSvcValue(ctx, key, 2, 2)
+			result <- err
+		}()
+		synctest.Wait()
+		require.Empty(t, result)
+		c.MarkFuncDeleted(key)
+		require.NoError(t, c.DeleteValue(ctx, key, "old"))
+		c.SetSvcValue(ctx, key, "new", &FuncSvc{}, resource.Quantity{}, 2, 1)
+		synctest.Wait()
+		require.Len(t, result, 1, "the pending pod must still reach the queued caller")
+		require.NoError(t, <-result)
+		require.True(t, c.cache[key].deleted)
+		require.NoError(t, c.DeleteValue(ctx, key, "new"))
+		require.NotContains(t, c.cache, key)
+	})
+}
+
+func TestDeletedGroupCleanup(t *testing.T) {
+	t.Parallel()
+	for _, deleteFirst := range []bool{true, false} {
+		c := NewPoolCache(logr.Discard())
+		key := crd.CacheKeyUG{UID: "fn"}
+		require.NoError(t, c.ReserveCapacity(key, 1, 0))
+		if deleteFirst {
+			c.MarkFuncDeleted(key)
+		}
+		c.MarkSpecializationFailure(key)
+		if !deleteFirst {
+			c.MarkFuncDeleted(key)
+		}
+		require.NotContains(t, c.cache, key)
+		c.SetCPUUtilization(key, "old", resource.MustParse("1"))
+		require.NotContains(t, c.cache, key)
+	}
+}

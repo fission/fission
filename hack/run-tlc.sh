@@ -92,6 +92,7 @@ for pair in \
   "idlescale-replace:S2SameDeployment" \
   "idlescale-blind:S3NoLostUpdate" \
   "slicehandoff-detached:H1PublishedSliceReachable" \
+  "poolwait-evict:W1HasProvider" \
   "poolwait-hot:W1HasProvider" \
   "poolwait-stranded:W1HasProvider" \
   "leaderreserve-leak:L1NoLeak" \

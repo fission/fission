@@ -131,6 +131,7 @@ are **expected to fail** — each documents why a guard exists:
 - `poolreap-split.cfg` allows a timestamp refresh after validation and violates `R3IdleAtEviction`.
 - `leaderreserve-leak.cfg` skips cleanup after leadership loss and violates `L1NoLeak`.
 - `leaderreserve-foreign.cfg` decrements without ownership and violates `L2NoForeignRelease`.
+- `poolwait-evict.cfg` drops the queue when the last pod leaves a deleted function and violates `W1HasProvider`.
 - `poolwait-hot.cfg` counts CPU-limited pods as providers and violates `W1HasProvider`.
 - `poolwait-stranded.cfg` leaves callers queued after a failure and violates `W1HasProvider`.
 - `poolhandoff-extra.cfg` allows one extra send and violates `P1PodCapacity`.
