@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `executorsweep.tla` | Startup cleanup after a concurrent update or replacement | Executor reaper |
 | `serviceadoption.tla` | Headless Service ownership after executor downtime | RFC-0002 and RFC-0025 |
 | `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
@@ -137,6 +138,18 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Startup cleanup
+
+`executorsweep` starts with two objects from an old executor.
+Each object can change once between the list and its deletion.
+An update changes the resource version.
+A replacement also changes the UID.
+The reaper must preserve a changed object and continue to the next object after a conflict.
+
+The model assumes the API accepts each delete with matching preconditions.
+It excludes API outages and the later collection of objects skipped on conflict.
+`TestCleanupOrphanedConcurrentChange` exercises the shared cleanup loop with Services.
 
 ## Service adoption after downtime
 
@@ -443,6 +456,9 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `executorsweep-name.cfg` deletes by name and violates `PreserveChanges`.
+- `executorsweep-uid.cfg` misses an in-place update and violates `PreserveChanges`.
+- `executorsweep-abort.cfg` stops after one conflict and violates `FinishSweep`.
 - `serviceadoption-blind.cfg` adopts an orphan and violates `RetireOrphan`.
 - `serviceadoption-sweep.cfg` deletes after a failed lookup and violates `PreserveUnknown`.
 - `serviceadoption-delete.cfg` deletes a newer revision and violates `ProtectNewer`.

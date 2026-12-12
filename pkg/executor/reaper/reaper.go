@@ -115,7 +115,13 @@ func cleanupOrphaned[T any, L any, PT interface {
 			}
 			if ok && id != instanceID {
 				logger.Info("cleaning up "+noun, key, obj.GetName())
-				err := client(obj.GetNamespace()).Delete(ctx, obj.GetName(), delOpts)
+				// A new executor may have adopted or replaced this object
+				// since List. Keep the propagation policy and guard this
+				// delete with the identity and revision we actually checked.
+				uid, rv := obj.GetUID(), obj.GetResourceVersion()
+				opts := delOpts
+				opts.Preconditions = &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}
+				err := client(obj.GetNamespace()).Delete(ctx, obj.GetName(), opts)
 				if err != nil {
 					logger.Error(err, "error cleaning up "+noun, key+"_name", obj.GetName(),
 						key+"_namespace", obj.GetNamespace())
