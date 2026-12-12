@@ -386,8 +386,10 @@ func (s *PoolDeleteStrategy) drainThenDelete(ctx context.Context, fsvc *fscache.
 		if !strings.EqualFold(obj.Kind, "pod") {
 			continue
 		}
+		// Revoke pending publication atomically with removing the label.
 		// The API rejects a patch that would change the immutable UID.
-		patch := fmt.Sprintf(`{"metadata":{"uid":%q,"labels":{"%s":null}}}`, obj.UID, fv1.SERVED_LABEL)
+		patch := fmt.Sprintf(`{"metadata":{"uid":%q,"annotations":{"%s":null},"labels":{"%s":null}}}`,
+			obj.UID, fv1.SERVE_PENDING_ANNOTATION, fv1.SERVED_LABEL)
 		_, err := s.kubeClient.CoreV1().Pods(obj.Namespace).Patch(ctx, obj.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 		if err != nil && !k8sErrs.IsNotFound(err) {
 			s.logger.Error(err, "error unlabeling idle pod for drain", "pod", obj.Name, "ns", obj.Namespace)

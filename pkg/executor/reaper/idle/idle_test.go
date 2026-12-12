@@ -536,7 +536,7 @@ func TestDrainPodIdentity(t *testing.T) {
 				// The fake accepts UID changes. Check the API preconditions
 				// here and simulate a conflict when a replacement is live.
 				kc.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
-					assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"original","labels":{"%s":null}}}`, fv1.SERVED_LABEL), string(a.(k8stesting.PatchAction).GetPatch()))
+					assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"original","annotations":{"%s":null},"labels":{"%s":null}}}`, fv1.SERVE_PENDING_ANNOTATION, fv1.SERVED_LABEL), string(a.(k8stesting.PatchAction).GetPatch()))
 					if phase == "before patch" {
 						return true, nil, k8sErrs.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)
 					}

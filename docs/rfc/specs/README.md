@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `podpublish.tla` | Post-specialization writes during drain and pod replacement | RFC-0002 |
 | `idledrain.tla` | Idle pod identity during drain and deletion | RFC-0002 |
 | `executorsweep.tla` | Startup cleanup after a concurrent update or replacement | Executor reaper |
 | `serviceadoption.tla` | Headless Service ownership after executor downtime | RFC-0002 and RFC-0025 |
@@ -139,6 +140,19 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Publishing a specialized pod
+
+`podpublish` starts after specialization, with the worker holding the original pod UID.
+An exclusive claim sets the `fission.io/serve-pending` annotation.
+The worker tests the UID and pending annotation before it adds the address and routing label.
+Publication and drain each remove the annotation in the same operation as the label change.
+A shared pod skips exclusive claims and idle drainage, so only its UID guards publication.
+
+The model includes a transient failure and a retry after a lost response.
+It excludes persistent API failures, restarts and older executors that lack these checks.
+`TestPublishPod` covers a replacement and a drain between attempts.
+`TestDrainPodIdentity` checks that the reaper revokes publication when it removes the label.
 
 ## Idle pod drainage
 
@@ -469,6 +483,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `podpublish-uid.cfg` writes to a new pod with the same name and violates `LeaveReplacement`.
+- `podpublish-pending.cfg` skips the pending check and violates `StayDrained`.
+- `podpublish-clear.cfg` leaves publication pending after drain and violates `StayDrained`.
+- `podpublish-retry.cfg` omits the UID on retry and violates `LeaveReplacement`.
 - `idledrain-patch.cfg` removes the routing label of a replacement and violates `PreserveRouting`.
 - `idledrain-delete.cfg` deletes a replacement on the first attempt and violates `PreservePod`.
 - `idledrain-retry.cfg` loses the UID on retry and violates `PreservePod`.

@@ -116,7 +116,8 @@ for cfg in \
   eventlogsub.cfg quota.cfg aliasgc.cfg \
   endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg idlescale.cfg \
   poolhandoff.cfg pooladopt.cfg pooldeployment.cfg poolselector.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
-  poollifecycle.cfg funcdispatch.cfg envdispatch.cfg imageadoption.cfg poolownership.cfg versionservice.cfg serviceadoption.cfg executorsweep.cfg idledrain.cfg servicepublish.cfg poolplacement.cfg podcleanup.cfg poolreap.cfg poolwait.cfg leaderreserve.cfg; do
+  poollifecycle.cfg funcdispatch.cfg envdispatch.cfg imageadoption.cfg poolownership.cfg versionservice.cfg serviceadoption.cfg executorsweep.cfg \
+  podpublish.cfg idledrain.cfg servicepublish.cfg poolplacement.cfg podcleanup.cfg poolreap.cfg poolwait.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
@@ -192,6 +193,10 @@ for pair in \
   "readyqueue-cancel:Q2Reachable" \
   "readyqueue-batch:Q2Reachable" \
   "readyqueue-extra:Q3Exclusive" \
+  "podpublish-uid:LeaveReplacement" \
+  "podpublish-pending:StayDrained" \
+  "podpublish-clear:StayDrained" \
+  "podpublish-retry:LeaveReplacement" \
   "idledrain-patch:PreserveRouting" \
   "idledrain-delete:PreservePod" \
   "idledrain-retry:PreservePod" \

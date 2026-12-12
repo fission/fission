@@ -7,10 +7,19 @@ package poolmgr
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apiv1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
 
 // TestRunDetached covers the helper that runs the best-effort post-specialization
@@ -68,4 +77,57 @@ func TestRunDetached(t *testing.T) {
 		// process before this returns.
 		time.Sleep(50 * time.Millisecond)
 	})
+}
+
+func TestPublishPod(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"normal", "shared", "drained", "replacement", "drain during retry", "retry"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				pod := &apiv1.Pod{Name: "warm", Namespace: "default", UID: "original", Labels: map[string]string{"managed": "false"},
+					Annotations: map[string]string{fv1.SERVE_PENDING_ANNOTATION: "true", "unrelated": "keep"}}
+				ref := apiv1.ObjectReference{Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID}
+				switch phase {
+				case "shared":
+					pod.Annotations = nil
+				case "replacement":
+					pod.UID = "other"
+				case "drained":
+					delete(pod.Annotations, fv1.SERVE_PENDING_ANNOTATION)
+				}
+				kc := fake.NewSimpleClientset(pod)
+				gp := &GenericPool{kubernetesClient: kc}
+				if phase == "retry" || phase == "drain during retry" {
+					first := true
+					kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+						if !first {
+							return false, nil, nil
+						}
+						first = false
+						if phase == "drain during retry" {
+							delete(pod.Annotations, fv1.SERVE_PENDING_ANNOTATION)
+							require.NoError(t, kc.Tracker().Update(apiv1.SchemeGroupVersion.WithResource("pods"), pod, pod.Namespace))
+						}
+						return true, nil, assert.AnError
+					})
+				}
+				err := gp.publishPod(t.Context(), ref, "10.0.0.1:8888", "42", phase != "shared")
+				got, getErr := kc.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+				require.NoError(t, getErr)
+				if phase == "drained" || phase == "replacement" || phase == "drain during retry" {
+					require.Error(t, err)
+					assert.Equal(t, pod.Annotations, got.Annotations)
+					assert.Equal(t, pod.Labels, got.Labels)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, fv1.SERVED_VALUE, got.Labels[fv1.SERVED_LABEL])
+				assert.Equal(t, "10.0.0.1:8888", got.Annotations[fv1.ANNOTATION_SVC_HOST])
+				assert.Equal(t, "42", got.Annotations[fv1.FUNCTION_RESOURCE_VERSION])
+				assert.NotContains(t, got.Annotations, fv1.SERVE_PENDING_ANNOTATION)
+				assert.Equal(t, pod.Annotations["unrelated"], got.Annotations["unrelated"])
+			})
+		})
+	}
 }

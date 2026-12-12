@@ -169,6 +169,7 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			// Append executor instance id to pod annotations to
 			// indicate this pod is managed by this executor.
 			annotations := gp.getDeployAnnotations(gp.environment)
+			annotations[fv1.SERVE_PENDING_ANNOTATION] = "true"
 			patch := podRelabelPatch{Metadata: podRelabelMetadata{
 				ResourceVersion: chosenPod.ResourceVersion,
 				Annotations:     annotations,

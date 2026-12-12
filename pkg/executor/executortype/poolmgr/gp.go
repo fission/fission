@@ -6,8 +6,10 @@ package poolmgr
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -340,28 +342,14 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 	// synchronously they added ~20-50ms to every first cold start of a (function,
 	// generation). runDetached runs each past the (about-to-be-cancelled) RPC ctx
 	// on a deadline-bounded context, with a panic guard.
-	podName, podNS, fnRV := pod.Name, pod.Namespace, fn.ResourceVersion
+	ref, fnRV := kubeObjRefs[0], fn.ResourceVersion
+	exclusive := gp.environment.Spec.AllowedFunctionsPerContainer != fv1.AllowedFunctionsPerContainerInfinite
 
-	// (1) Patch the pod's svc-host + function-RV annotations (so a restarted
-	// executor can adopt it) and the served label (RFC-0002: admits the pod into
-	// its function Service's EndpointSlices for subsequent warm requests). The
-	// cold-start request itself uses the RPC-returned address, not the slice, so
-	// deferring this off the response path doesn't affect the cold start. This
-	// goroutine is the SOLE writer of the served label, and a restarted executor
-	// adopts the pod from these annotations — so a dropped patch would keep the
-	// pod off its slice (warm requests falling back to the executor RPC) for the
-	// pod's life. Retry transient errors on the bounded backoff; give up only when
-	// the pod is gone (NotFound). A restart inside the now-short write window still
-	// self-heals — the next request just pays a fresh cold start.
-	gp.runDetached(ctx, "patch svc-host/served label on pod "+podName, func(dctx context.Context) {
-		patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s":"%s","%s":"%s"},"labels":{"%s":"%s"}}}`,
-			fv1.ANNOTATION_SVC_HOST, svcHost, fv1.FUNCTION_RESOURCE_VERSION, fnRV, fv1.SERVED_LABEL, fv1.SERVED_VALUE)
-		err := retry.OnError(retry.DefaultBackoff, func(err error) bool { return !k8s_err.IsNotFound(err) }, func() error {
-			_, perr := gp.kubernetesClient.CoreV1().Pods(podNS).Patch(dctx, podName, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
-			return perr
-		})
-		if err != nil {
-			logger.Error(err, "error patching svc-host to pod after retries", "pod", podName, "ns", podNS)
+	// (1) Publish the address for adoption and admit the specialized pod
+	// into EndpointSlices. The first request uses the RPC response directly.
+	gp.runDetached(ctx, "patch svc-host/served label on pod "+ref.Name, func(dctx context.Context) {
+		if err := gp.publishPod(dctx, ref, svcHost, fnRV, exclusive); err != nil {
+			gp.logger.Error(err, "error publishing pod", "pod", ref.Name, "ns", ref.Namespace)
 		}
 	})
 
@@ -371,9 +359,49 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 	// detached read off the shared object (symmetric with the scalars captured above).
 	fnReady := fn.DeepCopy()
 	gp.runDetached(ctx, "set function ready", func(dctx context.Context) {
-		executorUtil.SetFunctionReady(dctx, gp.logger, gp.fissionClient, fnReady, fv1.FunctionReasonReady, "function is serving via specialized pod "+podName)
+		executorUtil.SetFunctionReady(dctx, gp.logger, gp.fissionClient, fnReady, fv1.FunctionReasonReady, "function is serving via specialized pod "+ref.Name)
 	})
 	return fsvc, nil
+}
+
+// publishPod guards every attempt with the claimed UID. Exclusive pods
+// must still have the pending annotation. The API checks and removes it
+// atomically, so even a retry after a lost response cannot reverse a drain.
+// Unrelated updates (including kubelet status) leave these checks intact.
+func (gp *GenericPool) publishPod(ctx context.Context, ref apiv1.ObjectReference, svcHost, fnRV string, exclusive bool) error {
+	var patch []byte
+	var err error
+	kind := k8sTypes.JSONPatchType
+	if exclusive {
+		pending := "/metadata/annotations/" + strings.ReplaceAll(fv1.SERVE_PENDING_ANNOTATION, "/", "~1")
+		served := "/metadata/labels/" + strings.ReplaceAll(fv1.SERVED_LABEL, "/", "~1")
+		patch, err = json.Marshal([]map[string]string{
+			{"op": "test", "path": "/metadata/uid", "value": string(ref.UID)},
+			{"op": "test", "path": pending, "value": "true"},
+			{"op": "remove", "path": pending},
+			{"op": "add", "path": "/metadata/annotations/" + fv1.ANNOTATION_SVC_HOST, "value": svcHost},
+			{"op": "add", "path": "/metadata/annotations/" + fv1.FUNCTION_RESOURCE_VERSION, "value": fnRV},
+			{"op": "add", "path": served, "value": fv1.SERVED_VALUE},
+		})
+	} else {
+		// Shared pods skip the exclusive claim and idle drain. Their
+		// annotation map can be absent, so merge instead of adding keys.
+		kind = k8sTypes.StrategicMergePatchType
+		patch, err = json.Marshal(map[string]any{"metadata": map[string]any{
+			"uid":         ref.UID,
+			"annotations": map[string]string{fv1.ANNOTATION_SVC_HOST: svcHost, fv1.FUNCTION_RESOURCE_VERSION: fnRV},
+			"labels":      map[string]string{fv1.SERVED_LABEL: fv1.SERVED_VALUE},
+		}})
+	}
+	if err != nil {
+		return err
+	}
+	return retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return !k8s_err.IsNotFound(err) && !k8s_err.IsInvalid(err)
+	}, func() error {
+		_, err := gp.kubernetesClient.CoreV1().Pods(ref.Namespace).Patch(ctx, ref.Name, kind, patch, metav1.PatchOptions{})
+		return err
+	})
 }
 
 // detachedWriteTimeout bounds a best-effort post-specialization write started by
