@@ -18,6 +18,9 @@ func TestPreUpgradeTaskClient(t *testing.T) {
 	ctx := t.Context()
 	err := f.Start(ctx)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, f.Stop())
+	})
 
 	preupgradeClient, err := makePreUpgradeTaskClient(f.ClientGen(), f.Logger())
 	require.NoError(t, err)
