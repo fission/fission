@@ -296,8 +296,8 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 	otelUtils.SpanTrackEvent(ctx, "addFunctionLabel", otelUtils.GetAttributesForPod(pod)...)
 
 	// kubeObjRefs is built from the pre-patch pod: the svc-host/served patch below
-	// runs asynchronously, and IsValid matches the cached pod by name + PodIP, not
-	// by the ResourceVersion captured here.
+	// runs asynchronously. IsValid checks the stable pod UID because the
+	// patch changes the resource version.
 	kubeObjRefs := []apiv1.ObjectReference{
 		{
 			Kind:            "pod",

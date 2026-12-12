@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `podaddress.tla` | Pod ownership at adoption and address validation on a cache hit | Pool manager |
 | `podpublish.tla` | Post-specialization writes during drain and pod replacement | RFC-0002 |
 | `idledrain.tla` | Idle pod identity during drain and deletion | RFC-0002 |
 | `executorsweep.tla` | Startup cleanup after a concurrent update or replacement | Executor reaper |
@@ -140,6 +141,19 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Cached pod addresses
+
+`podaddress` starts with a listed pod and a cached address.
+A replacement can reuse its name and IP before adoption or after the cache entry is created.
+Adoption must check the listed UID.
+On a cache hit the executor must check the UID again, including for Istio.
+Direct routes must also match the full host and runtime port.
+
+The model represents a ready pod at the time the informer snapshot is read.
+It excludes informer lag and changes after the read.
+`TestAdoptPodReplacement` checks the ownership patch.
+`TestPoolAddressIdentity` checks cached addresses and pod replacement.
 
 ## Publishing a specialized pod
 
@@ -483,6 +497,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `podaddress-stamp.cfg` adopts a replacement and violates `StampObserved`.
+- `podaddress-uid.cfg` trusts a reused address and violates `RouteObserved`.
+- `podaddress-host.cfg` accepts a partial IP match and violates `ExactAddress`.
+- `podaddress-port.cfg` accepts the wrong runtime port and violates `ExactAddress`.
 - `podpublish-uid.cfg` writes to a new pod with the same name and violates `LeaveReplacement`.
 - `podpublish-pending.cfg` skips the pending check and violates `StayDrained`.
 - `podpublish-clear.cfg` leaves publication pending after drain and violates `StayDrained`.

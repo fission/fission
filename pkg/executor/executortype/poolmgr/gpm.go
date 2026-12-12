@@ -447,30 +447,25 @@ func (gpm *GenericPoolManager) MarkSpecializationFailure(ctx context.Context, fn
 	gpm.fsCache.MarkSpecializationFailure(key)
 }
 
-// IsValid checks if pod is not deleted and that it has the address passed as the argument. Also checks that all the
-// containers in it are reporting a ready status for the healthCheck.
+// IsValid requires the ready pod that supplied the cached address.
+// A pod name and even its IP can be reused. Istio routes through a Service,
+// so only direct routes also need to match the runtime address.
 func (gpm *GenericPoolManager) IsValid(ctx context.Context, fsvc *fscache.FuncSvc) bool {
 	otelUtils.SpanTrackEvent(ctx, "IsValid", fscache.GetAttributesForFuncSvc(fsvc)...)
 	for _, obj := range fsvc.KubernetesObjects {
-		if strings.ToLower(obj.Kind) == "pod" {
-			pod := &apiv1.Pod{}
-			err := gpm.crClient.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Name}, pod)
-			if err == nil && utils.IsReadyPod(pod) {
-				// Normally, the address format is http://[pod-ip]:[port], however, if the
-				// Istio is enabled the address format changes to http://[svc-name]:[port].
-				// So if the Istio is enabled and pod is in ready state, we return true directly;
-				// Otherwise, we need to ensure that the address contains pod ip.
-				if gpm.enableIstio ||
-					(!gpm.enableIstio && strings.Contains(fsvc.Address, pod.Status.PodIP)) {
-					gpm.logger.V(1).Info("valid address",
-						"address", fsvc.Address,
-						"function", fsvc.Function,
-						"executor", string(fsvc.Executor),
-					)
-					return true
-				}
-			}
+		if !strings.EqualFold(obj.Kind, "pod") || obj.UID == "" {
+			continue
 		}
+		pod := &apiv1.Pod{}
+		err := gpm.crClient.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Name}, pod)
+		if err != nil || pod.UID != obj.UID || !utils.IsReadyPod(pod) {
+			continue
+		}
+		if !gpm.enableIstio && fsvc.Address != podRuntimeAddress(pod.Status.PodIP) {
+			continue
+		}
+		gpm.logger.V(1).Info("valid address", "address", fsvc.Address, "function", fsvc.Function, "executor", string(fsvc.Executor))
+		return true
 	}
 	return false
 }
@@ -725,7 +720,9 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 				// recycled by the post-adopt cleanup pass, which is the
 				// correct fate for it.
 				stamp := func(p *apiv1.Pod) (*apiv1.Pod, bool) {
-					patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s":"%s"}}}`, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
+					// Preserve the UID read with the function labels and address.
+					// A replacement cannot inherit the listed pod's cache entry.
+					patch := fmt.Sprintf(`{"metadata":{"uid":%q,"annotations":{"%s":%q}}}`, p.UID, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
 					claimed, perr := gpm.kubernetesClient.CoreV1().Pods(p.Namespace).Patch(ctx, p.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 					if perr != nil {
 						// just log the error since it won't affect the function serving

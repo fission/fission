@@ -5,17 +5,21 @@
 package poolmgr
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sTypes "k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -355,4 +359,57 @@ func TestAdoptRetainAndCPU(t *testing.T) {
 	got, err := gpm.fsCache.GetFuncSvc(t.Context(), &fn.ObjectMeta, 1, 1)
 	require.NoError(t, err)
 	require.Equal(t, int64(850), got.CPULimit.MilliValue())
+}
+
+func TestPoolAddressIdentity(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, address string
+		uid           k8sTypes.UID
+		istio, want   bool
+	}{
+		{"direct", "10.0.0.1:8888", "live", false, true},
+		{"missing UID", "10.0.0.1:8888", "", false, false},
+		{"IP prefix", "10.0.0.10:8888", "live", false, false},
+		{"wrong port", "10.0.0.1:8889", "live", false, false},
+		{"recycled IP", "10.0.0.1:8888", "retired", false, false},
+		{"Istio", "service.default:8888", "live", true, true},
+		{"Istio replacement", "service.default:8888", "retired", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pod := specializedAdoptPod("warm", "default", "fn", "1")
+			pod.UID = "live"
+			pod.Status.PodIP = "10.0.0.1"
+			gpm := &GenericPoolManager{logger: logr.Discard(), crClient: crClientK8s(pod), enableIstio: tc.istio}
+			entry := &fscache.FuncSvc{Address: tc.address, KubernetesObjects: []apiv1.ObjectReference{{
+				Kind: "pod", Namespace: pod.Namespace, Name: pod.Name, UID: tc.uid,
+			}}}
+			require.Equal(t, tc.want, gpm.IsValid(t.Context(), entry))
+		})
+	}
+}
+
+func TestAdoptPodReplacement(t *testing.T) {
+	t.Parallel()
+	pod := specializedAdoptPod("warm", "default", "fn", "1")
+	pod.UID = "listed"
+	kc := k8sfake.NewSimpleClientset(pod)
+	kc.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		// The fake does not enforce UID immutability. Verify the patch
+		// and simulate the API rejecting a write to the replacement.
+		assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"listed","annotations":{"%s":"new"}}}`,
+			fv1.EXECUTOR_INSTANCEID_LABEL), string(a.(k8stesting.PatchAction).GetPatch()))
+		return true, nil, apierrors.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)
+	})
+	gpm := &GenericPoolManager{logger: logr.Discard(), kubernetesClient: kc, nsResolver: utils.DefaultNSResolver(),
+		instanceID: "new", fsCache: fscache.MakeFunctionServiceCache(logr.Discard())}
+	var wg sync.WaitGroup
+	gpm.adoptSpecializedPods(t.Context(), &wg, map[string]fv1.Environment{"default/env1": {Name: "env1", Namespace: "default"}})
+	wg.Wait()
+	require.NotEmpty(t, kc.Actions())
+	require.Equal(t, "patch", kc.Actions()[len(kc.Actions())-1].GetVerb())
+	idle, err := gpm.fsCache.ListOldForPool(-1, nil)
+	require.NoError(t, err)
+	require.Empty(t, idle)
 }
