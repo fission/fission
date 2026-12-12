@@ -63,7 +63,7 @@ tlc() {
 
 fail=0
 
-for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg endpointadmission.cfg endpointreplay.cfg poolhandoff.cfg pooladopt.cfg poolreap.cfg idlescale.cfg slicehandoff.cfg poolwait.cfg leaderreserve.cfg; do
+for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg endpointadmission.cfg endpointreplay.cfg poolhandoff.cfg pooladopt.cfg poolenv.cfg poolreap.cfg idlescale.cfg slicehandoff.cfg poolwait.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}"; then
@@ -85,6 +85,8 @@ for pair in \
   "endpointreplay-stale:I2SliceOwner" \
   "poolhandoff-extra:P1PodCapacity" \
   "poolhandoff-block:P2CancelableSend" \
+  "poolenv-reload:E1OneEnvironment" \
+  "poolenv-alias:E2NoTemplateWrites" \
   "pooladopt-deployment:D1ClaimedPodsReachable" \
   "pooladopt-early:D1ClaimedPodsReachable" \
   "pooladopt-reset:D2NoFalseIdle" \

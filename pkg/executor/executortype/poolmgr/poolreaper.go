@@ -113,10 +113,11 @@ func (gpm *GenericPoolManager) handleReapIdlePools(req *request) {
 		if busy {
 			continue
 		}
+		env := pool.snapshot().environment
 		gpm.logger.Info("reaping idle per-image pool",
 			"poolKey", key,
-			"environment", pool.env.Name,
-			"namespace", pool.env.Namespace,
+			"environment", env.Name,
+			"namespace", env.Namespace,
 			"idle_since", time.Unix(0, pool.lastActive.Load()).Format(time.RFC3339))
 		// The map entry drops regardless of destroy's outcome so the next
 		// GET_POOL (serialized behind this handler) recreates cleanly —

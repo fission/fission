@@ -41,6 +41,7 @@ type (
 	GenericPool struct {
 		logger                 logr.Logger
 		lock                   sync.Mutex
+		envMu                  sync.RWMutex
 		env                    *fv1.Environment
 		deployment             *appsv1.Deployment            // kubernetes deployment
 		fnNamespace            string                        // namespace to keep our resources
@@ -152,9 +153,24 @@ func MakeGenericPool(
 	return gp
 }
 
+// poolSnapshot pins one immutable environment from label selection through
+// specialization and cache publication. Readers never wait on a Kubernetes
+// call under the deployment lifecycle lock.
+type poolSnapshot struct {
+	*GenericPool
+	environment *fv1.Environment
+}
+
+func (gp *GenericPool) snapshot() poolSnapshot {
+	gp.envMu.RLock()
+	defer gp.envMu.RUnlock()
+	return poolSnapshot{GenericPool: gp, environment: gp.env}
+}
+
 func (gp *GenericPool) setup(ctx context.Context) error {
 	// create the pool
-	err := gp.createPoolDeployment(ctx, gp.env)
+	env := gp.snapshot().environment
+	err := gp.createPoolDeployment(ctx, env)
 	if err != nil {
 		return err
 	}
@@ -165,11 +181,11 @@ func (gp *GenericPool) setup(ctx context.Context) error {
 	// request-scoped ctx, which would cancel once the triggering request ends.
 	poolCtx, cancel := context.WithCancel(context.Background())
 	gp.cancelPoolCtx = cancel
-	go gp.updateCPUUtilizationSvc(poolCtx, gp.env.UID)
+	go gp.updateCPUUtilizationSvc(poolCtx, env.UID)
 	return nil
 }
 
-func (gp *GenericPool) getFuncSvc(ctx context.Context, fn *fv1.Function, reserved bool) (*fscache.FuncSvc, error) {
+func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserved bool) (*fscache.FuncSvc, error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, gp.logger).WithValues("function", fn.Name, "namespace", fn.Namespace,
 		"env", fn.Spec.Environment.Name, "envNamespace", fn.Spec.Environment.Namespace)
 
@@ -296,7 +312,7 @@ func (gp *GenericPool) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 	fsvc := &fscache.FuncSvc{
 		Name:              pod.Name,
 		Function:          &m,
-		Environment:       gp.env,
+		Environment:       gp.environment,
 		Address:           svcHost,
 		KubernetesObjects: kubeObjRefs,
 		Executor:          fv1.ExecutorTypePoolmgr,

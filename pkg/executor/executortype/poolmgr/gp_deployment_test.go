@@ -5,11 +5,14 @@
 package poolmgr
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/util"
@@ -603,4 +606,43 @@ func TestGenDeploymentSpecOCIFetcherVariant(t *testing.T) {
 
 	// Pod labels carry the (variant-specific) image hash.
 	assert.Equal(t, gp.ociImageHash, pod.Labels[fv1.POOL_OCI_IMAGE_HASH])
+}
+
+func TestE2NoTemplateWrites(t *testing.T) {
+	t.Parallel()
+	gp := newTestGenericPool(t)
+	gp.useIstio = true
+	env := newTestEnv()
+	env.Spec.AllowAccessToExternalNetwork = true
+	env.Annotations = map[string]string{"source": "original"}
+	spec, err := gp.genDeploymentSpec(env)
+	require.NoError(t, err)
+	require.Equal(t, "false", spec.Template.Annotations["sidecar.istio.io/inject"])
+	spec.Template.Annotations["source"] = "changed"
+	assert.Equal(t, map[string]string{"source": "original"}, env.Annotations)
+}
+
+func TestE1ConcurrentPoolUpdate(t *testing.T) {
+	t.Parallel()
+	gp := newTestGenericPool(t)
+	env := newTestEnv()
+	env.ResourceVersion = "1"
+	env.Annotations = map[string]string{"revision": "first"}
+	gp.env = env
+	gp.fnNamespace = env.Namespace
+	gp.kubernetesClient = k8sfake.NewSimpleClientset()
+	require.NoError(t, gp.createPoolDeployment(t.Context(), env))
+	before := gp.snapshot()
+	next := env.DeepCopy()
+	next.ResourceVersion = "2"
+	next.Annotations["revision"] = "second"
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		gp.snapshot().labelsForFunction(&metav1.ObjectMeta{Name: "fn"})
+	})
+	err := gp.updatePoolDeployment(t.Context(), next)
+	wg.Wait()
+	require.NoError(t, err)
+	assert.Same(t, env, before.environment)
+	assert.Same(t, next, gp.snapshot().environment)
 }

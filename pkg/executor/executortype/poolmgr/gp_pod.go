@@ -60,7 +60,7 @@ type podRelabelMetadata struct {
 
 // choosePod picks a ready pod from the pool and relabels it, waiting if necessary.
 // returns the key and pod API object.
-func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]string) (string, *apiv1.Pod, error) {
+func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]string) (string, *apiv1.Pod, error) {
 	startTime := time.Now()
 	podTimeout := startTime.Add(gp.podReadyTimeout)
 	deadline, ok := ctx.Deadline()
@@ -151,13 +151,13 @@ func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]strin
 		chosenPod = pod.DeepCopy()
 		otelUtils.SpanTrackEvent(ctx, "foundPod", otelUtils.GetAttributesForPod(chosenPod)...)
 
-		if gp.env.Spec.AllowedFunctionsPerContainer != fv1.AllowedFunctionsPerContainerInfinite {
+		if gp.environment.Spec.AllowedFunctionsPerContainer != fv1.AllowedFunctionsPerContainerInfinite {
 			// Relabel.  If the pod already got picked and
 			// modified, this should fail; in that case just
 			// retry.
 			// Append executor instance id to pod annotations to
 			// indicate this pod is managed by this executor.
-			annotations := gp.getDeployAnnotations(gp.env)
+			annotations := gp.getDeployAnnotations(gp.environment)
 			patch := podRelabelPatch{Metadata: podRelabelMetadata{
 				Annotations: annotations,
 				Labels:      newLabels,
@@ -212,8 +212,8 @@ func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]strin
 	}
 }
 
-func (gp *GenericPool) labelsForFunction(metadata *metav1.ObjectMeta) map[string]string {
-	label := gp.getEnvironmentPoolLabels(gp.env)
+func (gp poolSnapshot) labelsForFunction(metadata *metav1.ObjectMeta) map[string]string {
+	label := gp.getEnvironmentPoolLabels(gp.environment)
 	label[fv1.FUNCTION_NAME] = metadata.Name
 	label[fv1.FUNCTION_UID] = string(metadata.UID)
 	label[fv1.FUNCTION_NAMESPACE] = metadata.Namespace // function CRD must stay within same namespace of environment CRD
@@ -228,7 +228,7 @@ func (gp *GenericPool) labelsForFunction(metadata *metav1.ObjectMeta) map[string
 // selects it. Used for the choosePod relabel only — listing/selection paths
 // (RefreshFuncPods, the legacy useSvc/istio selectors) keep labelsForFunction so
 // they still match pods of every generation.
-func (gp *GenericPool) specializedPodLabels(metadata *metav1.ObjectMeta) map[string]string {
+func (gp poolSnapshot) specializedPodLabels(metadata *metav1.ObjectMeta) map[string]string {
 	label := gp.labelsForFunction(metadata)
 	label[fv1.FUNCTION_GENERATION] = strconv.FormatInt(metadata.Generation, 10)
 	copyVersionLabel(label, metadata.Labels)
