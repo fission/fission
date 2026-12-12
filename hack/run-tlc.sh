@@ -111,7 +111,7 @@ summarize_violation() {
 }
 
 for cfg in \
-  queue.cfg workflowfold.cfg workflowbranch.cfg workflowregion.cfg workflowspill.cfg workflowtimer.cfg workflowstart.cfg \
+  webhookcert.cfg queue.cfg workflowfold.cfg workflowbranch.cfg workflowregion.cfg workflowspill.cfg workflowtimer.cfg workflowstart.cfg \
   workflowadvance.cfg workflowdelivery.cfg workflowresponse.cfg workflowbackoff.cfg \
   eventlogsub.cfg quota.cfg aliasgc.cfg \
   endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg idlescale.cfg \
@@ -130,6 +130,11 @@ done
 
 # Each negative control must fail on the named invariant.
 for pair in \
+  "webhookcert-mint:StableAdmission" \
+  "webhookcert-expiry:ValidReuse" \
+  "webhookcert-names:CorrectHost" \
+  "webhookcert-force:RotationHonored" \
+  "webhookcert-split:EventualMatch" \
   "workflowbackoff-always:W25NoBackoffAfterCatch" \
   "workflowbackoff-unbounded:W25NoBackoffAfterCatch" \
   "workflowbackoff-never:W26RetryWaits" \

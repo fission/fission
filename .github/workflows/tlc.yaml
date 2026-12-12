@@ -6,6 +6,9 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'charts/fission-all/templates/_certs.tpl'
+      - 'charts/fission-all/templates/webhook-server/**'
+      - 'charts/fission-all/values.yaml'
       - 'pkg/executor/api.go'
       - 'pkg/executor/envreconciler/**'
       - 'pkg/executor/funcreconciler/**'
@@ -23,6 +26,9 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'charts/fission-all/templates/_certs.tpl'
+      - 'charts/fission-all/templates/webhook-server/**'
+      - 'charts/fission-all/values.yaml'
       - 'pkg/executor/api.go'
       - 'pkg/executor/envreconciler/**'
       - 'pkg/executor/funcreconciler/**'

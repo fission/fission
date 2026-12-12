@@ -1,17 +1,20 @@
 {{- $certManagerEnabled := .Values.webhook.certManager.enabled }}
 
 {{- if not $certManagerEnabled }}
+{{- include "webhook.prepareTLS" . }}
 kind: Secret
 apiVersion: v1
 metadata:
   name: fission-webhook-certs
   labels:
     app.kubernetes.io/component: webhook-secret
+  {{- with .webhookTLS.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 type: Opaque
 data:
-  ca.crt: {{ b64enc (include "webhook.caBundleCertPEM" .) }}
-  tls.crt: {{ b64enc (include "webhook.certPEM" .) }}
-  tls.key: {{ b64enc (include "webhook.keyPEM" .) }}
+  {{- toYaml .webhookTLS.data | nindent 2 }}
 
 {{- else }}
 apiVersion: cert-manager.io/v1 
@@ -31,7 +34,7 @@ spec:
   secretName: fission-webhook-certs  
   dnsNames:  
     - "webhook-service.{{ .Release.Namespace }}.svc"  
-    - "webhook-service.{{ .Release.Namespace }}.svc.cluster.local " 
+    - "webhook-service.{{ .Release.Namespace }}.svc.{{ trimSuffix "." .Values.clusterDomain }}"
   issuerRef:  
     name: fission-selfsigned-issuer
 

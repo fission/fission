@@ -90,6 +90,25 @@ _See [configuration](#configuration) below._
 
 _See [helm upgrade](https://helm.sh/docs/helm/helm_upgrade/) for command documentation._
 
+### Webhook certificates
+
+A standard Helm upgrade reuses the generated serving certificate when the release,
+DNS names and Secret data still match and more than 30 days of validity remain.
+The chart records the expiry in the `fission.io/cert-not-after` annotation on `fission-webhook-certs`.
+New certificates last one year.
+Helm checks expiry only during an upgrade.
+Schedule an upgrade in the last 30 days before expiry or use cert-manager for automatic renewal.
+
+The first upgrade from a chart without these annotations generates a new certificate.
+To force rotation, set `webhook.regenerateCerts=true` for one upgrade and reset it to `false` afterward.
+During rotation, Kubernetes can reject Fission resource writes until the webhook pods reload the Secret.
+Admission stays fail-closed.
+
+Offline renderers such as `helm template` cannot look up the installed Secret.
+For GitOps, use `webhook.certManager.enabled=true` with cert-manager installed,
+or supply a stable `webhook.crtPEM` and `webhook.keyPEM` pair through your deployment system.
+The rotation flag applies only to chart-generated certificates.
+
 ### Upgrading an existing Release to a new major version
 
 A major chart version change (like v1.2.3 -> v2.0.0) indicates that there is an incompatible breaking change needing manual actions.

@@ -1,10 +1,11 @@
 # RFC protocol specs (TLA+)
 
-These models check concurrent protocols in the router, executor, state store and workflow engine.
+These models check concurrent protocols in the router, executor, admission webhook, state store and workflow engine.
 The specs are the design source of truth for these protocols: change the protocol → change the spec → TLC must pass before implementation follows.
 
 | Spec | Models | For |
 |------|--------|-----|
+| `webhookcert.tla` | Webhook certificate reuse and independent reloads | RFC-0028 Helm upgrades |
 | `queue.tla` | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
 | `workflowfold.tla` | CAS-append event-log fold: racing reconcilers, crash/replan, retries, cancel, terminal stability | RFC-0021 `EventLog`, RFC-0022 engine |
 | `workflowbranch.tla` | Parallel-region protocol: concurrent branches over one CAS log, join discipline (unique, all-branches-ok), fail-fast, nothing-after-join | RFC-0022 phase 3 Parallel/Map |
@@ -41,6 +42,16 @@ The specs are the design source of truth for these protocols: change the protoco
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
 | `leaderreserve.tla` | Reservation ownership and rejection during leadership changes | Pool manager |
+
+## Webhook certificate upgrades
+
+The `webhookcert` model lets two webhook replicas and the API server load a Helm upgrade in any order.
+When the existing certificate qualifies for reuse, every replica must remain trusted throughout the upgrade.
+The model covers incomplete metadata, renewal, DNS changes and explicit rotation as separate cases.
+When rotation is necessary, it checks agreement after all three consumers reload.
+It does not guarantee uninterrupted admission during rotation or model X.509 validation.
+`TestWebhookCertificateUpgrade` checks the rendered certificate against every webhook configuration.
+`TestWebhookCertificateSources` covers supplied certificates and cert-manager.
 
 ## Pool adoption
 
@@ -356,6 +367,11 @@ are **expected to fail** — each documents why a guard exists:
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
+- `webhookcert-mint.cfg` rotates on every upgrade and violates `StableAdmission`.
+- `webhookcert-expiry.cfg` ignores the renewal window and violates `ValidReuse`.
+- `webhookcert-names.cfg` ignores changed DNS names and violates `CorrectHost`.
+- `webhookcert-force.cfg` ignores an explicit rotation and violates `RotationHonored`.
+- `webhookcert-split.cfg` generates an independent trust bundle and violates `EventualMatch`.
 - `poollifecycle-zero.cfg` creates a disabled pool and violates `NoDisabledPool`.
 - `poollifecycle-stale.cfg` keeps an old Environment cached and violates `CurrentCache`.
 - `poollifecycle-early.cfg` skips an existing image pool and violates `OnlyCurrentImage`.

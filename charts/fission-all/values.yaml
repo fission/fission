@@ -723,11 +723,9 @@ webhook:
   ## replicas by default (RFC-0028) so a rollout or an eviction is not a
   ## write outage.
   ##
-  ## NOTE: replicas alone does not make upgrades seamless on the default cert
-  ## path — the serving cert is still minted per render, so the caBundle can
-  ## race the still-serving old cert. cert-manager (webhook.certManager.enabled)
-  ## is the supported path for that; see RFC-0028 §2.
-  ##
+  ## Helm upgrades reuse an eligible chart-generated certificate.
+  ## Offline renders and certificate rotation can interrupt admission.
+  ## Use cert-manager for continuous availability during rotation (RFC-0028).
   replicas: 2
 
   ## podDisruptionBudget protects webhook availability during voluntary
@@ -764,6 +762,14 @@ webhook:
   certManager:
     enabled: false
 
+  ## Helm generates a one-year certificate on install. Upgrade before expiry.
+  ## An upgrade renews it when at most 30 days remain, the DNS names change,
+  ## or the Secret lacks matching generation metadata (including older charts).
+  ## Set true for one upgrade to force rotation, then reset to false.
+  ## This does not override cert-manager or supplied PEM values.
+  regenerateCerts: false
+
+  ## Supply the serving certificate and key together. The CA is optional.
   caBundlePEM: |
 
   crtPEM: |
