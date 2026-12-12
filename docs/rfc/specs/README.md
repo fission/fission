@@ -127,6 +127,45 @@ java -jar tla2tools.jar -deadlock -config eventlogsub.cfg eventlogsub.tla
 `hack/run-tlc.sh` (the CI `tlc` job) runs all of the above plus the negative models.
 `-deadlock` disables deadlock reporting — the models intentionally quiesce (all messages settled / run terminal) rather than loop forever.
 
+## Inspect counterexamples with Specular
+
+Run `./hack/run-tlc.sh` from the repository root for the same checks as CI.
+To see which actions break an invariant, add `--specular` with the path to a trusted [Specular checkout](https://github.com/specular-org/Specular).
+This option runs the checkout's Python trace reader locally.
+It does not start the agent pipeline.
+Use Python 3.10 or later.
+The following example pins the revision used for these checks.
+
+```sh
+work=$(mktemp -d)
+git clone --quiet --no-checkout https://github.com/specular-org/Specular.git "$work/Specular"
+git -C "$work/Specular" checkout --quiet --detach 49a48a6ad1a7c727588fb9e71548cb6d60dcc7b0
+./hack/run-tlc.sh --specular "$work/Specular" --trace-dir "$work/traces"
+```
+
+The optional `--trace-dir` path must be new.
+It keeps one TLC log per configuration, even when a check fails.
+Omit it to remove the logs when the script exits.
+
+For example, `poolclaim-double.cfg` disables the resource version check.
+Two requests read the same warm pod.
+Both claims succeed, which violates `C1SingleClaim`.
+Inspect the change to `accepted` and run the corresponding regression test.
+
+```sh
+(
+  cd "$work/Specular" || exit 1
+  python3 -m tools.inv_checking_tool "$work/traces/poolclaim-double.cfg.out" --track accepted
+)
+go test -race -run '^TestPoolClaim$' ./pkg/executor/executortype/poolmgr
+```
+
+To investigate a new interleaving, model the competing operations and state which inputs are bounded.
+Keep a configuration that removes just the proposed guard.
+Check that TLC reports the intended invariant and reproduce the action sequence in Go.
+Run both configurations and the regression test after changing the implementation.
+A passing model covers only the behavior represented in its state space.
+
 ## The negative models
 
 ```sh

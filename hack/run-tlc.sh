@@ -14,6 +14,28 @@
 
 set -euo pipefail
 
+# Optional local analysis. Only execute a checkout selected on the command
+# line. CI runs TLC alone and keeps its logs in the temporary work directory.
+specular=""
+trace_dir=""
+while (( $# )); do
+  case "$1" in
+    --specular)
+      specular="$(cd "${2:?provide a Specular checkout}" && pwd)"
+      (cd "${specular}" && python3 -m tools.inv_checking_tool --help >/dev/null)
+      shift 2
+      ;;
+    --trace-dir)
+      trace_dir="${2:?provide a new trace directory}"
+      shift 2
+      ;;
+    *)
+      echo "Usage: $0 [--specular PATH] [--trace-dir NEW_DIR]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 TLA2TOOLS_VERSION="${TLA2TOOLS_VERSION:-1.7.4}"
 # SHA256 of the tla2tools.jar attached to the v1.7.4 GitHub release — the
 # latest STABLE (non-prerelease) tlaplus release. Its asset has been immutable
@@ -35,6 +57,12 @@ SPECS_DIR="${REPO_ROOT}/docs/rfc/specs"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 JAR="${WORK_DIR}/tla2tools.jar"
+if [[ -n "${trace_dir}" ]]; then
+  mkdir -m 700 -- "${trace_dir}"
+  trace_dir="$(cd "${trace_dir}" && pwd)"
+else
+  trace_dir="${WORK_DIR}"
+fi
 
 echo "Downloading tla2tools ${TLA2TOOLS_VERSION}..."
 curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors -o "${JAR}" \
@@ -63,14 +91,29 @@ tlc() {
 
 fail=0
 
-for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg endpointadmission.cfg endpointreplay.cfg poolhandoff.cfg pooladopt.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg poolreap.cfg idlescale.cfg slicehandoff.cfg poolwait.cfg leaderreserve.cfg; do
+summarize_violation() {
+  local log="$1"
+  if [[ -n "${specular}" ]] && grep -Eq "Invariant .* is violated" "${log}"; then
+    if ! (cd "${specular}" && python3 -m tools.inv_checking_tool "${log}" --summary); then
+      echo "FAIL: Specular could not read ${log}" >&2
+      fail=1
+    fi
+  fi
+}
+
+for cfg in \
+  queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg \
+  endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg idlescale.cfg \
+  poolhandoff.cfg pooladopt.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
+  poolreap.cfg poolwait.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
-  if tlc "${cfg}" "${spec}"; then
+  if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
     echo "PASS: ${cfg}"
   else
     echo "FAIL: ${cfg} reported an error but was expected to pass" >&2
     fail=1
+    summarize_violation "${trace_dir}/${cfg}.out"
   fi
 done
 
@@ -114,7 +157,7 @@ for pair in \
   spec="${pair%%-*}.tla"
   invariant="${pair##*:}"
   echo "=== TLC (must FAIL): ${cfg} ==="
-  neg_out="${WORK_DIR}/${cfg}.out"
+  neg_out="${trace_dir}/${cfg}.out"
   if tlc "${cfg}" "${spec}" >"${neg_out}" 2>&1; then
     echo "FAIL: ${cfg} passed but MUST fail (its guard is not being exercised)" >&2
     cat "${neg_out}" >&2
@@ -127,6 +170,7 @@ for pair in \
     cat "${neg_out}" >&2
     fail=1
   fi
+  summarize_violation "${neg_out}"
 done
 
 if [[ "${fail}" -ne 0 ]]; then
