@@ -22,6 +22,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/executortype/newdeploy"
@@ -78,7 +79,7 @@ func TestVersionGCReconcileAliveVersionIsNoop(t *testing.T) {
 func TestVersionGCReconcileDeletedVersionCallsCleaners(t *testing.T) {
 	t.Parallel()
 	c1, c2 := &recordingCleaner{}, &recordingCleaner{}
-	r := &reconciler{logger: logr.Discard(), client: newFakeClient(t), cleaners: []VersionObjectCleaner{c1, c2}}
+	r := &reconciler{logger: logr.Discard(), client: newFakeClient(t), apiReader: newFakeClient(t), cleaners: []VersionObjectCleaner{c1, c2}}
 
 	_, err := r.Reconcile(t.Context(), reconcileReq("default", "hello-v1"))
 	require.NoError(t, err)
@@ -94,7 +95,7 @@ func TestVersionGCReconcileCleanerErrorRequeues(t *testing.T) {
 	t.Parallel()
 	failing := &recordingCleaner{err: errors.New("api down")}
 	ok := &recordingCleaner{}
-	r := &reconciler{logger: logr.Discard(), client: newFakeClient(t), cleaners: []VersionObjectCleaner{failing, ok}}
+	r := &reconciler{logger: logr.Discard(), client: newFakeClient(t), apiReader: newFakeClient(t), cleaners: []VersionObjectCleaner{failing, ok}}
 
 	_, err := r.Reconcile(t.Context(), reconcileReq("default", "hello-v1"))
 	require.Error(t, err)
@@ -143,7 +144,7 @@ func TestVersionGCEndToEndNewdeployTeardown(t *testing.T) {
 	seed("newdeploy-hello-default-abc-v1", versionLabels)
 	seed("newdeploy-hello-default-abc", liveLabels)
 
-	r := &reconciler{logger: logr.Discard(), client: newFakeClient(t), cleaners: []VersionObjectCleaner{cleaner}}
+	r := &reconciler{logger: logr.Discard(), client: newFakeClient(t), apiReader: newFakeClient(t), cleaners: []VersionObjectCleaner{cleaner}}
 	_, err = r.Reconcile(t.Context(), reconcileReq("default", "hello-v1"))
 	require.NoError(t, err)
 
@@ -156,4 +157,33 @@ func TestVersionGCEndToEndNewdeployTeardown(t *testing.T) {
 
 	_, err = kubeClient.AppsV1().Deployments("default").Get(t.Context(), "newdeploy-hello-default-abc", metav1.GetOptions{})
 	assert.NoError(t, err, "the live function's Deployment must survive")
+}
+
+func TestVersionGCCacheMiss(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"name reused", nil}, {"read failed", assert.AnError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			v := &fv1.FunctionVersion{Name: "hello-v1", Namespace: "default", UID: "replacement"}
+			api := crfake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(v).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if tc.err != nil {
+							return tc.err
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).Build()
+			cleaner := &recordingCleaner{}
+			r := &reconciler{client: newFakeClient(t), apiReader: api, cleaners: []VersionObjectCleaner{cleaner}}
+			_, err := r.Reconcile(t.Context(), reconcileReq(v.Namespace, v.Name))
+			assert.ErrorIs(t, err, tc.err)
+			assert.Empty(t, cleaner.calls)
+		})
+	}
 }

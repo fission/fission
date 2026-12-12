@@ -8,7 +8,8 @@
 // version (executorUtils.VersionedObjName); when the FunctionVersion CR is
 // deleted — by retention GC's sweep (pkg/versioning/retentiongc.go) or a
 // manual delete passing the webhook guard — nothing else removes that set, so
-// it would leak until the whole Function is deleted.
+// it would leak until the whole Function is deleted. Poolmgr also creates
+// a headless Service for each invoked version.
 //
 // The teardown is LABEL-based (each executor type's CleanupFunctionVersion
 // lists objects by the fv1.FUNCTION_VERSION identity label), NOT an
@@ -30,21 +31,10 @@
 //     the Function ref changes teardown semantics for the flag-off installs
 //     the flag exists for.
 //
-// Known window: a FunctionVersion deleted while the executor is down is not
-// seen by this reconciler (its initial sync only enqueues versions that still
-// exist). That orphan is bounded by two existing backstops: fnDelete's
-// cache-independent label sweep removes every per-version set when the
-// Function itself is deleted, and reaper.CleanupExecutorObjects reaps all
-// previous-incarnation objects (per-version sets are never re-stamped by the
-// adopt pass) at the next executor startup.
-//
-// Second known window: version names restart at <fn>-v1 when every version of
-// a function is deleted and the function republished (Publish's sequence is
-// max over existing versions). A stale delete-event reconcile processed
-// before the recreated same-name CR reaches the cache tears down the new
-// version's freshly specialized objects and evicts its cache entries. The
-// window is one cache-sync wide and self-healing: the CR exists, so the next
-// invocation cold-starts.
+// Deletions while the executor is down do not produce a reconcile at
+// startup. Cleanup in that case depends on adoption and Function deletion.
+// The API read excludes stale cache misses. A name can still be reused
+// during cleanup, so each backend must guard its own writes.
 package versiongc
 
 import (
@@ -62,17 +52,16 @@ import (
 
 // VersionObjectCleaner is the per-executor-type teardown hook: remove every
 // Kubernetes object (and cache entry) backing the named FunctionVersion's
-// projection. Implemented by the newdeploy and container managers; poolmgr
-// needs no hook — its per-version pods are pool-managed and reaped by the
-// idle reaper once versionretain stops retaining them.
+// projection. Poolmgr removes the Service and leaves the pods to the idle reaper.
 type VersionObjectCleaner interface {
 	CleanupFunctionVersion(ctx context.Context, fnNamespace, versionName string) error
 }
 
 type reconciler struct {
-	logger   logr.Logger
-	client   client.Client
-	cleaners []VersionObjectCleaner
+	logger    logr.Logger
+	client    client.Reader
+	apiReader client.Reader
+	cleaners  []VersionObjectCleaner
 }
 
 // Reconcile treats an existing FunctionVersion as steady state and a missing
@@ -86,6 +75,13 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// Alive (CREATE / initial-sync event): nothing to tear down.
 		return ctrl.Result{}, nil
 	}
+	if !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+
+	// Version names can be reused after the last snapshot is removed.
+	// Confirm absence before asking any backend to delete by label.
+	err = r.apiReader.Get(ctx, req.NamespacedName, v)
 	if !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, err
 	}
@@ -111,9 +107,10 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // updates.
 func RegisterReconciler(mgr ctrl.Manager, logger logr.Logger, cleaners ...VersionObjectCleaner) error {
 	r := &reconciler{
-		logger:   logger.WithName("versiongc_reconciler"),
-		client:   mgr.GetClient(),
-		cleaners: cleaners,
+		logger:    logger.WithName("versiongc_reconciler"),
+		client:    mgr.GetClient(),
+		apiReader: mgr.GetAPIReader(),
+		cleaners:  cleaners,
 	}
 	return controller.RegisterTenantScoped(mgr, &fv1.FunctionVersion{}, r, "executor-versiongc")
 }

@@ -451,15 +451,12 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 		return err
 	}
 
-	// versiongc (RFC-0025): when a FunctionVersion CR is deleted (retention GC
-	// sweep or manual delete), tear down that version's per-version
-	// Deployment/Service/HPA set for the newdeploy and container executor
-	// types — nothing else removes it before the whole Function is deleted.
-	// Label-driven, not ownerRef-driven; see versiongc's package doc for the
-	// cross-namespace (functionNamespace) analysis. Poolmgr is deliberately
-	// absent: its per-version pods are pool-managed and idle-reaped via
-	// versionretain.
-	versionCleaners := make([]versiongc.VersionObjectCleaner, 0, 2)
+	// Version retirement removes per-version headless Services as well as
+	// newdeploy/container workloads. The idle reaper handles pool pods.
+	versionCleaners := make([]versiongc.VersionObjectCleaner, 0, 3)
+	if pm, ok := gpm.(*poolmgr.GenericPoolManager); ok {
+		versionCleaners = append(versionCleaners, pm)
+	}
 	if nd, ok := ndm.(*newdeploy.NewDeploy); ok {
 		versionCleaners = append(versionCleaners, nd)
 	}

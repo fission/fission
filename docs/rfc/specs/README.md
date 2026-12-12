@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
 | `podcleanup.tla` | Delayed deletion of specialized pods | Pool manager |
@@ -122,6 +123,19 @@ A failed list preserves all candidates.
 The model assumes one visible pod, a consistent scan and expired idle windows.
 It excludes informer lag during a scan and concurrent claims after the read.
 See `poolclaim` for the patch version check and `TestPoolClaim` and `TestReapSharedImage` for the Go tests.
+
+## Retiring a version
+
+The `versionservice` model starts with a published Service or a worker that has already read the version.
+A cleanup pass must wait for that worker and confirm that the API still reports the version missing.
+The sweep removes the Service and its publication record together.
+It must preserve a replacement version and other Services in the same workload namespace.
+
+The model treats the cleanup pass as successful and serializes publication of a replacement with the sweep.
+It excludes missed events during a restart, cross-executor writes and pod drainage.
+`TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
+`TestVersionGCCacheMiss` checks the API confirmation.
+`TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
 
 ## Background Service publication
 
@@ -416,6 +430,11 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `versionservice-skip.cfg` leaves a retired Service behind and violates `NoLeak`.
+- `versionservice-late.cfg` lets an active writer finish after cleanup and violates `NoLeak`.
+- `versionservice-reuse.cfg` ignores a recreated version and violates `KeepReplacement`.
+- `versionservice-scope.cfg` removes an unrelated Service and violates `KeepOther`.
+- `versionservice-debounce.cfg` retains a stale publication record and violates `AllowRepublish`.
 - `servicepublish-debounce.cfg` suppresses the new generation and violates `NewGenerationScheduled`.
 - `servicepublish-stale.cfg` trusts a late request after cleanup and violates `NoResurrection`.
 - `servicepublish-overlap.cfg` lets cleanup finish during a write and violates `NoResurrection`.

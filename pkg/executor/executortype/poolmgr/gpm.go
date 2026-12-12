@@ -137,7 +137,8 @@ type (
 		fnSvcEnsured sync.Map
 		// Serialize background writes with deletion for the same UID. A
 		// fixed set of locks bounds memory as Functions come and go.
-		fnSvcLocks [256]sync.Mutex
+		fnSvcLocks      [256]sync.Mutex
+		versionSvcLocks [256]sync.Mutex
 
 		// provisioner maintains warm specialized pods for functions opted
 		// into ProvisionedConcurrency (RFC-0026). nil if the feature is

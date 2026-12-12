@@ -240,25 +240,16 @@ func (gpm *GenericPoolManager) ensureFunctionService(ctx context.Context, fn *fv
 // (read-mostly) ensure per function (per version -- see fnSvcEnsureKey).
 const fnSvcEnsureDebounce = 30 * time.Second
 
-// fnSvcKey is the gpm.fnSvcEnsured debounce key: the function UID plus its
-// version label, so ensuring one version's Service has its own debounce
-// window independent of any other version's. Without this, keying on UID
-// alone meant a v2 ensure arriving inside v1's 30s debounce window was
-// silently skipped -- starving v2's Service creation entirely as long as v1
-// traffic kept re-triggering the shared UID entry. An unversioned Function
-// (no FUNCTION_VERSION label) gets version=="", equivalent to today's
-// UID-only behavior. A struct key (mirroring versionretain.retainKey)
-// rather than a "<uid>/<version>" string sidesteps needing a delimiter that
-// can't collide with either field and lets deleteFnSvcEnsuredForUID compare
-// .uid directly instead of prefix-scanning formatted keys.
+// UID isolates Function incarnations. Namespace and version let version
+// cleanup invalidate a claim even if no Service was written yet.
 type fnSvcKey struct {
-	uid     k8sTypes.UID
-	version string
+	uid                k8sTypes.UID
+	namespace, version string
 }
 
 // fnSvcEnsureKey builds fn's fnSvcEnsured debounce key -- see fnSvcKey.
 func fnSvcEnsureKey(fn *fv1.Function) fnSvcKey {
-	return fnSvcKey{uid: fn.UID, version: fn.Labels[fv1.FUNCTION_VERSION]}
+	return fnSvcKey{uid: fn.UID, namespace: fn.Namespace, version: fn.Labels[fv1.FUNCTION_VERSION]}
 }
 
 type fnSvcAttempt struct {
@@ -306,6 +297,12 @@ func (gpm *GenericPoolManager) serviceLock(uid k8sTypes.UID) *sync.Mutex {
 	return &gpm.fnSvcLocks[sha256.Sum256([]byte(uid))[0]]
 }
 
+// Version cleanup only knows the namespace and version name. A publisher
+// takes the Function lock first, then this lock. Each cleanup takes just one.
+func (gpm *GenericPoolManager) versionServiceLock(namespace, version string) *sync.Mutex {
+	return &gpm.versionSvcLocks[sha256.Sum256([]byte(namespace + "/" + version))[0]]
+}
+
 // Check the API directly: a request delayed until after the cleanup sweep
 // can still hold an informer snapshot from before the delete. A pinned
 // version has its own generation, independent of the live Function.
@@ -343,6 +340,11 @@ func (gpm *GenericPoolManager) publishFunctionService(ctx context.Context, fn *f
 	lock.Lock()
 	defer lock.Unlock()
 	key := fnSvcEnsureKey(fn)
+	if key.version != "" {
+		versionLock := gpm.versionServiceLock(fn.Namespace, key.version)
+		versionLock.Lock()
+		defer versionLock.Unlock()
+	}
 	if current, _ := gpm.fnSvcEnsured.Load(key); current != attempt {
 		return nil
 	}
@@ -394,18 +396,45 @@ func (gpm *GenericPoolManager) deleteFunctionService(ctx context.Context, fn *fv
 	lock := gpm.serviceLock(fn.UID)
 	lock.Lock()
 	defer lock.Unlock()
-	ns := gpm.nsResolver.GetFunctionNS(fn.Namespace)
-	selector := labels.SelectorFromSet(labels.Set{
-		fv1.FUNCTION_UID:     string(fn.UID),
-		fv1.MANAGED_BY_LABEL: fv1.MANAGED_BY_VALUE,
-		fv1.EXECUTOR_TYPE:    string(fv1.ExecutorTypePoolmgr),
-	}).String()
+	return gpm.deleteHeadlessServices(ctx, fn.Namespace, labels.Set{fv1.FUNCTION_UID: string(fn.UID)})
+}
+
+// CleanupFunctionVersion removes only the headless Service of the retired
+// version. Specialized pods still drain through the normal idle reaper.
+func (gpm *GenericPoolManager) CleanupFunctionVersion(ctx context.Context, namespace, version string) error {
+	lock := gpm.versionServiceLock(namespace, version)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// A new publication can reuse the name while cleanup waits for a writer.
+	_, err := gpm.fissionClient.CoreV1().FunctionVersions(namespace).Get(ctx, version, metav1.GetOptions{})
+	if !kerrors.IsNotFound(err) {
+		return err
+	}
+	gpm.fnSvcEnsured.Range(func(k, v any) bool {
+		key := k.(fnSvcKey)
+		if key.namespace == namespace && key.version == version {
+			gpm.fnSvcEnsured.CompareAndDelete(k, v)
+		}
+		return true
+	})
+	return gpm.deleteHeadlessServices(ctx, namespace, labels.Set{
+		fv1.FUNCTION_NAMESPACE: namespace,
+		fv1.FUNCTION_VERSION:   version,
+	})
+}
+
+func (gpm *GenericPoolManager) deleteHeadlessServices(ctx context.Context, namespace string, match labels.Set) error {
+	ns := gpm.nsResolver.GetFunctionNS(namespace)
+	match[fv1.MANAGED_BY_LABEL] = fv1.MANAGED_BY_VALUE
+	match[fv1.EXECUTOR_TYPE] = string(fv1.ExecutorTypePoolmgr)
+	selector := match.AsSelector().String()
 	svcs, err := gpm.kubernetesClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		return err
 	}
 	// Fail-fast on the first delete error rather than aggregating: the
-	// Function reconciler retries the whole delete on any error, which
+	// reconciler retries the whole delete on any error, which
 	// re-Lists and re-attempts every remaining Service (including ones this
 	// pass already deleted, now idempotently absent) -- no partial-progress
 	// state to preserve across attempts, so there's nothing an aggregated
