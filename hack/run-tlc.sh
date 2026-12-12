@@ -18,6 +18,7 @@ set -euo pipefail
 # line. CI runs TLC alone and keeps its logs in the temporary work directory.
 specular=""
 trace_dir=""
+local_jar=""
 while (( $# )); do
   case "$1" in
     --specular)
@@ -25,12 +26,16 @@ while (( $# )); do
       (cd "${specular}" && python3 -m tools.inv_checking_tool --help >/dev/null)
       shift 2
       ;;
+    --jar)
+      local_jar="${2:?provide the path to tla2tools.jar}"
+      shift 2
+      ;;
     --trace-dir)
       trace_dir="${2:?provide a new trace directory}"
       shift 2
       ;;
     *)
-      echo "Usage: $0 [--specular PATH] [--trace-dir NEW_DIR]" >&2
+      echo "Usage: $0 [--jar PATH] [--specular PATH] [--trace-dir NEW_DIR]" >&2
       exit 2
       ;;
   esac
@@ -64,9 +69,13 @@ else
   trace_dir="${WORK_DIR}"
 fi
 
-echo "Downloading tla2tools ${TLA2TOOLS_VERSION}..."
-curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors -o "${JAR}" \
-  "https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar"
+if [[ -n "${local_jar}" ]]; then
+  cp -- "${local_jar}" "${JAR}"
+else
+  echo "Downloading tla2tools ${TLA2TOOLS_VERSION}..."
+  curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors -o "${JAR}" \
+    "https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar"
+fi
 
 echo "Verifying checksum..."
 if command -v sha256sum >/dev/null 2>&1; then

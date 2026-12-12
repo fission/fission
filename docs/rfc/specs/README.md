@@ -130,6 +130,10 @@ java -jar tla2tools.jar -deadlock -config eventlogsub.cfg eventlogsub.tla
 `hack/run-tlc.sh` (the CI `tlc` job) runs all of the above plus the negative models.
 `-deadlock` disables deadlock reporting — the models intentionally quiesce (all messages settled / run terminal) rather than loop forever.
 
+For offline checks, run `./hack/run-tlc.sh --jar /path/to/tla2tools.jar`.
+The script checks the local copy against the same SHA-256 digest as the download.
+You can combine `--jar` with `--specular` and `--trace-dir`.
+
 ## Inspect counterexamples with Specular
 
 Run `./hack/run-tlc.sh` from the repository root for the same checks as CI.
