@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -337,19 +338,23 @@ func TestSettleDispatchMatrix(t *testing.T) {
 			if tc.withRelease {
 				release = func() { released.Add(1) }
 			}
-			rrt.settle(release, tap)
-
-			if tc.wantUntaps > 0 {
-				assert.Eventually(t, func() bool { return tapper.untaps.Load() == tc.wantUntaps },
-					time.Second, 10*time.Millisecond)
-				assert.Equal(t, tap.Host, tapper.lastUntap.Load().Host,
-					"UnTap must target the tap URL (Service for LB entries), not the dial URL")
+			// The UnTap goroutine records the count and URL separately.
+			// Wait for both writes before checking either value.
+			synctest.Test(t, func(t *testing.T) {
+				rrt.settle(release, tap)
+				synctest.Wait()
+				assert.Equal(t, tc.wantUntaps, tapper.untaps.Load())
+				if tc.wantUntaps > 0 {
+					got := tapper.lastUntap.Load()
+					require.NotNil(t, got)
+					assert.Equal(t, tap.Host, got.Host, "UnTap must target the tap URL")
+				}
+			})
+			if tc.wantRelease {
+				assert.EqualValues(t, 1, released.Load())
 			} else {
-				assert.Never(t, func() bool { return tapper.untaps.Load() > 0 },
-					200*time.Millisecond, 20*time.Millisecond,
-					"no UnTap RPC may fire for this cell")
+				assert.Zero(t, released.Load())
 			}
-			assert.Equal(t, tc.wantRelease, released.Load() == 1)
 		})
 	}
 }
