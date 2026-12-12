@@ -273,7 +273,17 @@ func (gpm *GenericPoolManager) GetTypeName(ctx context.Context) fv1.ExecutorType
 	return fv1.ExecutorTypePoolmgr
 }
 
-func (gpm *GenericPoolManager) GetFuncSvc(ctx context.Context, fn *fv1.Function) (fnSvc *fscache.FuncSvc, fErr error) {
+// GetFuncSvc handles callers without a pending slot, including the provisioner.
+func (gpm *GenericPoolManager) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
+	return gpm.getFuncSvc(ctx, fn, false)
+}
+
+// GetReservedFuncSvc settles an admission reservation on successful publication.
+func (gpm *GenericPoolManager) GetReservedFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
+	return gpm.getFuncSvc(ctx, fn, true)
+}
+
+func (gpm *GenericPoolManager) getFuncSvc(ctx context.Context, fn *fv1.Function, reserved bool) (fnSvc *fscache.FuncSvc, fErr error) {
 	defer func() {
 		if fErr != nil {
 			metrics.RecordColdStartError(ctx, fn.Name, fn.Namespace)
@@ -323,7 +333,7 @@ func (gpm *GenericPoolManager) GetFuncSvc(ctx context.Context, fn *fv1.Function)
 	// from GenericPool -> get one function container
 	// (this also adds to the cache)
 	logger.V(1).Info("getting function service from pool", "function", fn.Name)
-	fnSvc, fErr = pool.getFuncSvc(ctx, fn)
+	fnSvc, fErr = pool.getFuncSvc(ctx, fn, reserved)
 	if fErr == nil {
 		// Ensure the function's headless Service (RFC-0002) strictly off the
 		// cold-start path: the pod address has already been produced; the

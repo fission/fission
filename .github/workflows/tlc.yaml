@@ -6,6 +6,9 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'pkg/executor/api.go'
+      - 'pkg/executor/executor.go'
+      - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/executor/fscache/**'
       - 'pkg/executor/reaper/idle/**'
       - 'pkg/router/endpointcache/**'
@@ -18,6 +21,9 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'pkg/executor/api.go'
+      - 'pkg/executor/executor.go'
+      - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/executor/fscache/**'
       - 'pkg/executor/reaper/idle/**'
       - 'pkg/router/endpointcache/**'

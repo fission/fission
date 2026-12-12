@@ -49,13 +49,8 @@ type fakeGPM struct {
 	err        error
 	refs       []corev1.ObjectReference
 
-	// untaps / markFailures count the two PoolCache accounting callbacks the
-	// provisioner owes after a GetFuncSvc. GetFuncSvc books a reservation on
-	// the caller's behalf (SetSvcValue bumps activeRequests and settles
-	// svcWaiting); the router normally settles up over the UnTap RPC, but the
-	// provisioner calls GetFuncSvc in-process and must settle up itself.
-	// Skipping either one corrupts the executor's concurrency accounting —
-	// see the "two disjoint modes" note in CLAUDE.md.
+	// Eager specialization owns an active request on success but never
+	// reserves a pending slot. Count both callbacks to detect over-release.
 	untaps       atomic.Int64
 	markFailures atomic.Int64
 	// lastUntapAddr records the svcHost the last UnTapService was called with,
@@ -724,8 +719,7 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 		assert.Equal(t, int64(1), gpm.untaps.Load(), "must release the booked slot exactly once")
 		assert.Equal(t, "10.0.0.1:8888", gpm.lastUntapAddr.Load(),
 			"release must use the address of the FuncSvc that booked the slot")
-		// A successful specialization already settled svcWaiting inside
-		// SetSvcValue; marking a failure here too would double-decrement.
+		// The provisioner never owned a pending specialization.
 		assert.Zero(t, gpm.markFailures.Load(), "success path must not mark a specialization failure")
 	})
 
@@ -774,10 +768,7 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 		// pod IS specialized and serving, it just is not reaper-exempt. So the
 		// booked slot still has to be released...
 		assert.Equal(t, int64(1), gpm.untaps.Load(), "slot must be released even when the label patch fails")
-		// ...but svcWaiting was already settled by SetSvcValue when GetFuncSvc
-		// succeeded. Marking a failure here decrements it a second time, which
-		// under-counts concurrencyUsed and under-enforces the concurrency cap.
-		// MarkSpecializationFailure belongs on the GetFuncSvc error path only.
+		// A label patch failure cannot release another caller's reservation.
 		assert.Zero(t, gpm.markFailures.Load(),
 			"a failed label patch is not a failed specialization")
 	})

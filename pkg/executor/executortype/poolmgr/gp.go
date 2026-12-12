@@ -184,7 +184,7 @@ func (gp *GenericPool) setup(ctx context.Context) error {
 	return nil
 }
 
-func (gp *GenericPool) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
+func (gp *GenericPool) getFuncSvc(ctx context.Context, fn *fv1.Function, reserved bool) (*fscache.FuncSvc, error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, gp.logger).WithValues("function", fn.Name, "namespace", fn.Namespace,
 		"env", fn.Spec.Environment.Name, "envNamespace", fn.Spec.Environment.Namespace)
 
@@ -333,7 +333,11 @@ func (gp *GenericPool) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 
 	gp.fsCache.PodToFsvc.Store(pod.GetObjectMeta().GetName(), fsvc)
 	gp.podFSVCMap.Store(pod.Name, podFuncSvc{function: crd.CacheKeyUGFromMeta(fsvc.Function), address: fsvc.Address})
-	gp.fsCache.AddFunc(ctx, *fsvc, fn.GetRequestPerPod(), fn.GetRetainPods())
+	if reserved {
+		gp.fsCache.AddFunc(ctx, *fsvc, fn.GetRequestPerPod(), fn.GetRetainPods())
+	} else {
+		gp.fsCache.AddUnreservedFunc(ctx, *fsvc, fn.GetRequestPerPod(), fn.GetRetainPods())
+	}
 
 	logger.Info("added function service",
 		"pod", pod.Name,

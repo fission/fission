@@ -351,6 +351,10 @@ func (c *PoolCache) ListAvailableValue(retained func(uid types.UID, gen int64) b
 
 // SetSvcValue marks the value at key [function][address] as active(begin used)
 func (c *PoolCache) SetSvcValue(ctx context.Context, function crd.CacheKeyUG, address string, value *FuncSvc, cpuLimit resource.Quantity, requestsPerPod, svcsRetain int) {
+	c.setSvcValue(ctx, function, address, value, cpuLimit, requestsPerPod, svcsRetain, true)
+}
+
+func (c *PoolCache) setSvcValue(ctx context.Context, function crd.CacheKeyUG, address string, value *FuncSvc, cpuLimit resource.Quantity, requestsPerPod, svcsRetain int, reserved bool) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -364,7 +368,7 @@ func (c *PoolCache) SetSvcValue(ctx context.Context, function crd.CacheKeyUG, ad
 	c.cache[function].svcs[address].val = value
 	c.cache[function].svcs[address].activeRequests++
 	grp := c.cache[function]
-	if grp.svcWaiting > grp.queue.Len() {
+	if reserved && grp.svcWaiting > grp.queue.Len() {
 		grp.svcWaiting--
 		info := grp.svcs[address]
 		for info.activeRequests < requestsPerPod {

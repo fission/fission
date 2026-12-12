@@ -257,12 +257,22 @@ func (fsc *FunctionServiceCache) GetLiveByFunctionUID(uid types.UID) (*FuncSvc, 
 	return &fsvcCopy, nil
 }
 
-// AddFunc adds a function service to pool cache.
+// AddFunc publishes a specialized pod and settles the caller's reservation.
 func (fsc *FunctionServiceCache) AddFunc(ctx context.Context, fsvc FuncSvc, requestsPerPod, svcsRetain int) {
+	fsc.addFunc(ctx, fsvc, requestsPerPod, svcsRetain, true)
+}
+
+// AddUnreservedFunc publishes a prewarmed or OnceOnly pod. It owns the
+// initial active request but cannot consume a pending specialization.
+func (fsc *FunctionServiceCache) AddUnreservedFunc(ctx context.Context, fsvc FuncSvc, requestsPerPod, svcsRetain int) {
+	fsc.addFunc(ctx, fsvc, requestsPerPod, svcsRetain, false)
+}
+
+func (fsc *FunctionServiceCache) addFunc(ctx context.Context, fsvc FuncSvc, requestsPerPod, svcsRetain int, reserved bool) {
 	now := time.Now()
 	fsvc.Ctime = now
 	fsvc.Atime = now
-	fsc.connFunctionCache.SetSvcValue(ctx, crd.CacheKeyUGFromMeta(fsvc.Function), fsvc.Address, &fsvc, fsvc.CPULimit, requestsPerPod, svcsRetain)
+	fsc.connFunctionCache.setSvcValue(ctx, crd.CacheKeyUGFromMeta(fsvc.Function), fsvc.Address, &fsvc, fsvc.CPULimit, requestsPerPod, svcsRetain, reserved)
 }
 
 func (fsc *FunctionServiceCache) MarkFuncDeleted(key crd.CacheKeyUG) {

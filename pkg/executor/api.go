@@ -62,20 +62,15 @@ func (executor *Executor) getServiceForFunctionAPI(w http.ResponseWriter, r *htt
 	logger.V(1).Info("checking for cached function service",
 		"function_name", fn.Name,
 		"function_namespace", fn.Namespace)
-	if t == fv1.ExecutorTypePoolmgr && !fn.Spec.OnceOnly {
-		// failOnCacheError: a non-NotFound cache error for poolmgr means the
-		// concurrency gate itself failed (e.g. 429 at the concurrency cap), so
-		// it must be relayed instead of falling through to specialization.
-		if executor.serveFromCache(ctx, w, et, fn, true) {
-			return
-		}
-	} else if t == fv1.ExecutorTypeNewdeploy || t == fv1.ExecutorTypeContainer {
-		if executor.serveFromCache(ctx, w, et, fn, false) {
+	result := cacheMiss
+	if (t == fv1.ExecutorTypePoolmgr && !fn.Spec.OnceOnly) || t == fv1.ExecutorTypeNewdeploy || t == fv1.ExecutorTypeContainer {
+		result = executor.serveFromCache(ctx, w, et, fn)
+		if result == cacheResponded {
 			return
 		}
 	}
 
-	serviceName, err := executor.getServiceForFunction(ctx, fn)
+	serviceName, err := executor.getServiceForFunction(ctx, fn, result == cacheReserved)
 	if err != nil {
 		code, msg := ferror.GetHTTPError(err)
 		logger.Error(err, "error getting service for function", "function", fn.Name,
@@ -86,41 +81,58 @@ func (executor *Executor) getServiceForFunctionAPI(w http.ResponseWriter, r *htt
 	executor.writeResponse(w, serviceName, fn.Name)
 }
 
-// serveFromCache checks the function→service cache and writes the cached
-// address when a valid entry exists (a specialized pod that can serve another
-// request). It returns true when a response has been written — a cache hit, or
-// (with failOnCacheError) a fatal cache error; false means the caller should
-// proceed to create a new service. Invalid entries are evicted on the way.
-func (executor *Executor) serveFromCache(ctx context.Context, w http.ResponseWriter, et executortype.ExecutorType, fn *fv1.Function, failOnCacheError bool) bool {
+type cacheResult uint8
+
+const (
+	cacheMiss cacheResult = iota
+	cacheReserved
+	cacheResponded
+)
+
+// serveFromCache either writes the response or tells the caller whether
+// the ensuing specialization owns a pending slot.
+func (executor *Executor) serveFromCache(ctx context.Context, w http.ResponseWriter, et executortype.ExecutorType, fn *fv1.Function) cacheResult {
+	pool := fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr
 	logger := otelUtils.LoggerWithTraceID(ctx, executor.logger)
 
 	fsvc, err := et.GetFuncSvcFromCache(ctx, fn)
 	if err != nil {
-		if !failOnCacheError {
-			return false
+		if !pool {
+			return cacheMiss
 		}
 		code, msg := ferror.GetHTTPError(err)
 		if code == http.StatusNotFound {
-			logger.V(1).Info("cache miss", "function_name", fn.Name)
-			return false
+			// PoolCache reserves one specialization on a 404.
+			return cacheReserved
 		}
 		logger.Error(err, "error getting service for function", "function_name", fn.Name)
 		http.Error(w, msg, code)
-		return true
+		return cacheResponded
 	}
 	// if a pod is already serving request then it already exists else validated
 	if et.IsValid(ctx, fsvc) {
 		// Cached, return svc address
 		logger.V(1).Info("served from cache", "name", fsvc.Name, "address", fsvc.Address)
 		executor.writeResponse(w, fsvc.Address, fn.Name)
-		return true
+		return cacheResponded
 	}
 	logger.V(1).Info("deleting cache entry for invalid address",
 		"function_name", fn.Name,
 		"function_namespace", fn.Namespace,
 		"address", fsvc.Address)
 	et.DeleteFuncSvcFromCache(ctx, fsvc)
-	return false
+	// An invalid hit consumed a request slot on the evicted pod, not a
+	// pending specialization. Compete for capacity again before dispatch.
+	cr, ok := et.(capacityReserver)
+	if !pool || !ok {
+		return cacheMiss
+	}
+	if err := cr.ReserveCapacity(ctx, &fn.ObjectMeta, fn.GetConcurrency()); err != nil {
+		code, msg := ferror.GetHTTPError(err)
+		http.Error(w, msg, code)
+		return cacheResponded
+	}
+	return cacheReserved
 }
 
 func (executor *Executor) writeResponse(w http.ResponseWriter, serviceName string, fnName string) {
@@ -135,33 +147,26 @@ func (executor *Executor) writeResponse(w http.ResponseWriter, serviceName strin
 // getServiceForFunction dispatches the creation of a service for the function
 // (deduplicated per function for newdeploy/container, independent runs for
 // poolmgr — see dispatchCreateFuncService) and returns its address.
-func (executor *Executor) getServiceForFunction(ctx context.Context, fn *fv1.Function) (string, error) {
-	// Specializations are leader-only work: with the old request-channel
-	// multiplexer the consumer ran in the leader-elected runnable and a
-	// non-leader's request simply never progressed. Refuse explicitly instead —
-	// /readyz keeps non-leaders out of the Service, so this only triggers on
-	// direct hits during failover windows, where specializing would create
-	// pools/pods that fight the leader's instanceID-based reaper.
-	if executor.leaderElection && !executor.isLeader.Load() {
-		return "", ferror.MakeError(http.StatusServiceUnavailable, "not the leader; retry against the executor service")
-	}
-	fsvc, err := executor.dispatchCreateFuncService(ctx, fn)
-	cleanUp := func(funcSvc *fscache.FuncSvc) {
-		et, ok := executor.executorTypes[fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType]
-		if !ok {
-			executor.logger.Info("unknown executor type received in function service", "executor", fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType)
-			return
-		}
-		if funcSvc != nil {
-			// The pod was allotted but the caller is gone / errored — release it.
-			et.UnTapService(ctx, funcSvc.Function, funcSvc.Address)
-		} else {
+func (executor *Executor) getServiceForFunction(ctx context.Context, fn *fv1.Function, reserved bool) (string, error) {
+	et := executor.executorTypes[fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType]
+	cleanUp := func(svc *fscache.FuncSvc) {
+		if svc != nil {
+			// Publication already settled the pending reservation.
+			et.UnTapService(ctx, svc.Function, svc.Address)
+		} else if reserved {
 			et.MarkSpecializationFailure(ctx, &fn.ObjectMeta)
 		}
 	}
+	// Leadership may have changed after either admission path reserved
+	// capacity. Settle that reservation even when dispatch never starts.
+	if executor.leaderElection && !executor.isLeader.Load() {
+		cleanUp(nil)
+		return "", ferror.MakeError(ferror.ErrorServiceUnavailable, "not the leader; retry against the executor service")
+	}
+	fsvc, err := executor.dispatchCreateFuncService(ctx, fn, reserved)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		cleanUp(fsvc)
-		return "", ferror.MakeError(499, "client leave early in the process of getServiceForFunction")
+		return "", ferror.MakeError(ferror.ErrorClientClosedRequest, "client canceled the service request")
 	}
 	if err != nil {
 		cleanUp(fsvc)
@@ -211,7 +216,8 @@ func (executor *Executor) ensureCapacityHandler(w http.ResponseWriter, r *http.R
 	et := executor.executorTypes[t]
 	logger := otelUtils.LoggerWithTraceID(ctx, executor.logger)
 
-	if cr, ok := et.(capacityReserver); ok {
+	cr, reserved := et.(capacityReserver)
+	if reserved {
 		if err := cr.ReserveCapacity(ctx, &fn.ObjectMeta, fn.GetConcurrency()); err != nil {
 			code, msg := ferror.GetHTTPError(err)
 			logger.V(1).Info("ensureCapacity rejected at concurrency cap",
@@ -223,7 +229,7 @@ func (executor *Executor) ensureCapacityHandler(w http.ResponseWriter, r *http.R
 		}
 	}
 
-	serviceName, err := executor.getServiceForFunction(ctx, fn)
+	serviceName, err := executor.getServiceForFunction(ctx, fn, reserved)
 	if err != nil {
 		code, msg := ferror.GetHTTPError(err)
 		logger.Error(err, "error ensuring capacity for function", "function", fn.Name,

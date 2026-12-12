@@ -63,7 +63,7 @@ tlc() {
 
 fail=0
 
-for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg endpointadmission.cfg endpointreplay.cfg poolhandoff.cfg poolreap.cfg idlescale.cfg slicehandoff.cfg poolwait.cfg; do
+for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg endpointadmission.cfg endpointreplay.cfg poolhandoff.cfg poolreap.cfg idlescale.cfg slicehandoff.cfg poolwait.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}"; then
@@ -93,7 +93,9 @@ for pair in \
   "idlescale-blind:S3NoLostUpdate" \
   "slicehandoff-detached:H1PublishedSliceReachable" \
   "poolwait-hot:W1HasProvider" \
-  "poolwait-stranded:W1HasProvider"; do
+  "poolwait-stranded:W1HasProvider" \
+  "leaderreserve-leak:L1NoLeak" \
+  "leaderreserve-foreign:L2NoForeignRelease"; do
   cfg="${pair%%:*}.cfg"
   spec="${pair%%-*}.tla"
   invariant="${pair##*:}"

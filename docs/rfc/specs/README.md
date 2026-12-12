@@ -18,6 +18,18 @@ The specs are the design source of truth for these protocols: change the protoco
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
+| `leaderreserve.tla` | Reservation ownership and rejection during leadership changes | Pool manager |
+
+## Specialization reservations
+
+Each pool cache miss and each successful capacity reservation owns a pending slot.
+A provisioner call and a direct OnceOnly request bypass this step.
+The model compares the counter to a set of owners for two calls on one executor.
+L1 requires a rejected request to return its reservation.
+L2 prevents a caller without a reservation from decrementing another request’s count.
+The model groups publication and failed dispatch into one settlement step.
+It excludes leader election itself and work already dispatched when leadership changes.
+Run `go test -race -run 'TestL[12]' ./pkg/executor ./pkg/executor/fscache` to check the HTTP and publication paths.
 
 ## Deployment scale-down
 
@@ -117,6 +129,8 @@ are **expected to fail** — each documents why a guard exists:
 - `poolreap-busy.cfg` omits the active request check and violates `R1NoBusyEviction`.
 - `poolreap-reuse.cfg` omits the identity check and violates `R2SamePod`.
 - `poolreap-split.cfg` allows a timestamp refresh after validation and violates `R3IdleAtEviction`.
+- `leaderreserve-leak.cfg` skips cleanup after leadership loss and violates `L1NoLeak`.
+- `leaderreserve-foreign.cfg` decrements without ownership and violates `L2NoForeignRelease`.
 - `poolwait-hot.cfg` counts CPU-limited pods as providers and violates `W1HasProvider`.
 - `poolwait-stranded.cfg` leaves callers queued after a failure and violates `W1HasProvider`.
 - `poolhandoff-extra.cfg` allows one extra send and violates `P1PodCapacity`.

@@ -12,6 +12,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/fission/fission/pkg/crd"
 	ferror "github.com/fission/fission/pkg/error"
@@ -81,4 +82,17 @@ func TestW1HasProvider(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestL2UnreservedPublication(t *testing.T) {
+	t.Parallel()
+	fc := MakeFunctionServiceCache(logr.Discard())
+	svc := FuncSvc{Function: &metav1.ObjectMeta{UID: "fn"}, Address: "pod"}
+	key := crd.CacheKeyUGFromMeta(svc.Function)
+	require.NoError(t, fc.ReserveCapacity(key, 2, 0))
+	// The provisioner publishes a pod without reserving a request slot.
+	fc.AddUnreservedFunc(t.Context(), svc, 1, 0)
+	require.True(t, ferror.IsTooManyRequests(fc.ReserveCapacity(key, 2, 0)), "one published pod plus one pending reservation fills the cap")
+	fc.MarkSpecializationFailure(key)
+	require.NoError(t, fc.ReserveCapacity(key, 2, 0))
 }
