@@ -5,79 +5,90 @@
 package poolmgr
 
 import (
-	"strings"
+	"errors"
 	"testing"
-	"time"
 
-	"github.com/dchest/uniuri"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	k8sCache "k8s.io/client-go/tools/cache"
-	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned/fake"
-	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	fetcherConfig "github.com/fission/fission/pkg/fetcher/config"
-	fClient "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
-	"github.com/fission/fission/pkg/utils/loggerfactory"
+	"github.com/fission/fission/pkg/executor/fscache"
 )
 
 func TestPoolPodControllerPodCleanup(t *testing.T) {
-	mgr := &errgroup.Group{}
-	t.Cleanup(func() { _ = mgr.Wait() })
-	ctx := t.Context()
-	logger := loggerfactory.GetLogger()
+	t.Parallel()
+	for _, tc := range []struct {
+		name                    string
+		informer, service, live types.UID
+		transient               bool
+	}{
+		{"original", "A", "A", "A", false},
+		{"replacement before read", "B", "B", "B", false},
+		{"service index ahead of informer", "A", "B", "B", false},
+		{"replacement before delete", "A", "A", "B", false},
+		{"retry delete", "A", "A", "A", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pod := &corev1.Pod{Name: "test.pod", Namespace: "ns", UID: tc.informer}
+			gpm := newReaperGpm(t, pod)
+			live := pod.DeepCopy()
+			live.UID = tc.live
+			kube := fake.NewClientset(live)
+			ppc := NewPoolPodController(gpm.logger, kube)
+			t.Cleanup(ppc.spCleanupPodQueue.ShutDown)
+			ppc.InjectGpm(gpm)
+			gpm.fsCache.AdoptPoolPod(fscache.FuncSvc{
+				Name:              pod.Name,
+				Function:          &metav1.ObjectMeta{Name: "fn", Namespace: "ns", UID: "fn"},
+				Address:           "pod:8888",
+				KubernetesObjects: []corev1.ObjectReference{{Kind: "pod", UID: tc.service}},
+			}, 0)
 
-	pod := &corev1.Pod{
-		Name:      "test-pod",
-		Namespace: metav1.NamespaceDefault,
-		// Real poolmgr pods carry this label; the Manager cache filters on it.
-		Labels: map[string]string{fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypePoolmgr)},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			// The fake client does not enforce UID preconditions.
+			failOnce := tc.transient
+			kube.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				opts := a.(k8stesting.DeleteAction).GetDeleteOptions()
+				require.NotNil(t, opts.Preconditions)
+				require.Equal(t, new(types.UID("A")), opts.Preconditions.UID)
+				if failOnce {
+					failOnce = false
+					return true, nil, errors.New("unavailable")
+				}
+				if *opts.Preconditions.UID != live.UID {
+					return true, nil, apierrors.NewConflict(corev1.Resource("pods"), pod.Name, errors.New("UID changed"))
+				}
+				return false, nil, nil
+			})
+			key := podCleanupKey{ObjectKey: client.ObjectKeyFromObject(pod), UID: "A"}
+			ppc.spCleanupPodQueue.Add(key)
+			require.False(t, ppc.spCleanupPodQueueProcessFunc(t.Context()))
+			if tc.transient {
+				require.Equal(t, 1, ppc.spCleanupPodQueue.NumRequeues(key))
+				// Deliver the retry immediately without waiting for backoff.
+				ppc.spCleanupPodQueue.Add(key)
+				require.False(t, ppc.spCleanupPodQueueProcessFunc(t.Context()))
+			}
+			assert.Zero(t, ppc.spCleanupPodQueue.NumRequeues(key))
+			if tc.informer == "B" {
+				assert.Empty(t, kube.Actions())
+			}
+			got, err := kube.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+			if tc.live == "A" {
+				require.True(t, apierrors.IsNotFound(err))
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.live, got.UID)
+			}
+			_, exists := gpm.fsCache.PodToFsvc.Load(pod.Name)
+			assert.Equal(t, tc.service == "B", exists)
+		})
 	}
-
-	// The pod lives in the kube client (for the Delete) and in the Manager cache
-	// client (where spCleanupPodQueueProcessFunc reads it via gpm.crClient).
-	kubernetesClient := fake.NewClientset(pod)
-	crClient := crfake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(pod).Build()
-	fissionClient := fClient.NewClientset()
-
-	ppc := NewPoolPodController(logger, kubernetesClient)
-
-	executorInstanceID := strings.ToLower(uniuri.NewLen(8))
-	// TODO: use NewClientset when available in upstream metrics package
-	metricsClient := metricsclient.NewSimpleClientset() //nolint:staticcheck
-	fetcherConfig, err := fetcherConfig.MakeFetcherConfig("/userfunc")
-	require.NoError(t, err, "Error creating fetcher config")
-	executor, err := MakeGenericPoolManager(ctx,
-		logger,
-		fissionClient, kubernetesClient, metricsClient,
-		fetcherConfig, executorInstanceID,
-		nil)
-	require.NoError(t, err, "Error creating generic pool manager")
-	// SAFETY: MakeGenericPoolManager returns a *GenericPoolManager behind the executortype interface.
-	gpm := executor.(*GenericPoolManager)
-	gpm.crClient = crClient
-	ppc.InjectGpm(gpm)
-
-	go ppc.Run(ctx, ctx.Done(), mgr)
-
-	// Ask the controller to clean up the pod.
-	key, err := k8sCache.MetaNamespaceKeyFunc(pod)
-	require.NoError(t, err, "Error creating key")
-	ppc.spCleanupPodQueue.Add(key)
-	start := time.Now()
-	for ppc.spCleanupPodQueue.Len() > 0 && time.Since(start) < time.Second*5 {
-		time.Sleep(time.Millisecond * 100)
-		t.Log("Waiting for pod cleanup to complete")
-	}
-	t.Log("Cleanup pod queue is empty")
-
-	// Ensure pod is gone.
-	getPod, err := kubernetesClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
-	require.Error(t, err, "Pod %v still exists", getPod.ObjectMeta)
 }

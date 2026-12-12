@@ -116,7 +116,7 @@ for cfg in \
   eventlogsub.cfg quota.cfg aliasgc.cfg \
   endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg idlescale.cfg \
   poolhandoff.cfg pooladopt.cfg pooldeployment.cfg poolselector.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
-  poolreap.cfg poolwait.cfg leaderreserve.cfg; do
+  podcleanup.cfg poolreap.cfg poolwait.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
@@ -165,6 +165,10 @@ for pair in \
   "readyqueue-cancel:Q2Reachable" \
   "readyqueue-batch:Q2Reachable" \
   "readyqueue-extra:Q3Exclusive" \
+  "podcleanup-queue:KeepTarget" \
+  "podcleanup-cache:KeepService" \
+  "podcleanup-delete:KeepPod" \
+  "podcleanup-drop:FinishCleanup" \
   "poolselector-mutable:Immutable" \
   "poolselector-overlap:Isolated" \
   "poolselector-legacy:Immutable" \

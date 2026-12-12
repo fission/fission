@@ -24,6 +24,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `podcleanup.tla` | Delayed deletion of specialized pods | Pool manager |
 | `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
 | `pooldeployment.tla` | Pool Deployment updates, adoption and deletion | Pool manager |
 | `poolenv.tla` | Consistent environment reads during specialization and deployment updates | Pool manager |
@@ -45,6 +46,16 @@ The model covers completed claims and a concurrent cold start.
 It excludes a crash between the Kubernetes patch and local publication,
 shared service addresses and requests that started on the previous executor.
 `TestD1ClaimedPodsReachable` exercises the real adoption path against a fake Kubernetes client.
+
+## Specialized pod cleanup
+
+The `podcleanup` model follows a queued deletion when another pod can reuse the same namespace and name.
+The informer and service index can observe the replacement at different times.
+The queue must retain the original UID.
+Both cache removal and Kubernetes deletion must check this UID.
+The model permits one transient failure and checks the result when the worker finishes.
+It excludes permanent outages, lost queue entries on restart and delays in finalization.
+See `TestPoolPodControllerPodCleanup` for the corresponding worker tests.
 
 ## Pool Deployment changes
 
@@ -276,6 +287,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `podcleanup-queue.cfg` reads the target UID from the informer after reuse and violates `KeepTarget`.
+- `podcleanup-cache.cfg` evicts a replacement service and violates `KeepService`.
+- `podcleanup-delete.cfg` deletes by name and violates `KeepPod`.
+- `podcleanup-drop.cfg` drops a transient failure and violates `FinishCleanup`.
 - `poolselector-mutable.cfg` includes editable labels in a new selector and violates `Immutable`.
 - `poolselector-overlap.cfg` lets a new plain pool select image pods and violates `Isolated`.
 - `poolselector-legacy.cfg` replaces a legacy selector during an update and violates `Immutable`.
