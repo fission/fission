@@ -490,3 +490,33 @@ func TestEngineSpillsLargeOutputs(t *testing.T) {
 	}
 	assert.True(t, sawRef)
 }
+
+func TestW11ReplayWinningBytes(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, pipelineSpec())
+	stream := streamName(h.run)
+	head, err := h.el.Append(t.Context(), stream, 0, wfLog(t,
+		Event{Type: EvRunStarted},
+		Event{Type: EvStepScheduled, State: "a", Attempt: 1},
+	))
+	require.NoError(t, err)
+	iv := invocation{
+		runKey:    types.NamespacedName{Namespace: h.run.Namespace, Name: h.run.Name},
+		namespace: h.run.Namespace, stream: stream, expectedSeq: head,
+		state: "a", stateSpec: h.spec.States["a"], attempt: 1,
+	}
+	large := func(s string) []byte { return []byte(`"` + strings.Repeat(s, spillThreshold+1) + `"`) }
+	winner := large("a")
+	for _, body := range [][]byte{winner, large("b")} {
+		seq, err := h.engine.invoker.appendResult(iv, outcome{succeeded: true, body: body})
+		require.NoError(t, err)
+		require.Equal(t, head+1, seq)
+	}
+	events := h.log(t)
+	require.Len(t, events, 3)
+	require.Equal(t, EvStepSucceeded, events[2].Type)
+	require.NotEmpty(t, events[2].OutputRef)
+	got, err := h.newEngine().derefFor(h.run)(events[2].OutputRef)
+	require.NoError(t, err)
+	assert.True(t, string(got) == string(winner), "late result overwrote the accepted result")
+}

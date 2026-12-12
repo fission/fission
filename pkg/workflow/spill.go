@@ -6,6 +6,7 @@ package workflow
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -35,11 +36,11 @@ func checkpointScope(namespace, runName string) statestore.Scope {
 	}
 }
 
-// spill stores doc under a per-(state, attempt) key. Keys are write-once in
-// practice (W2: at most one result per attempt), so refs are immutable and
-// dereferencing stays deterministic.
-func spill(ctx context.Context, kv statestore.KVStore, namespace, runName, state string, attempt int32, doc jsontext.Value) (string, error) {
-	key := fmt.Sprintf("%s/%d", state, attempt)
+// Workers spill before the log accepts one result. Key by content so a
+// losing worker or a later visit cannot change bytes referenced by history.
+// Run cleanup reclaims unreferenced writes along with accepted results.
+func spill(ctx context.Context, kv statestore.KVStore, namespace, runName string, doc jsontext.Value) (string, error) {
+	key := fmt.Sprintf("sha256/%x", sha256.Sum256(doc))
 	if err := kv.Set(ctx, ioScope(namespace, runName), key, doc, statestore.SetOptions{}); err != nil {
 		return "", fmt.Errorf("spilling %s: %w", key, err)
 	}

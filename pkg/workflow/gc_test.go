@@ -28,7 +28,7 @@ func TestCleanupRunReclaimsStreamAndKV(t *testing.T) {
 	require.Equal(t, fv1.WorkflowRunSucceeded, s.Terminal)
 
 	// Seed a spill + checkpoint entry so the cleanup has something to do.
-	_, err := spill(t.Context(), h.kv, h.run.Namespace, h.run.Name, "x", 1, []byte(`"blob"`))
+	_, err := spill(t.Context(), h.kv, h.run.Namespace, h.run.Name, []byte(`"blob"`))
 	require.NoError(t, err)
 
 	require.NoError(t, h.engine.CleanupRun(t.Context(), h.run.Namespace, h.run.Name, h.run.UID))

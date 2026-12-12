@@ -395,7 +395,7 @@ func (inv *Invoker) appendResult(iv invocation, res outcome) (int64, error) {
 				return 0, err
 			}
 		} else if len(nextDoc) > spillThreshold {
-			ref, err := spill(inv.baseCtx, inv.kv, iv.namespace, iv.runKey.Name, spillKeyPrefix(iv.branch, iv.state), iv.attempt, nextDoc)
+			ref, err := spill(inv.baseCtx, inv.kv, iv.namespace, iv.runKey.Name, nextDoc)
 			if err != nil {
 				return 0, err
 			}
@@ -447,15 +447,6 @@ func resultGuard(region, branch, state string, attempt int32) func(Event) bool {
 			return isTerminalEvent(e.Type)
 		}
 	}
-}
-
-// spillKeyPrefix scopes spill keys per branch; the main flow keeps the
-// phase-2 key shape.
-func spillKeyPrefix(branch, state string) string {
-	if branch == "" {
-		return state
-	}
-	return branch + "/" + state
 }
 
 // appendGuarded CAS-appends ev at expectedSeq; on conflict it re-reads the
