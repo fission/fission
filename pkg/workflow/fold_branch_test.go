@@ -279,3 +279,28 @@ func TestFoldBranchCorruption(t *testing.T) {
 		assert.Equal(t, fv1.WorkflowRunFailed, s.Terminal)
 	})
 }
+
+func TestW9SameFailure(t *testing.T) {
+	t.Parallel()
+	spec := fanSpec()
+	fan := spec.States["fan"]
+	// Two failures at entry have no completion events to order them.
+	// The first failing branch in the spec must win on every replay.
+	for range 2 {
+		fan.Branches = append(fan.Branches, fv1.WorkflowBranch{
+			StartAt: "fail", States: map[string]fv1.WorkflowBranchState{
+				"fail": {Type: fv1.WorkflowStateFail},
+			},
+		})
+	}
+	spec.States["fan"] = fan
+	log := wfLog(t, Event{Type: EvRunStarted, Spec: spec, Input: json.RawMessage(`{}`)})
+	for range 64 {
+		s := newRunState()
+		require.NoError(t, s.fold(log, nil))
+		require.Equal(t, fv1.WorkflowErrBranchFailed, s.PendingError)
+		var cause branchErrorCause
+		require.NoError(t, json.Unmarshal(s.Cause, &cause))
+		require.Equal(t, "2", cause.Branch)
+	}
+}

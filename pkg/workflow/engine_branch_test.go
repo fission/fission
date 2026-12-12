@@ -334,3 +334,25 @@ func TestEngineCrashPointResumeThroughRegion(t *testing.T) {
 		})
 	}
 }
+
+func TestW10OwnTimer(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, fanSpec())
+	// The first timer remains queued when a sibling fails and Catch
+	// enters a new region with the same branch and state names.
+	for _, region := range []string{"fan@0", "fan@5"} {
+		a := action{kind: actArmTimer, region: region, branch: "0", state: "x", attempt: 1}
+		for range 2 {
+			require.NoError(t, h.engine.armTimer(t.Context(), h.run, a))
+		}
+	}
+	messages, err := h.q.Lease(t.Context(), timerQueue, 4, time.Minute)
+	require.NoError(t, err)
+	var regions []string
+	for _, msg := range messages {
+		var tm timerMsg
+		require.NoError(t, json.Unmarshal(msg.Body, &tm))
+		regions = append(regions, tm.Region)
+	}
+	require.ElementsMatch(t, []string{"fan@0", "fan@5"}, regions)
+}

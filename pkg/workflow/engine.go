@@ -306,9 +306,16 @@ func (e *Engine) armTimer(ctx context.Context, run *fv1.WorkflowRun, act action)
 	if err != nil {
 		return err
 	}
+	// Keep the main-flow key stable across upgrades. A closed region
+	// can leave a timer queued when Catch starts a new region with the
+	// same branch index, task name and attempt.
+	key := fmt.Sprintf("%s/%s/%s/%d", run.UID, act.branch, act.state, act.attempt)
+	if act.region != "" {
+		key += "/" + act.region
+	}
 	_, err = e.q.Enqueue(ctx, timerQueue, statestore.Message{Body: body}, statestore.EnqueueOptions{
 		Delay:    act.delay,
-		DedupKey: fmt.Sprintf("%s/%s/%s/%d", string(run.UID), act.branch, act.state, act.attempt),
+		DedupKey: key,
 	})
 	if err != nil {
 		return fmt.Errorf("arming timer for %s/%d: %w", act.state, act.attempt, err)

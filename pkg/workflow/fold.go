@@ -471,18 +471,15 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, deref derefFn)
 		if err := mini.advance(seed.branch.StartAt, deref); err != nil {
 			return fmt.Errorf("branch %d: %w", i, err)
 		}
-		s.BranchRuns[strconv.Itoa(i)] = mini
-	}
-
-	// A branch can fail terminally AT SEED (StartAt resolving to a Fail
-	// state, or an unmatched Choice for this item — data-dependent and
-	// admission-valid). No event will ever arrive for it, so route the
-	// fail-fast NOW; decide joining over a failed branch would append an
-	// event the fold itself rejects (W7), wedging the log forever.
-	for key, mini := range s.BranchRuns {
+		// A Fail or an unmatched Choice can terminate a branch at entry.
+		// No event orders simultaneous failures. Use the first failing
+		// branch in declaration or item order so every replay agrees on
+		// the cause, including the document passed to a Catch route.
+		key := strconv.Itoa(i)
 		if mini.PendingError != "" {
 			return s.failRegion(key, mini, deref)
 		}
+		s.BranchRuns[key] = mini
 	}
 	return nil
 }
