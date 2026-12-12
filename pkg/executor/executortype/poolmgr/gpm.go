@@ -80,7 +80,8 @@ type (
 		nsResolver       *utils.NamespaceResolver
 
 		fissionClient  versioned.Interface
-		functionEnv    *cache.Cache[crd.CacheKeyUG, *fv1.Environment]
+		envCacheMu     sync.RWMutex // serialize reconciliation against in-flight cache fills
+		functionEnv    *cache.Cache[client.ObjectKey, *fv1.Environment]
 		fsCache        *fscache.FunctionServiceCache
 		instanceID     string
 		requestChannel chan *request
@@ -158,9 +159,10 @@ type (
 	}
 	request struct {
 		requestType
-		ctx   context.Context
-		env   *fv1.Environment
-		image *imageDeployment // TRACK_IMAGE_POOL only
+		ctx       context.Context
+		env       *fv1.Environment
+		image     *imageDeployment // TRACK_IMAGE_POOL only
+		verifyEnv bool             // a function lookup can race reconciliation
 		// oci selects a per-image image-volume pool (RFC-0001 Path B),
 		// including its pod-spec variant (RFC-0012 B-fetcher);
 		// nil selects the env's plain fetcher-based pool.
@@ -211,7 +213,7 @@ func MakeGenericPoolManager(ctx context.Context,
 		nsResolver:                 utils.DefaultNSResolver(),
 		metricsClient:              metricsClient,
 		fissionClient:              fissionClient,
-		functionEnv:                cache.MakeCache[crd.CacheKeyUG, *fv1.Environment](10*time.Second, 0),
+		functionEnv:                cache.MakeCache[client.ObjectKey, *fv1.Environment](10*time.Second, 0),
 		fsCache:                    fscache.MakeFunctionServiceCache(gpmLogger),
 		instanceID:                 instanceID,
 		requestChannel:             make(chan *request),
@@ -324,7 +326,7 @@ func (gpm *GenericPoolManager) getFuncSvc(ctx context.Context, fn *fv1.Function,
 		}
 	}
 
-	pool, created, err := gpm.getPool(ctx, env, oci)
+	pool, created, err := gpm.getPool(&request{ctx: ctx, env: env, oci: oci, verifyEnv: true})
 	if err != nil {
 		fErr = err
 		return nil, fErr
@@ -531,23 +533,19 @@ func refreshSparesPod(podLabels map[string]string, f *fv1.Function, retained fun
 // everything (cms Secret/ConfigMap refresh, nil).
 func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logger logr.Logger, f fv1.Function, retained func(uid k8sTypes.UID, gen int64) bool) error {
 
-	env, err := gpm.fissionClient.CoreV1().Environments(f.Spec.Environment.Namespace).Get(ctx, f.Spec.Environment.Name, metav1.GetOptions{})
+	env, err := gpm.fissionClient.CoreV1().Environments(f.Namespace).Get(ctx, f.Spec.Environment.Name, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
 
-	gp, created, err := gpm.getPool(ctx, env, nil)
-	if err != nil {
-		return err
-	}
+	// Refresh is a pod lookup. It must not start a disabled pool, and
+	// editable Environment labels must not hide an older generation.
+	funcLabels := getSpecializedPodLabels(env)
+	funcLabels[fv1.FUNCTION_NAME] = f.Name
+	funcLabels[fv1.FUNCTION_UID] = string(f.UID)
+	funcLabels[fv1.FUNCTION_NAMESPACE] = f.Namespace
 
-	if created {
-		gpm.logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.ResolveNamespace(gpm.nsResolver.FunctionNamespace))
-	}
-
-	funcLabels := gp.snapshot().labelsForFunction(&f.ObjectMeta)
-
-	podList, err := gpm.kubernetesClient.CoreV1().Pods(gpm.nsResolver.GetFunctionNS(f.Spec.Environment.Namespace)).List(ctx, metav1.ListOptions{
+	podList, err := gpm.kubernetesClient.CoreV1().Pods(gpm.nsResolver.GetFunctionNS(f.Namespace)).List(ctx, metav1.ListOptions{
 		LabelSelector: labels.Set(funcLabels).AsSelector().String(),
 	})
 
@@ -565,13 +563,15 @@ func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logg
 				"live_generation", f.Generation)
 			continue
 		}
-		err := gpm.kubernetesClient.CoreV1().Pods(po.ObjectMeta.Namespace).Delete(ctx, po.Name, metav1.DeleteOptions{})
+		err := gpm.kubernetesClient.CoreV1().Pods(po.Namespace).Delete(ctx, po.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &po.UID},
+		})
 		if err != nil && !k8serrors.IsNotFound(err) {
 			return err
 		}
-		value, _ := gp.fsCache.PodToFsvc.Load(po.Name)
+		value, _ := gpm.fsCache.PodToFsvc.Load(po.Name)
 		if svc, ok := value.(*fscache.FuncSvc); ok && len(svc.KubernetesObjects) > 0 && svc.KubernetesObjects[0].UID == po.UID {
-			gp.fsCache.DeleteFunctionSvc(ctx, svc)
+			gpm.fsCache.DeleteFunctionSvc(ctx, svc)
 		}
 	}
 
@@ -642,7 +642,7 @@ func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *sync.WaitGrou
 
 			if getEnvPoolSize(&env) > 0 {
 				wg.Go(func() {
-					_, created, err := gpm.getPool(ctx, &env, nil)
+					_, created, err := gpm.getPool(&request{ctx: ctx, env: &env})
 					if err != nil {
 						gpm.logger.Error(err, "adopt pool failed")
 					}
@@ -915,8 +915,7 @@ func (gpm *GenericPoolManager) CleanupOldExecutorObjects(ctx context.Context) {
 // service is the pool-manager actor: it owns gpm.pools and serializes every
 // access to it through gpm.requestChannel.
 func (gpm *GenericPoolManager) service() {
-	for {
-		req := <-gpm.requestChannel
+	for req := range gpm.requestChannel {
 		switch req.requestType {
 		case GET_POOL:
 			gpm.handleGetPool(req)
@@ -935,7 +934,23 @@ func (gpm *GenericPoolManager) service() {
 // handleGetPool returns the env's pool (plain, or per-image when req.oci is
 // set), creating and seeding it on first use.
 func (gpm *GenericPoolManager) handleGetPool(req *request) {
-	// just because they are missing in the cache, we end up creating another duplicate pool.
+	// Package resolution can run across an Environment change. Check
+	// inside the actor so an older request cannot recreate a retired pool.
+	if req.verifyEnv {
+		current, err := gpm.environmentSnapshot(req.ctx, client.ObjectKeyFromObject(req.env))
+		if err != nil {
+			req.responseChannel <- &response{error: err}
+			return
+		}
+		if current.UID != req.env.UID || current.ResourceVersion != req.env.ResourceVersion {
+			req.responseChannel <- &response{error: fmt.Errorf("environment %s/%s changed during pool lookup", req.env.Namespace, req.env.Name)}
+			return
+		}
+	}
+	if getEnvPoolSize(req.env) == 0 {
+		req.responseChannel <- &response{error: fmt.Errorf("environment %s/%s has pool size zero", req.env.Namespace, req.env.Name)}
+		return
+	}
 	var err error
 	created := false
 	imageHash := ""
@@ -998,7 +1013,11 @@ func (gpm *GenericPoolManager) handleCleanupPool(req *request) {
 		delete(gpm.pools, key)
 		gpm.readyPodQueues.Delete(key)
 		if pool != nil {
-			err := pool.destroy(req.ctx)
+			// The caller returns as soon as this actor accepts the request.
+			// Give each deletion its own bounded lifetime.
+			destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(req.ctx), 30*time.Second)
+			err := pool.destroy(destroyCtx)
+			cancel()
 			if err != nil {
 				gpm.logger.Error(err, "failed to destroy pool",
 					"environment", env.Name,
@@ -1023,17 +1042,12 @@ func (gpm *GenericPoolManager) handleGetEnvPools(req *request) {
 	req.responseChannel <- &response{pools: pools}
 }
 
-func (gpm *GenericPoolManager) getPool(ctx context.Context, env *fv1.Environment, oci *ociPoolSpec) (*GenericPool, bool, error) {
-	otelUtils.SpanTrackEvent(ctx, "getPool", otelUtils.GetAttributesForEnv(env)...)
-	c := make(chan *response)
-	gpm.requestChannel <- &request{
-		ctx:             ctx,
-		requestType:     GET_POOL,
-		env:             env,
-		oci:             oci,
-		responseChannel: c,
-	}
-	resp := <-c
+func (gpm *GenericPoolManager) getPool(req *request) (*GenericPool, bool, error) {
+	otelUtils.SpanTrackEvent(req.ctx, "getPool", otelUtils.GetAttributesForEnv(req.env)...)
+	req.requestType = GET_POOL
+	req.responseChannel = make(chan *response)
+	gpm.requestChannel <- req
+	resp := <-req.responseChannel
 	return resp.pool, resp.created, resp.error
 }
 
@@ -1166,19 +1180,18 @@ func (gpm *GenericPoolManager) seedReadyPodQueue(ctx context.Context, env *fv1.E
 // (replacing poolpodcontroller's envCreateUpdateQueue handler).
 func (gpm *GenericPoolManager) reconcileEnvPool(ctx context.Context, env *fv1.Environment) error {
 	log := gpm.logger.WithValues("env", env.Name, "namespace", env.Namespace)
-	_, created, err := gpm.getPool(ctx, env, nil)
-	if err != nil {
-		return err
-	}
-	if created {
-		log.Info("created pool for the environment")
-		return nil
-	}
+	gpm.envCacheMu.Lock()
+	gpm.functionEnv.Upsert(client.ObjectKeyFromObject(env), env)
+	gpm.envCacheMu.Unlock()
 	if getEnvPoolSize(env) == 0 {
 		log.Info("pool size is zero, cleaning up pool")
 		gpm.cleanupPool(ctx, env)
 		return nil
 	}
+	if _, _, err := gpm.getPool(&request{ctx: ctx, env: env}); err != nil {
+		return err
+	}
+	// An image pool may already exist when the plain pool is created.
 	var errs error
 	for _, pool := range gpm.getEnvPools(ctx, env) {
 		errs = errors.Join(errs, pool.updatePoolDeployment(ctx, env))
@@ -1199,12 +1212,17 @@ func (gpm *GenericPoolManager) reconcileEnvPool(ctx context.Context, env *fv1.En
 func (gpm *GenericPoolManager) cleanupEnvPool(ctx context.Context, env *fv1.Environment) {
 	gpm.logger.V(1).Info("env delete: destroying pool and reaping specialized pods",
 		"env", env.Name, "namespace", env.Namespace)
+	key := client.ObjectKeyFromObject(env)
+	gpm.envCacheMu.Lock()
+	if current, err := gpm.functionEnv.Get(key); err == nil && current.UID == env.UID {
+		gpm.functionEnv.Delete(key)
+	}
+	gpm.envCacheMu.Unlock()
 	gpm.cleanupPool(ctx, env)
 	gpm.poolPodC.cleanupSpecializedPodsForEnv(ctx, env)
 }
 
 func (gpm *GenericPoolManager) getFunctionEnv(ctx context.Context, fn *fv1.Function) (*fv1.Environment, error) {
-	var env *fv1.Environment
 	otelUtils.SpanTrackEvent(ctx, "getFunctionEnv", otelUtils.GetAttributesForFunction(fn)...)
 
 	// Defence in depth for GHSA-cvw6-gfvv-953q — the admission webhook
@@ -1216,35 +1234,24 @@ func (gpm *GenericPoolManager) getFunctionEnv(ctx context.Context, fn *fv1.Funct
 			fn.Namespace, envNs)
 	}
 
-	// Cached ?
-	// TODO: the cache should be able to search by <env name, fn namespace> instead of function metadata.
-	// Keyed on UID+Generation, not ResourceVersion (see #3596): the
-	// function's environment reference only changes on a spec update, so
-	// keying on RV (which also moves on status-only writes) would miss
-	// this cache on every status update and re-fetch the environment for
-	// no reason.
-	result, err := gpm.functionEnv.Get(crd.CacheKeyUGFromMeta(&fn.ObjectMeta))
-	if err == nil {
-		return result, nil
-	}
+	return gpm.environmentSnapshot(ctx, client.ObjectKey{Namespace: fn.Namespace, Name: fn.Spec.Environment.Name})
+}
 
-	// Resolve the environment from the executor Manager cache.
-	env = &fv1.Environment{}
-	err = gpm.crClient.Get(ctx, client.ObjectKey{
-		Namespace: fn.Spec.Environment.Namespace,
-		Name:      fn.Spec.Environment.Name,
-	}, env)
-	if err != nil {
+// Cache by Environment so every referring function sees a reconciliation
+// immediately. Function status writes still leave the cache intact (#3596).
+func (gpm *GenericPoolManager) environmentSnapshot(ctx context.Context, key client.ObjectKey) (*fv1.Environment, error) {
+	// Keep a slow cache fill from republishing an object after cleanup.
+	gpm.envCacheMu.RLock()
+	defer gpm.envCacheMu.RUnlock()
+	if env, err := gpm.functionEnv.Get(key); err == nil {
+		return env, nil
+	}
+	env := &fv1.Environment{}
+	if err := gpm.crClient.Get(ctx, key, env); err != nil {
 		return nil, err
 	}
-
-	// cache for future lookups
-	m := fn.ObjectMeta
-	_, err = gpm.functionEnv.Set(crd.CacheKeyUGFromMeta(&m), env)
-	if err != nil {
-		gpm.logger.Error(err,
-			"failed to set the key", "function", fn.Name,
-		)
+	if previous, err := gpm.functionEnv.Set(key, env); err != nil {
+		return previous, nil // another reader filled the same entry
 	}
 	return env, nil
 }

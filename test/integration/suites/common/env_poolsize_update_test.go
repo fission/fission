@@ -66,8 +66,9 @@ func TestEnvPoolsizeUpdate(t *testing.T) {
 	// An already specialized pod can keep serving even if Kubernetes
 	// rejected the Deployment update because its selector changed.
 	deployments := f.KubeClient().AppsV1().Deployments(ns.Name)
+	opts := metav1.ListOptions{LabelSelector: fv1.ENVIRONMENT_NAME + "=" + envName}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		list, err := deployments.List(ctx, metav1.ListOptions{LabelSelector: fv1.ENVIRONMENT_NAME + "=" + envName})
+		list, err := deployments.List(ctx, opts)
 		require.NoError(c, err)
 		require.Len(c, list.Items, 1)
 		d := list.Items[0]
@@ -80,4 +81,20 @@ func TestEnvPoolsizeUpdate(t *testing.T) {
 	// The function must keep serving after the env reconcile.
 	body = f.Router(t).GetEventually(t, ctx, "/"+fnName, framework.BodyContains("hello"))
 	require.Contains(t, body, "hello")
+
+	// Zero disables the pool. A subsequent increase must publish a new queue.
+	ns.CLI(t, ctx, "env", "update", "--name", envName, "--poolsize", "0")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		list, err := deployments.List(ctx, opts)
+		require.NoError(c, err)
+		require.Empty(c, list.Items)
+	}, time.Minute, time.Second)
+	ns.CLI(t, ctx, "env", "update", "--name", envName, "--poolsize", "1")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		list, err := deployments.List(ctx, opts)
+		require.NoError(c, err)
+		require.Len(c, list.Items, 1)
+		require.EqualValues(c, 1, list.Items[0].Status.ReadyReplicas)
+	}, time.Minute, time.Second)
+	f.Router(t).GetEventually(t, ctx, "/"+fnName, framework.BodyContains("hello"))
 }

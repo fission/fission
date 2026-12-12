@@ -22,6 +22,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
+| `poollifecycle.tla` | Pool size zero, runtime updates and delayed requests | Pool manager |
 | `envdispatch.tla` | Environment cache misses, update retries and name reuse | Executor |
 | `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
@@ -49,6 +50,17 @@ The model covers completed claims and a concurrent cold start.
 It excludes a crash between the Kubernetes patch and local publication,
 shared service addresses and requests that started on the previous executor.
 `TestD1ClaimedPodsReachable` exercises the real adoption path against a fake Kubernetes client.
+
+## Warm pool lifecycle
+
+The `poollifecycle` model follows one Environment name and a plain and an image pool.
+A request can read an Environment before an update and reach the pool manager after it.
+Only the current revision can supply a pool.
+Size zero disables both pools.
+A runtime change also updates an image pool created before the plain pool.
+The model treats completed reconciliation as atomic and assumes successful API operations.
+It excludes requests already specializing, informer lag and the legacy fixed pool size for Environment versions below 3.
+See `TestPoolLifecycle`, `TestPoolLifecycleReplacement` and `TestEnvPoolsizeUpdate`.
 
 ## Environment reconciliation
 
@@ -318,6 +330,10 @@ are **expected to fail** — each documents why a guard exists:
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
+- `poollifecycle-zero.cfg` creates a disabled pool and violates `NoDisabledPool`.
+- `poollifecycle-stale.cfg` keeps an old Environment cached and violates `CurrentCache`.
+- `poollifecycle-early.cfg` skips an existing image pool and violates `OnlyCurrentImage`.
+- `poollifecycle-late.cfg` admits an outdated request and violates `NoStaleRequest`.
 - `envdispatch-error.cfg` treats an API error as deletion and violates `ConfirmedDelete`.
 - `envdispatch-miss.cfg` overwrites the previous image during verification and violates `NoLostImage`.
 - `envdispatch-replace.cfg` forgets to retire the previous UID and violates `NoOrphan`.

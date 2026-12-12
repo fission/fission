@@ -23,9 +23,7 @@ import (
 	"github.com/fission/fission/pkg/utils"
 )
 
-// refreshTestFixture wires a GenericPoolManager whose env pool is pre-seeded
-// (so getPool answers from gpm.pools without MakeGenericPool), backed by fake
-// clientsets, plus a set of specialized pods for one function.
+// The specialized pods must be discoverable even without a warm pool.
 type refreshTestFixture struct {
 	gpm *GenericPoolManager
 	fn  fv1.Function
@@ -84,19 +82,15 @@ func newRefreshFixture(t *testing.T) *refreshTestFixture {
 		objs = append(objs, p)
 	}
 
+	// An Environment label edit after specialization must not hide pods.
+	env.Labels = map[string]string{"team": "changed"}
 	gpm := &GenericPoolManager{
 		logger:           logr.Discard(),
 		kubernetesClient: k8sfake.NewSimpleClientset(objs...),
 		fissionClient:    fClient.NewSimpleClientset(env),
 		fsCache:          fsCache,
 		nsResolver:       utils.DefaultNSResolver(),
-		pools:            map[string]*GenericPool{poolKey(env.UID, ""): gp},
-		requestChannel:   make(chan *request),
 	}
-	// The pool actor: getPool answers through this channel. The goroutine
-	// blocks on channel receive after the test and is reclaimed at process
-	// exit (service has no stop signal; Run starts it the same way).
-	go gpm.service()
 
 	return &refreshTestFixture{gpm: gpm, fn: fn}
 }
