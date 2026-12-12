@@ -5,6 +5,7 @@
 package workflow
 
 import (
+	"crypto/sha256"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -19,7 +20,7 @@ import (
 )
 
 // derefFn resolves a spilled document by its KV ref. Spilled entries are
-// immutable (write-once per (state, attempt) key), so dereferencing keeps
+// immutable (keyed by content), so dereferencing keeps
 // the fold deterministic: same log → same refs → same content.
 type derefFn func(ref string) (jsontext.Value, error)
 
@@ -305,7 +306,11 @@ func (s *RunState) applyBranchEvent(e Event, se statestore.Event, deref derefFn)
 	}
 
 	if mini.PendingError != "" {
-		return s.failRegion(e.Branch, mini, deref)
+		next, err := s.failRegion(e.Branch, mini, deref)
+		if err != nil || next == "" {
+			return err
+		}
+		return s.advance(next, deref)
 	}
 	return nil
 }
@@ -340,14 +345,14 @@ type branchErrorCause struct {
 // branch whose StartAt resolves straight to a Fail state or an unmatched
 // Choice never produces an event, and MUST still route — otherwise decide
 // would join a failed region and poison the log against its own fold).
-func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) error {
+func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) (string, error) {
 	cause, err := json.Marshal(branchErrorCause{
 		Branch:    branch,
 		Cause:     nonEmpty(mini.Cause),
 		ErrorType: mini.PendingError,
 	}, docEncOpts)
 	if err != nil {
-		return fmt.Errorf("encoding branch error object: %w", err)
+		return "", fmt.Errorf("encoding branch error object: %w", err)
 	}
 	st := s.Spec.States[s.Current]
 	s.BranchRuns, s.RegionID = nil, ""
@@ -357,7 +362,7 @@ func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) erro
 		if route.ResultPath != "" {
 			doc, derr := s.currentDoc(deref)
 			if derr != nil {
-				return derr
+				return "", derr
 			}
 			p, perr := expr.Parse(route.ResultPath)
 			if perr == nil {
@@ -367,20 +372,20 @@ func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) erro
 				s.Current = ""
 				s.PendingError = fv1.WorkflowErrInvalidPath
 				s.Cause = causeOf(fmt.Errorf("catch resultPath %q: %v", route.ResultPath, perr))
-				return nil
+				return "", nil
 			}
 		}
 		errObj, err := json.Marshal(next, docEncOpts)
 		if err != nil {
-			return fmt.Errorf("encoding error object: %w", err)
+			return "", fmt.Errorf("encoding error object: %w", err)
 		}
 		s.Doc, s.DocRef = errObj, ""
-		return s.advance(route.Next, deref)
+		return route.Next, nil
 	}
 	s.Current = ""
 	s.PendingError = fv1.WorkflowErrBranchFailed
 	s.Cause = cause
-	return nil
+	return "", nil
 }
 
 // enterRegion initializes the parallel region's mini-runs when advancement
@@ -390,28 +395,25 @@ func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) erro
 // (unshapeable input, non-array items, a branch failing at seed) become
 // PendingError/failRegion — NEVER a fold error, which would livelock the
 // run with no terminal path (decide would never run again).
-func (s *RunState) enterRegion(name string, st fv1.WorkflowState, deref derefFn) error {
+// Return a caught seed failure's target to advance so it can detect cycles.
+func (s *RunState) enterRegion(name string, st fv1.WorkflowState, doc any, deref derefFn) (string, error) {
 	failEntry := func(cause string) {
 		s.Current = ""
 		s.PendingError = fv1.WorkflowErrPermanentError
 		s.Cause, _ = json.Marshal(cause, docEncOpts)
 	}
 
-	doc, err := s.currentDoc(deref)
-	if err != nil {
-		return err // non-deterministic (KV read): retry via reconcile, not terminal
-	}
 	regionInput, err := applyInputPath(st, doc)
 	if err != nil {
 		failEntry(fmt.Sprintf("applying inputPath to region input: %v", err))
-		return nil
+		return "", nil
 	}
 	if len(st.Branches) == 0 {
 		// Admission-impossible, but snapshots outlive dialects and
 		// webhook-bypassed writes exist — a panic here would crash-loop the
 		// whole head on every re-fold.
 		failEntry(fmt.Sprintf("state %s has no branches", name))
-		return nil
+		return "", nil
 	}
 
 	type branchSeed struct {
@@ -428,17 +430,17 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, deref derefFn)
 		itemsPath, err := expr.Parse(st.ItemsPath)
 		if err != nil {
 			failEntry(fmt.Sprintf("itemsPath %s does not parse under this dialect: %v", st.ItemsPath, err))
-			return nil
+			return "", nil
 		}
 		items, matched := itemsPath.Get(regionInput)
 		arr, ok := items.([]any)
 		if !matched || !ok {
 			failEntry(fmt.Sprintf("itemsPath %s did not select an array", st.ItemsPath))
-			return nil
+			return "", nil
 		}
 		if len(arr) > maxMapItems {
 			failEntry(fmt.Sprintf("map has %d items; at most %d in v1", len(arr), maxMapItems))
-			return nil
+			return "", nil
 		}
 		for _, item := range arr {
 			seeds = append(seeds, branchSeed{branch: st.Branches[0], input: item})
@@ -462,11 +464,11 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, deref derefFn)
 		raw, err := json.Marshal(seed.input, docEncOpts)
 		if err != nil {
 			failEntry(fmt.Sprintf("encoding branch %d input: %v", i, err))
-			return nil
+			return "", nil
 		}
 		mini.Doc = raw
 		if err := mini.advance(seed.branch.StartAt, deref); err != nil {
-			return fmt.Errorf("branch %d: %w", i, err)
+			return "", fmt.Errorf("branch %d: %w", i, err)
 		}
 		// A Fail or an unmatched Choice can terminate a branch at entry.
 		// No event orders simultaneous failures. Use the first failing
@@ -478,7 +480,7 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, deref derefFn)
 		}
 		s.BranchRuns[key] = mini
 	}
-	return nil
+	return "", nil
 }
 
 // applyStepFailure routes a recorded failure — all deterministic from the
@@ -567,21 +569,58 @@ func nonEmpty(raw jsontext.Value) jsontext.Value {
 // Task (awaiting schedule), flags completion at Succeed, and flags a
 // pending error at Fail or an unmatched Choice.
 func (s *RunState) advance(to string, deref derefFn) error {
-	doc, err := s.currentDoc(deref)
+	raw, err := s.documentBytes(deref)
 	if err != nil {
 		return err
 	}
+	doc, err := decodeDocument(raw)
+	if err != nil {
+		return err
+	}
+	// Choice and caught branch-entry failures can revisit a state
+	// without a log event. On the same document their decisions repeat
+	// forever. Scope visits to this advance so a later event starts fresh.
+	type visit struct {
+		state string
+		input [sha256.Size]byte
+	}
+	seen := make(map[visit]struct{})
+	var input [sha256.Size]byte
 	for {
 		st, ok := s.Spec.States[to]
 		if !ok {
 			return fmt.Errorf("advance: state %q not in snapshot", to)
 		}
 		switch st.Type {
+		case fv1.WorkflowStateChoice, fv1.WorkflowStateParallel, fv1.WorkflowStateMap:
+			if len(seen) == 0 {
+				input = sha256.Sum256(raw)
+			}
+			key := visit{state: to, input: input}
+			if _, repeated := seen[key]; repeated {
+				s.Current = ""
+				s.PendingError = fv1.WorkflowErrPermanentError
+				s.Cause = causeOf(fmt.Errorf("workflow cycle at state %q without a change in input", to))
+				return nil
+			}
+			seen[key] = struct{}{}
+		}
+		switch st.Type {
 		case fv1.WorkflowStateTask, fv1.WorkflowStateWait:
 			s.Current = to
 			return nil
 		case fv1.WorkflowStateParallel, fv1.WorkflowStateMap:
-			return s.enterRegion(to, st, deref)
+			next, err := s.enterRegion(to, st, doc, deref)
+			if err != nil || next == "" {
+				return err
+			}
+			// A Catch route replaces or merges the input before advancing.
+			doc, err = decodeDocument(s.Doc)
+			if err != nil {
+				return err
+			}
+			input = sha256.Sum256(s.Doc)
+			to = next
 		case fv1.WorkflowStateSucceed:
 			s.Current = ""
 			s.PendingCompletion = true
@@ -606,17 +645,28 @@ func (s *RunState) advance(to string, deref derefFn) error {
 
 // currentDoc decodes the flowing document, dereferencing a spill if needed.
 func (s *RunState) currentDoc(deref derefFn) (any, error) {
-	raw := s.Doc
-	if s.DocRef != "" {
-		if deref == nil {
-			return nil, fmt.Errorf("document %q is spilled but no deref is available", s.DocRef)
-		}
-		var err error
-		raw, err = deref(s.DocRef)
-		if err != nil {
-			return nil, fmt.Errorf("dereferencing %q: %w", s.DocRef, err)
-		}
+	raw, err := s.documentBytes(deref)
+	if err != nil {
+		return nil, err
 	}
+	return decodeDocument(raw)
+}
+
+func (s *RunState) documentBytes(deref derefFn) (jsontext.Value, error) {
+	if s.DocRef == "" {
+		return s.Doc, nil
+	}
+	if deref == nil {
+		return nil, fmt.Errorf("document %q is spilled but no deref is available", s.DocRef)
+	}
+	raw, err := deref(s.DocRef)
+	if err != nil {
+		return nil, fmt.Errorf("dereferencing %q: %w", s.DocRef, err)
+	}
+	return raw, nil
+}
+
+func decodeDocument(raw jsontext.Value) (any, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}

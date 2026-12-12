@@ -112,7 +112,7 @@ summarize_violation() {
 
 for cfg in \
   queue.cfg workflowfold.cfg workflowbranch.cfg workflowregion.cfg workflowspill.cfg workflowtimer.cfg workflowstart.cfg \
-  eventlogsub.cfg quota.cfg aliasgc.cfg \
+  workflowadvance.cfg eventlogsub.cfg quota.cfg aliasgc.cfg \
   endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg idlescale.cfg \
   poolhandoff.cfg pooladopt.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
   poolreap.cfg poolwait.cfg leaderreserve.cfg; do
@@ -129,6 +129,9 @@ done
 
 # Each negative control must fail on the named invariant.
 for pair in \
+  "workflowadvance-choice:W18NoRepeatedTransition" \
+  "workflowadvance-catch:W18NoRepeatedTransition" \
+  "workflowadvance-state:W19AllowChangedInput" \
   "workflowstart-stale:W15OneDecision" \
   "workflowstart-open:W16NoRestart" \
   "workflowstart-spin:W17NoSpin" \

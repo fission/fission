@@ -205,3 +205,70 @@ func TestFoldDeterminism(t *testing.T) {
 		assert.Equal(rt, whole, again, "repeatable")
 	})
 }
+
+func TestW18NoRepeatedTransition(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		next string
+	}{
+		{"choice", "route"},
+		{"catch", "fan"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := fanSpec()
+			spec.StartAt = "route"
+			spec.States["route"] = fv1.WorkflowState{
+				Type: fv1.WorkflowStateChoice,
+				Choices: []fv1.WorkflowChoiceRule{{
+					WorkflowChoiceCondition: fv1.WorkflowChoiceCondition{Variable: "$.exit", IsPresent: new(true)},
+					Next:                    "done",
+				}},
+				Default: tc.next,
+			}
+			if tc.next == "fan" {
+				fan := spec.States["fan"]
+				fan.Branches[0].States["x"] = fv1.WorkflowBranchState{Type: fv1.WorkflowStateFail}
+				fan.Catch = []fv1.WorkflowCatchRoute{{ErrorType: fv1.WorkflowErrBranchFailed, Next: "route"}}
+				spec.States["fan"] = fan
+			} else {
+				delete(spec.States, "fan")
+			}
+			require.NoError(t, spec.Validate())
+			h := newHarness(t, spec)
+			for range 2 {
+				s, err := h.newEngine().Reconcile(t.Context(), h.run, h.fetch)
+				require.NoError(t, err)
+				assert.Equal(t, fv1.WorkflowRunFailed, s.Terminal)
+				assert.Equal(t, fv1.WorkflowErrPermanentError, s.ErrorType)
+				assert.Contains(t, string(s.Cause), "cycle")
+			}
+			assert.Len(t, h.log(t), 2)
+		})
+	}
+}
+
+func TestW19AllowChangedInput(t *testing.T) {
+	t.Parallel()
+	spec := fanSpec()
+	spec.StartAt = "route"
+	spec.States["route"] = fv1.WorkflowState{
+		Type: fv1.WorkflowStateChoice,
+		Choices: []fv1.WorkflowChoiceRule{{
+			WorkflowChoiceCondition: fv1.WorkflowChoiceCondition{Variable: "$.errorType", IsPresent: new(true)},
+			Next:                    "done",
+		}},
+		Default: "fan",
+	}
+	fan := spec.States["fan"]
+	fan.Branches[0].States["x"] = fv1.WorkflowBranchState{Type: fv1.WorkflowStateFail}
+	fan.Catch = []fv1.WorkflowCatchRoute{{ErrorType: fv1.WorkflowErrBranchFailed, Next: "route"}}
+	spec.States["fan"] = fan
+	require.NoError(t, spec.Validate())
+	h := newHarness(t, spec)
+	s, err := h.engine.Reconcile(t.Context(), h.run, h.fetch)
+	require.NoError(t, err)
+	assert.Equal(t, fv1.WorkflowRunSucceeded, s.Terminal)
+	assert.Contains(t, string(s.Output), fv1.WorkflowErrBranchFailed)
+}

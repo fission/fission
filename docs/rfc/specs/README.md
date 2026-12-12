@@ -8,6 +8,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `queue.tla` | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
 | `workflowfold.tla` | CAS-append event-log fold: racing reconcilers, crash/replan, retries, cancel, terminal stability | RFC-0021 `EventLog`, RFC-0022 engine |
 | `workflowbranch.tla` | Parallel-region protocol: concurrent branches over one CAS log, join discipline (unique, all-branches-ok), fail-fast, nothing-after-join | RFC-0022 phase 3 Parallel/Map |
+| `workflowadvance.tla` | Choice and Catch cycles during replay | RFC-0022 workflow engine |
 | `workflowstart.tla` | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
@@ -106,10 +107,17 @@ Older queued messages have no sequence and can only check for termination across
 It treats deletion as one step and flags the first retry without progress.
 Cleanup retains a head marker even if deletion wins before the first event.
 
+`workflowadvance` checks transitions within a single event.
+A Choice can loop before the controller checks the run timeout.
+A branch that fails at entry can also take a Catch route without writing an event.
+The engine fails the run with `Fission.PermanentError` if the same state and input repeat in that sequence.
+A Catch route can change the document and make a second visit valid.
+The model represents two possible documents and assumes that identical inputs lead to identical decisions.
+
 Run the corresponding Go tests with the race detector.
 
 ```sh
-go test -race -run 'Test(W9|W1[01567]|LateWorkflowTimer|LegacyTimerAfterJoin|Cleanup)' ./pkg/workflow
+go test -race -run 'Test(W9|W1[0156789]|LateWorkflowTimer|LegacyTimerAfterJoin|Cleanup)' ./pkg/workflow
 ```
 
 ## Router endpoint cache
@@ -237,6 +245,9 @@ are **expected to fail** — each documents why a guard exists:
 - `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
 - `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
 - `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.
+- `workflowadvance-choice.cfg` allows the same Choice to repeat and violates `W18NoRepeatedTransition`.
+- `workflowadvance-catch.cfg` allows an entry failure to loop through Catch and violates `W18NoRepeatedTransition`.
+- `workflowadvance-state.cfg` rejects a valid second visit with new input and violates `W19AllowChangedInput`.
 - `workflowstart-stale.cfg` applies an old lookup failure to a started run and violates `W15OneDecision`.
 - `workflowstart-open.cfg` leaves an empty stream open after deletion and violates `W16NoRestart`.
 - `workflowstart-spin.cfg` retries a conflicting append without reading the missing events and violates `W17NoSpin`.

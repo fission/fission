@@ -403,3 +403,35 @@ func TestWorkflowRunAdmission(t *testing.T) {
 	_, err = runs.Update(ctx, created, metav1.UpdateOptions{})
 	require.Error(t, err, "spec mutation must be rejected at admission")
 }
+
+// A legal graph can have a terminal path that this input never takes.
+// The controller must still publish the failure while folding RunStarted.
+func TestWorkflowEngineChoiceCycle(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	t.Cleanup(cancel)
+	f := framework.Connect(t)
+	ns := f.NewTestNamespace(t)
+	name := "wf-choice-" + ns.ID
+	createWorkflow(t, ctx, f, ns, name, fmt.Sprintf(`
+apiVersion: fission.io/v1
+kind: Workflow
+metadata:
+  name: %s
+spec:
+  startAt: route
+  states:
+    route:
+      type: Choice
+      choices:
+        - {variable: "$.exit", isPresent: true, next: done}
+      default: route
+    done: {type: Succeed}
+`, name))
+	out := ns.CLICaptureStdout(t, ctx, "workflow", "run", "--name", name)
+	runs := f.FissionClient().CoreV1().WorkflowRuns(ns.Name)
+	run := waitForTerminalRun(t, ctx, runs, startedRunName(t, out))
+	require.Equal(t, fv1.WorkflowRunFailed, run.Status.Phase)
+	assert.Equal(t, fv1.WorkflowErrPermanentError, run.Status.ErrorType)
+	assert.Contains(t, run.Status.Cause, "cycle")
+}
