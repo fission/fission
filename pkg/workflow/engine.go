@@ -122,7 +122,7 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 						return nil, err
 					}
 				case actArmTimer:
-					if err := e.armTimer(ctx, run, a); err != nil {
+					if err := e.armTimer(ctx, run, a, s.LastSeq); err != nil {
 						return nil, err
 					}
 				}
@@ -298,9 +298,9 @@ func (e *Engine) FailUnstartable(ctx context.Context, run *fv1.WorkflowRun, caus
 // the message is unsettled; if a message is ever lost to the DLQ the next
 // resync re-arms (dedup only spans not-yet-settled messages) — the DLQ is
 // not drained, timer loss heals via resync.
-func (e *Engine) armTimer(ctx context.Context, run *fv1.WorkflowRun, act action) error {
+func (e *Engine) armTimer(ctx context.Context, run *fv1.WorkflowRun, act action, armedAt int64) error {
 	body, err := json.Marshal(timerMsg{
-		Namespace: run.Namespace, Name: run.Name, UID: string(run.UID),
+		Namespace: run.Namespace, Name: run.Name, UID: string(run.UID), ArmedAt: armedAt,
 		Branch: act.branch, Region: act.region, State: act.state, Attempt: act.attempt,
 	})
 	if err != nil {

@@ -343,7 +343,7 @@ func TestW10OwnTimer(t *testing.T) {
 	for _, region := range []string{"fan@0", "fan@5"} {
 		a := action{kind: actArmTimer, region: region, branch: "0", state: "x", attempt: 1}
 		for range 2 {
-			require.NoError(t, h.engine.armTimer(t.Context(), h.run, a))
+			require.NoError(t, h.engine.armTimer(t.Context(), h.run, a, 1))
 		}
 	}
 	messages, err := h.q.Lease(t.Context(), timerQueue, 4, time.Minute)

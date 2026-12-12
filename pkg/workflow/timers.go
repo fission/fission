@@ -25,6 +25,7 @@ const (
 
 // timerMsg is one armed delay.
 type timerMsg struct {
+	ArmedAt   int64  `json:"armedAt,omitempty"`
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
 	UID       string `json:"uid"`
@@ -74,21 +75,16 @@ func (e *Engine) timerPollOnce(ctx context.Context) int {
 			continue
 		}
 
-		// A redelivery whose predecessor already appended (the Ack raced a
-		// lease expiry) can land a duplicate TimerFired when nothing else
-		// wrote in between: harmless — the fold's TimersFired set is
-		// idempotent and no W-invariant covers timer events.
+		// Use the fold that armed this timer. Reading a fresh head here
+		// would skip a terminal event or a delivery whose Ack was lost.
 		ev := Event{Type: EvTimerFired, State: tm.State, Branch: tm.Branch, Region: tm.Region, Attempt: tm.Attempt}
 		stream := streamNameForUID(tm.UID)
-		head, err := e.el.Head(ctx, stream)
-		if err != nil {
-			e.logger.Error(err, "reading stream head for timer; will retry", "run", tm.Name, "state", tm.State)
-			if nackErr := e.q.Nack(ctx, msg.Receipt, timerRetryOnErr); nackErr != nil {
-				e.logger.V(1).Info("timer nack raced a newer lease (expected)", "id", msg.ID, "error", nackErr)
+		_, err := appendGuarded(ctx, e.el, stream, tm.ArmedAt, ev, func(raced Event) bool {
+			// Older messages have no sequence. Scan from the beginning
+			// for a terminal, but a prior visit or join may be unrelated.
+			if tm.ArmedAt == 0 {
+				return isTerminalEvent(raced.Type)
 			}
-			continue
-		}
-		_, err = appendGuarded(ctx, e.el, stream, head, ev, func(raced Event) bool {
 			switch raced.Type {
 			case EvTimerFired:
 				return raced.Region == tm.Region && raced.Branch == tm.Branch && raced.State == tm.State && raced.Attempt == tm.Attempt

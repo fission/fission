@@ -79,3 +79,63 @@ func TestWaitStateVirtualTime(t *testing.T) {
 		assert.Less(t, elapsed, 7*time.Hour)
 	})
 }
+
+func TestLateWorkflowTimer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []string{"terminal", "cleanup", "redelivery"} {
+		t.Run(tc, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			spec := waitSpec()
+			spec.States["pause"].Duration.Duration = 0
+			h := newHarness(t, spec)
+			s, err := h.engine.Reconcile(ctx, h.run, h.fetch)
+			require.NoError(t, err)
+			require.Equal(t, "pause", s.Current)
+			switch tc {
+			case "terminal":
+				_, err = h.engine.appendAt(ctx, streamName(h.run), s.LastSeq, Event{Type: EvRunCancelled})
+				require.NoError(t, err)
+			case "cleanup":
+				require.NoError(t, h.engine.CleanupRun(ctx, h.run.Namespace, h.run.Name, h.run.UID))
+				require.Empty(t, h.log(t))
+			case "redelivery":
+				// Another worker already wrote the event but lost its lease before Ack.
+				_, err = h.engine.appendAt(ctx, streamName(h.run), s.LastSeq,
+					Event{Type: EvTimerFired, State: "pause", Attempt: waitAttempt})
+				require.NoError(t, err)
+			}
+			before := h.log(t)
+			require.Equal(t, 1, h.engine.timerPollOnce(ctx))
+			assert.Len(t, h.log(t), len(before), "late timer changed history")
+		})
+	}
+}
+
+func TestLegacyTimerAfterJoin(t *testing.T) {
+	t.Parallel()
+	for _, terminal := range []bool{false, true} {
+		t.Run(map[bool]string{false: "live", true: "closed"}[terminal], func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			h := newHarness(t, waitSpec())
+			events := []Event{{Type: EvRunStarted}, {Type: EvBranchesJoined}}
+			if terminal {
+				events = append(events, Event{Type: EvRunCancelled})
+			}
+			_, err := h.el.Append(ctx, streamName(h.run), 0, wfLog(t, events...))
+			require.NoError(t, err)
+			// Sequence zero omits armedAt, as in the previous wire format.
+			a := action{branch: "0", region: "fan@2", state: "pause", attempt: waitAttempt}
+			require.NoError(t, h.engine.armTimer(ctx, h.run, a, 0))
+			require.Equal(t, 1, h.engine.timerPollOnce(ctx))
+			history := h.log(t)
+			require.Len(t, history, 3)
+			if terminal {
+				assert.Equal(t, EvRunCancelled, history[2].Type)
+			} else {
+				assert.Equal(t, EvTimerFired, history[2].Type)
+			}
+		})
+	}
+}

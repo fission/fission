@@ -456,6 +456,9 @@ func resultGuard(region, branch, state string, attempt int32) func(Event) bool {
 // own seq when appended, the deciding event's seq when dropped, or the head
 // of a trimmed stream — a fold that reaches it has seen the outcome.
 func appendGuarded(ctx context.Context, el statestore.EventLog, stream string, expectedSeq int64, ev Event, dropIf func(Event) bool) (int64, error) {
+	if expectedSeq < 0 {
+		return 0, fmt.Errorf("invalid guarded append sequence %d", expectedSeq)
+	}
 	se, err := encodeEvent(ev)
 	if err != nil {
 		return 0, err
@@ -469,16 +472,19 @@ func appendGuarded(ctx context.Context, el statestore.EventLog, stream string, e
 			return 0, err
 		}
 		// Walk the events we lost to; drop if the race is already decided.
-		sawAny := false
+		if head < expectedSeq {
+			return 0, fmt.Errorf("stream head %d behind expected sequence %d", head, expectedSeq)
+		}
 		for seq := expectedSeq; seq < head; {
 			events, err := el.Read(ctx, stream, seq, readBatch)
 			if err != nil {
 				return 0, err
 			}
 			if len(events) == 0 {
-				break
+				// Cleanup can trim the tail between any two pages.
+				// Never append to a stream with missing events.
+				return head, nil
 			}
-			sawAny = true
 			for _, raced := range events {
 				decoded, err := decodeEvent(raced)
 				if err != nil {
@@ -489,13 +495,6 @@ func appendGuarded(ctx context.Context, el statestore.EventLog, stream string, e
 				}
 				seq = raced.Seq
 			}
-		}
-		if !sawAny && head > 0 {
-			// head > 0 with an empty walk means the stream was TRIMMED —
-			// the run is deleted and cleanup already ran. Appending would
-			// recreate rows in a reclaimed stream with no CR to ever clean
-			// them; drop instead.
-			return head, nil
 		}
 		expectedSeq = head
 	}

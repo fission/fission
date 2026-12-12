@@ -43,6 +43,28 @@ func (e *Engine) CleanupRun(ctx context.Context, namespace, name string, uid typ
 		return fmt.Errorf("reading head for cleanup: %w", err)
 	}
 	if head > 0 {
+		// Trim preserves head. Close an active run first so a worker
+		// holding that head cannot recreate events after cleanup.
+		for seq := head; seq > 0; seq-- {
+			last, err := e.el.Read(ctx, stream, seq-1, 1)
+			if err != nil {
+				return fmt.Errorf("reading last event for cleanup: %w", err)
+			}
+			if len(last) == 0 || isTerminalEvent(EventType(last[0].Type)) {
+				break
+			}
+			// Older workers could leave trailing timers after a terminal.
+			if EventType(last[0].Type) == EvTimerFired {
+				continue
+			}
+			head, err = appendGuarded(ctx, e.el, stream, head, Event{Type: EvRunCancelled}, func(ev Event) bool {
+				return isTerminalEvent(ev.Type)
+			})
+			if err != nil {
+				return fmt.Errorf("closing stream for cleanup: %w", err)
+			}
+			break
+		}
 		if err := e.el.Trim(ctx, stream, head+1); err != nil {
 			return fmt.Errorf("trimming stream: %w", err)
 		}

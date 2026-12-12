@@ -8,6 +8,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `queue.tla` | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
 | `workflowfold.tla` | CAS-append event-log fold: racing reconcilers, crash/replan, retries, cancel, terminal stability | RFC-0021 `EventLog`, RFC-0022 engine |
 | `workflowbranch.tla` | Parallel-region protocol: concurrent branches over one CAS log, join discipline (unique, all-branches-ok), fail-fast, nothing-after-join | RFC-0022 phase 3 Parallel/Map |
+| `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
 | `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
@@ -209,6 +210,9 @@ are **expected to fail** — each documents why a guard exists:
 - `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
 - `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
 - `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.
+- `workflowtimer-fresh.cfg` reads the head at delivery and violates `W12Closed` after cancellation.
+- `workflowtimer-unfenced.cfg` trims an active stream without advancing its head and violates `W13Reclaimed`.
+- `workflowtimer-duplicate.cfg` reuses the current head on redelivery and violates `W14OneDelivery`.
 - `workflowspill-attempt.cfg` lets a duplicate overwrite the accepted output and violates `W11ReplayWinningBytes`.
 - `workflowregion-unordered.cfg` lets replays select different failures at branch entry and violates `W9SameFailure`.
 - `workflowregion-shared.cfg` lets a closed region suppress a new retry timer and violates `W10OwnTimer`.

@@ -100,3 +100,46 @@ func TestRetentionSweeper(t *testing.T) {
 	}
 	assert.True(t, names["newest"], "newest kept")
 }
+
+func TestCleanupDuringConflictRead(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newHarness(t, pipelineSpec())
+	stream := streamName(h.run)
+	events := []Event{{Type: EvRunStarted}}
+	for range readBatch {
+		events = append(events, Event{Type: EvStepScheduled})
+	}
+	events = append(events, Event{Type: EvRunCancelled})
+	head, err := h.el.Append(ctx, stream, 0, wfLog(t, events...))
+	require.NoError(t, err)
+	// Trim after the first page has been fetched, before the worker reads
+	// the terminal event on the second page.
+	trimmed := false
+	seq, err := appendGuarded(ctx, h.el, stream, 1, Event{Type: EvTimerFired}, func(ev Event) bool {
+		if !trimmed {
+			require.NoError(t, h.engine.CleanupRun(ctx, h.run.Namespace, h.run.Name, h.run.UID))
+			trimmed = true
+		}
+		return isTerminalEvent(ev.Type)
+	})
+	require.NoError(t, err)
+	assert.Equal(t, head, seq)
+	assert.Empty(t, h.log(t))
+}
+
+func TestCleanupLegacyTimerTail(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, waitSpec())
+	ctx := t.Context()
+	stream := streamName(h.run)
+	head, err := h.el.Append(ctx, stream, 0, wfLog(t,
+		Event{Type: EvRunStarted}, Event{Type: EvRunCancelled}, Event{Type: EvTimerFired},
+	))
+	require.NoError(t, err)
+	require.NoError(t, h.engine.CleanupRun(ctx, h.run.Namespace, h.run.Name, h.run.UID))
+	after, err := h.el.Head(ctx, stream)
+	require.NoError(t, err)
+	assert.Equal(t, head, after, "cleanup must not append a second terminal")
+	assert.Empty(t, h.log(t))
+}
