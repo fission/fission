@@ -70,28 +70,17 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			podTimeout = deadline
 		}
 	}
+	waitCtx, cancel := context.WithDeadline(ctx, podTimeout)
+	defer cancel()
 	expoDelay := 100 * time.Millisecond
 	logger := otelUtils.LoggerWithTraceID(ctx, gp.logger)
 	// The executor Manager cache is synced before the API server serves, so no
 	// per-pool cache-sync wait is needed here anymore.
 	for {
-		// Retries took too long, error out.
-		if time.Now().After(podTimeout) {
-			logger.Info("timed out waiting for pod", "labels", newLabels, "timeout", podTimeout.Sub(startTime))
-			return "", nil, errors.New("timeout: waited too long to get a ready pod")
-		}
-		if ctx.Err() != nil {
-			logger.Error(ctx.Err(), "context canceled while waiting for pod", "labels", newLabels, "timeout", podTimeout.Sub(startTime))
-			return "", nil, fmt.Errorf("context canceled while waiting for pod: %w", ctx.Err())
-		}
-
-		var chosenPod *apiv1.Pod
-
 		otelUtils.SpanTrackEvent(ctx, "waitForPod", otelUtils.MapToAttributes(newLabels)...)
-		key, quit := gp.readyPodQueue.Get()
-		if quit {
-			logger.Error(nil, "readypod controller is not running")
-			return "", nil, errors.New("readypod controller is not running")
+		key, err := gp.readyPodQueue.get(waitCtx)
+		if err != nil {
+			return "", nil, fmt.Errorf("waiting for a ready pod: %w", err)
 		}
 		logger.V(1).Info("got key from the queue", "key", key)
 		namespace, name, err := cache.SplitMetaNamespaceKey(key)
@@ -102,6 +91,11 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 		}
 		pod := &apiv1.Pod{}
 		if err := gp.crClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, pod); err != nil {
+			if ctx.Err() != nil {
+				gp.readyPodQueue.Done(key)
+				gp.readyPodQueue.AddAfter(key, 0)
+				return "", nil, ctx.Err()
+			}
 			// Not in the cache (e.g. already specialized and relabelled out of the
 			// poolmgr-managed set, or deleted): skip this stale key.
 			logger.V(1).Info("ready pod not found in cache; skipping", "key", key, "err", err)
@@ -148,7 +142,7 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			expoDelay *= 2
 			continue
 		}
-		chosenPod = pod.DeepCopy()
+		chosenPod := pod.DeepCopy()
 		otelUtils.SpanTrackEvent(ctx, "foundPod", otelUtils.GetAttributesForPod(chosenPod)...)
 
 		if gp.environment.Spec.AllowedFunctionsPerContainer != fv1.AllowedFunctionsPerContainerInfinite {
@@ -169,11 +163,11 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			patchBytes, _ := json.Marshal(patch)
 			logger.Info("relabel pod", "pod", string((patchBytes)))
 			newPod, err := gp.kubernetesClient.CoreV1().Pods(chosenPod.Namespace).Patch(ctx, chosenPod.Name, k8sTypes.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
-			if err != nil && errors.Is(err, context.Canceled) {
+			if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				// ending retry loop when the request canceled
 				gp.readyPodQueue.Done(key)
 				gp.readyPodQueue.AddAfter(key, expoDelay)
-				return "", nil, fmt.Errorf("failed to relabel pod: %s", err)
+				return "", nil, fmt.Errorf("failed to relabel pod: %w", err)
 			} else if err != nil {
 				logger.Error(err, "failed to relabel pod", "pod", chosenPod.Name, "delay", expoDelay)
 				gp.readyPodQueue.Done(key)
@@ -188,12 +182,16 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			// So we have to check both of them to ensure the patch success.
 			for k, v := range newLabels {
 				if newPod.Labels[k] != v {
+					gp.readyPodQueue.Done(key)
+					gp.readyPodQueue.AddAfter(key, expoDelay)
 					return "", nil, fmt.Errorf("value of necessary labels '%s' mismatch: want '%s', get '%v'",
 						k, v, newPod.Labels[k])
 				}
 			}
 			for k, v := range annotations {
 				if newPod.Annotations[k] != v {
+					gp.readyPodQueue.Done(key)
+					gp.readyPodQueue.AddAfter(key, expoDelay)
 					return "", nil, fmt.Errorf("value of necessary annotations '%s' mismatch: want '%s', get '%v'",
 						k, v, newPod.Annotations[k])
 				}

@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	k8sCache "k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/util/workqueue"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -938,6 +937,7 @@ func (gpm *GenericPoolManager) handleGetPool(req *request) {
 			gpm.podReadyTimeout)
 		err = pool.setup(req.ctx)
 		if err != nil {
+			pool.readyPodQueue.ShutDown()
 			req.responseChannel <- &response{error: err}
 			return
 		}
@@ -1087,7 +1087,7 @@ const readyPodEnqueueDelay = 10 * time.Millisecond
 // simply skipped — its queue is gone and choosePod won't run.
 func (gpm *GenericPoolManager) enqueueReadyPod(queueKey, podKey string) {
 	if q, ok := gpm.readyPodQueues.Load(queueKey); ok {
-		q.(workqueue.TypedDelayingInterface[string]).AddAfter(podKey, readyPodEnqueueDelay)
+		q.(*readyPodQueue).AddAfter(podKey, readyPodEnqueueDelay)
 	}
 }
 
@@ -1100,7 +1100,7 @@ func (gpm *GenericPoolManager) enqueueReadyPod(queueKey, podKey string) {
 // the plain pool requires the label to be absent, so it never steals an
 // image-volume pod (which has no fetcher and must not serve fetcher-path
 // functions).
-func (gpm *GenericPoolManager) seedReadyPodQueue(ctx context.Context, env *fv1.Environment, imageHash string, queue workqueue.TypedDelayingInterface[string]) {
+func (gpm *GenericPoolManager) seedReadyPodQueue(ctx context.Context, env *fv1.Environment, imageHash string, queue *readyPodQueue) {
 	ns := gpm.nsResolver.GetFunctionNS(env.Namespace)
 	selector := labels.SelectorFromSet(labels.Set{
 		fv1.EXECUTOR_TYPE:   string(fv1.ExecutorTypePoolmgr),

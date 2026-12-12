@@ -22,7 +22,6 @@ import (
 	k8sTypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
-	"k8s.io/client-go/util/workqueue"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -58,7 +57,7 @@ type (
 		// crClient is the executor Manager's cache-backed client; choosePod reads
 		// warm pods from it (replacing the per-pool readyPod informer's lister).
 		crClient              client.Client
-		readyPodQueue         workqueue.TypedDelayingInterface[string]
+		readyPodQueue         *readyPodQueue
 		poolInstanceID        string // small random string to uniquify pod names
 		instanceID            string // poolmgr instance id
 		podSpecPatch          *apiv1.PodSpec
@@ -134,7 +133,7 @@ func MakeGenericPool(
 		useSvc:                false,       // defaults off -- svc takes a second or more to become routable, slowing cold start
 		useIstio:              enableIstio, // defaults off -- istio integration requires pod relabeling and it takes a second or more to become routable, slowing cold start
 		crClient:              crClient,
-		readyPodQueue:         workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "readyPodQueue"}),
+		readyPodQueue:         newReadyPodQueue("readyPodQueue"),
 		poolInstanceID:        uniuri.NewLen(8),
 		instanceID:            instanceID,
 		podSpecPatch:          podSpecPatch,
