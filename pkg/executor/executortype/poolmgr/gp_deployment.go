@@ -67,7 +67,13 @@ func (gp *GenericPool) genDeploymentMeta(env *fv1.Environment) metav1.ObjectMeta
 }
 
 func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.DeploymentSpec, error) {
-	deployLabels := gp.getEnvironmentPoolLabels(env)
+	selector := &metav1.LabelSelector{MatchLabels: gp.poolIdentityLabels(env)}
+	if gp.ociImageHash == "" {
+		// A plain pool must not select image-volume pods of the same environment.
+		selector.MatchExpressions = []metav1.LabelSelectorRequirement{{
+			Key: fv1.POOL_OCI_IMAGE_HASH, Operator: metav1.LabelSelectorOpDoesNotExist,
+		}}
+	}
 	// Use long terminationGracePeriodSeconds for connection draining in case that
 	// pod still runs user functions.
 	// Effective value: the apiserver fills an absent field with the CRD
@@ -100,25 +106,9 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 		podAnnotations["sidecar.istio.io/inject"] = "false"
 	}
 
-	// Clone, never alias: env is caller-owned and long-lived (gp.env, which
-	// labelsForFunction copies on every specialization). maps.Copy below
-	// writes the pool labels into this map — and since RFC-0028 a
-	// per-runtime-hash label too. Aliasing leaked both into env.Labels, from
-	// where getEnvironmentPoolLabels copies them into the RefreshFuncPods
-	// list selector and the legacy useSvc Service selector, pinning those to
-	// one runtime revision.
-	podLabels := maps.Clone(env.Labels)
-	if podLabels == nil {
-		podLabels = make(map[string]string)
-	}
-
-	maps.Copy(podLabels, deployLabels)
-	// Template labels ONLY — deployLabels doubles as the immutable Deployment
-	// selector, and a hash there would break every env update. The pod
-	// inherits this label through the RS, and choosePod's specialization
-	// relabel is additive, so specialized pods keep their birth hash — which
-	// is what lets processRS tell an env runtime change from an executor
-	// roll.
+	podLabels := gp.getEnvironmentPoolLabels(env)
+	// Keep the birth hash on the template alone. Specialization patches
+	// labels additively, so processRS can detect runtime changes later.
 	podLabels[fv1.ENVIRONMENT_RUNTIME_HASH] = envRuntimeHash(env)
 
 	container, err := util.MergeContainer(&apiv1.Container{
@@ -214,9 +204,7 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 	deploymentSpec := appsv1.DeploymentSpec{
 		// TODO: fix this hardcoded value
 		Replicas: &poolsize,
-		Selector: &metav1.LabelSelector{
-			MatchLabels: deployLabels,
-		},
+		Selector: selector,
 		Template: pod,
 	}
 
@@ -396,5 +384,11 @@ func (gp *GenericPool) writePoolDeployment(ctx context.Context, current, desired
 	desired.UID = current.UID
 	desired.ResourceVersion = current.ResourceVersion
 	desired.Finalizers = current.Finalizers
+	// Legacy Deployments include Environment labels in their immutable
+	// selector. Keep those values on the template until the pool is recreated.
+	if current.Spec.Selector != nil {
+		desired.Spec.Selector = current.Spec.Selector.DeepCopy()
+		maps.Copy(desired.Spec.Template.Labels, current.Spec.Selector.MatchLabels)
+	}
 	return gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Update(ctx, desired, metav1.UpdateOptions{})
 }

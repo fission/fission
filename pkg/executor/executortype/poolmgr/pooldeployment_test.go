@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -131,6 +133,73 @@ func TestPoolDeploymentAdoptChecksPool(t *testing.T) {
 			require.Error(t, gp.createPoolDeployment(t.Context(), gp.env))
 			assert.Nil(t, gp.deployment)
 			assert.Len(t, kc.Actions(), 1)
+		})
+	}
+}
+
+func TestPoolSelector(t *testing.T) {
+	t.Parallel()
+	gp := newTestGenericPool(t)
+	env := newTestEnv()
+	env.UID = "env"
+	env.Labels = map[string]string{"team": "red", fv1.POOL_OCI_IMAGE_HASH: "custom", fv1.ENVIRONMENT_RUNTIME_HASH: "custom"}
+	before := env.DeepCopy()
+	spec, err := gp.genDeploymentSpec(env)
+	require.NoError(t, err)
+	sel, err := metav1.LabelSelectorAsSelector(spec.Selector)
+	require.NoError(t, err)
+	assert.True(t, sel.Matches(labels.Set(spec.Template.Labels)))
+	assert.NotContains(t, spec.Template.Labels, fv1.POOL_OCI_IMAGE_HASH)
+	assert.Equal(t, "red", spec.Template.Labels["team"])
+	assert.Equal(t, before, env)
+
+	next := env.DeepCopy()
+	next.Labels["team"] = "blue"
+	updated, err := gp.genDeploymentSpec(next)
+	require.NoError(t, err)
+	assert.Equal(t, spec.Selector, updated.Selector)
+	assert.Equal(t, "blue", updated.Template.Labels["team"])
+	assert.True(t, sel.Matches(labels.Set(updated.Template.Labels)))
+
+	gp.env = next
+	specialized := gp.snapshot().labelsForFunction(&metav1.ObjectMeta{Name: "fn"})
+	assert.False(t, sel.Matches(labels.Set(specialized)))
+	assert.NotContains(t, specialized, fv1.ENVIRONMENT_RUNTIME_HASH)
+	assert.NotContains(t, specialized, fv1.POOL_OCI_IMAGE_HASH)
+	gp.ociImageHash = "image"
+	imagePod := gp.getEnvironmentPoolLabels(next)
+	assert.Equal(t, "image", imagePod[fv1.POOL_OCI_IMAGE_HASH])
+	assert.False(t, sel.Matches(labels.Set(imagePod)))
+}
+
+func TestLegacyPoolSelector(t *testing.T) {
+	t.Parallel()
+	for _, operation := range []string{"adopt", "update"} {
+		t.Run(operation, func(t *testing.T) {
+			t.Parallel()
+			gp, kc := deploymentFixture(t)
+			old := gp.deployment.DeepCopy()
+			old.Spec.Selector.MatchExpressions = nil
+			old.Spec.Selector.MatchLabels["team"] = "red"
+			old.Spec.Template.Labels["team"] = "red"
+			kc.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, old.DeepCopy(), nil
+			})
+			next := gp.env.DeepCopy()
+			next.Labels = map[string]string{"team": "blue", "region": "east"}
+			if operation == "adopt" {
+				gp.instanceID = "new"
+				require.NoError(t, gp.createPoolDeployment(t.Context(), next))
+			} else {
+				next.ResourceVersion = "11"
+				require.NoError(t, gp.updatePoolDeployment(t.Context(), next))
+			}
+			got := gp.deployment
+			assert.Equal(t, old.Spec.Selector, got.Spec.Selector)
+			assert.Equal(t, "red", got.Spec.Template.Labels["team"])
+			assert.Equal(t, "east", got.Spec.Template.Labels["region"])
+			assert.Equal(t, "blue", got.Labels["team"])
+			assert.Equal(t, "blue", next.Labels["team"])
 		})
 	}
 }

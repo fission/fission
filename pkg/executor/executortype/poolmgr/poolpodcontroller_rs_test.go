@@ -99,6 +99,7 @@ func TestProcessRSDiscriminator(t *testing.T) {
 	type tc struct {
 		name string
 		// rs shape
+		plainPool  bool
 		replicas   int32
 		ownerless  bool
 		ownerUID   string
@@ -126,8 +127,9 @@ func TestProcessRSDiscriminator(t *testing.T) {
 			wantEnqueued: 0,
 		},
 		{
-			name:     "environment runtime changed: hash moved -> clean",
-			ownerUID: depUID, tmplLabels: templateLabels(staleHash, nil),
+			name:      "environment runtime changed: hash moved -> clean",
+			plainPool: true,
+			ownerUID:  depUID, tmplLabels: templateLabels(staleHash, nil),
 			dep: liveDep(false), cachedEnv: liveEnv(),
 			wantEnqueued: 1,
 		},
@@ -261,6 +263,15 @@ func TestProcessRSDiscriminator(t *testing.T) {
 			require.NoError(t, clientgoscheme.AddToScheme(s))
 			require.NoError(t, fv1.AddToScheme(s))
 			crObjs := []crclient.Object{specialized}
+			if c.plainPool {
+				rs.Spec.Selector.MatchExpressions = []metav1.LabelSelectorRequirement{{
+					Key: fv1.POOL_OCI_IMAGE_HASH, Operator: metav1.LabelSelectorOpDoesNotExist,
+				}}
+				other := specialized.DeepCopy()
+				other.Name = "image-pod"
+				other.Labels[fv1.POOL_OCI_IMAGE_HASH] = "other"
+				crObjs = append(crObjs, other)
+			}
 			if c.cachedEnv != nil {
 				crObjs = append(crObjs, c.cachedEnv)
 			}
@@ -285,7 +296,9 @@ func TestProcessRSDiscriminator(t *testing.T) {
 			gpm.crClient = crClient
 			ppc.InjectGpm(gpm)
 
+			before := rs.DeepCopy()
 			err = ppc.processRS(t.Context(), rs)
+			assert.Equal(t, before, rs)
 			if c.wantErr {
 				require.Error(t, err)
 			} else {

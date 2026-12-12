@@ -26,6 +26,15 @@ import (
 
 func (gp *GenericPool) getEnvironmentPoolLabels(env *fv1.Environment) map[string]string {
 	envLabels := maps.CopyStringMap(env.Labels)
+	delete(envLabels, fv1.POOL_OCI_IMAGE_HASH)
+	delete(envLabels, fv1.ENVIRONMENT_RUNTIME_HASH)
+	maps.MergeStringMap(envLabels, gp.poolIdentityLabels(env))
+	return envLabels
+}
+
+// Only stable pool identity belongs in the immutable Deployment selector.
+func (gp *GenericPool) poolIdentityLabels(env *fv1.Environment) map[string]string {
+	envLabels := make(map[string]string)
 	envLabels[fv1.EXECUTOR_TYPE] = string(fv1.ExecutorTypePoolmgr)
 	envLabels[fv1.ENVIRONMENT_NAME] = env.Name
 	envLabels[fv1.ENVIRONMENT_NAMESPACE] = env.Namespace

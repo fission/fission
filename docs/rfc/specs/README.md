@@ -24,6 +24,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
 | `pooldeployment.tla` | Pool Deployment updates, adoption and deletion | Pool manager |
 | `poolenv.tla` | Consistent environment reads during specialization and deployment updates | Pool manager |
 | `pooladopt.tla` | Restart adoption, pool ownership and concurrent specialization | Pool manager |
@@ -46,6 +47,14 @@ shared service addresses and requests that started on the previous executor.
 `TestD1ClaimedPodsReachable` exercises the real adoption path against a fake Kubernetes client.
 
 ## Pool Deployment changes
+
+The `poolselector` model checks one Environment with a plain pool and two possible image hashes.
+It checks that label edits preserve the selector and that the pod template still matches it.
+New plain pools exclude image pods even when the Environment has a reserved hash label.
+Legacy Deployments keep their original selectors until recreation.
+This pins any user labels in those selectors on warm pods and leaves legacy plain selectors broad.
+The model excludes controller timing and assumes valid initial pool identity.
+See `TestPoolSelector`, `TestLegacyPoolSelector`, and the Kubernetes test `TestEnvPoolsizeUpdate`.
 
 `pooldeployment` checks one writer and one competing change to a Deployment.
 A status change may have advanced the resource version since pool creation.
@@ -267,6 +276,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `poolselector-mutable.cfg` includes editable labels in a new selector and violates `Immutable`.
+- `poolselector-overlap.cfg` lets a new plain pool select image pods and violates `Isolated`.
+- `poolselector-legacy.cfg` replaces a legacy selector during an update and violates `Immutable`.
+- `poolselector-hash.cfg` copies an Environment image hash into a plain pod and violates `Routing`.
 - `pooldeployment-adopt.cfg` accepts a replacement before the write and violates `P1KeepReplacement`.
 - `pooldeployment-delete.cfg` deletes by name alone and violates `P1KeepReplacement`.
 - `pooldeployment-blind.cfg` overwrites a concurrent update and violates `P2NoLostWrite`.
