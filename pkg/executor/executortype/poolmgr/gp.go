@@ -8,7 +8,9 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -288,7 +290,7 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 		svc := utils.GetFunctionIstioServiceName(fn.Name, fn.Namespace)
 		svcHost = fmt.Sprintf("%v.%v:%d", svc, gp.fnNamespace, svcinfo.PortEnvRuntime)
 	} else {
-		svcHost = fmt.Sprintf("%v:%d", pod.Status.PodIP, svcinfo.PortEnvRuntime)
+		svcHost = podRuntimeAddress(pod.Status.PodIP)
 	}
 
 	otelUtils.SpanTrackEvent(ctx, "addFunctionLabel", otelUtils.GetAttributesForPod(pod)...)
@@ -362,6 +364,12 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 		executorUtil.SetFunctionReady(dctx, gp.logger, gp.fissionClient, fnReady, fv1.FunctionReasonReady, "function is serving via specialized pod "+ref.Name)
 	})
 	return fsvc, nil
+}
+
+// podRuntimeAddress uses the same host:port format as the router's
+// EndpointSlice index, including brackets around IPv6 literals.
+func podRuntimeAddress(ip string) string {
+	return net.JoinHostPort(ip, strconv.Itoa(svcinfo.PortEnvRuntime))
 }
 
 // publishPod guards every attempt with the claimed UID. Exclusive pods

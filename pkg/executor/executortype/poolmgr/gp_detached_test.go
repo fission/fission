@@ -131,3 +131,9 @@ func TestPublishPod(t *testing.T) {
 		})
 	}
 }
+
+func TestPodRuntimeAddress(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "10.0.0.1:8888", podRuntimeAddress("10.0.0.1"))
+	assert.Equal(t, "[2001:db8::1]:8888", podRuntimeAddress("2001:db8::1"))
+}

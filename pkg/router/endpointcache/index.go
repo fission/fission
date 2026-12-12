@@ -10,9 +10,10 @@
 package endpointcache
 
 import (
-	"fmt"
+	"net"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -254,7 +255,7 @@ func endpointsFromSlice(es *discoveryv1.EndpointSlice) []Endpoint {
 		if sep.TargetRef != nil && sep.TargetRef.Kind == "Pod" {
 			podUID = sep.TargetRef.UID
 		}
-		address := fmt.Sprintf("%s:%d", sep.Addresses[0], port)
+		address := net.JoinHostPort(sep.Addresses[0], strconv.Itoa(int(port)))
 		// Parse once per slice event so the per-request hot path stays
 		// allocation-free; address is IP:port, so this cannot fail in
 		// practice — a parse error just drops the endpoint.
