@@ -333,7 +333,7 @@ func (gpm *GenericPoolManager) getFuncSvc(ctx context.Context, fn *fv1.Function,
 	}
 
 	if created {
-		logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.ResolveNamespace(gpm.nsResolver.FunctionNamespace))
+		logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.GetFunctionNS(env.Namespace))
 	}
 
 	// from GenericPool -> get one function container
@@ -647,7 +647,7 @@ func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *sync.WaitGrou
 						gpm.logger.Error(err, "adopt pool failed")
 					}
 					if created {
-						gpm.logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.ResolveNamespace(gpm.nsResolver.FunctionNamespace))
+						gpm.logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.GetFunctionNS(env.Namespace))
 					}
 				})
 			}

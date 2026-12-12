@@ -26,7 +26,6 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/fscache"
-	"github.com/fission/fission/pkg/utils"
 )
 
 // A pod name can be reused while cleanup is queued or waiting for a retry.
@@ -45,7 +44,6 @@ type (
 	PoolPodController struct {
 		logger           logr.Logger
 		kubernetesClient kubernetes.Interface
-		nsResolver       *utils.NamespaceResolver
 
 		spCleanupPodQueue workqueue.TypedRateLimitingInterface[podCleanupKey]
 
@@ -59,7 +57,6 @@ type (
 func NewPoolPodController(logger logr.Logger, kubernetesClient kubernetes.Interface) *PoolPodController {
 	return &PoolPodController{
 		logger:           logger.WithName("pool_pod_controller"),
-		nsResolver:       utils.DefaultNSResolver(),
 		kubernetesClient: kubernetesClient,
 		spCleanupPodQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[podCleanupKey](),
@@ -226,7 +223,7 @@ func (p *PoolPodController) shouldCleanupForRS(ctx context.Context, rs *apps.Rep
 // cleanupEnvPool), after the warm pool itself has been destroyed.
 func (p *PoolPodController) cleanupSpecializedPodsForEnv(ctx context.Context, env *fv1.Environment) {
 	specializePodLabels := getSpecializedPodLabels(env)
-	ns := p.nsResolver.ResolveNamespace(p.nsResolver.FunctionNamespace)
+	ns := p.gpm.nsResolver.GetFunctionNS(env.Namespace)
 	podList := &v1.PodList{}
 	if err := p.gpm.crClient.List(ctx, podList, client.InNamespace(ns), client.MatchingLabels(specializePodLabels)); err != nil {
 		p.logger.Error(err, "failed to list specialized pods")

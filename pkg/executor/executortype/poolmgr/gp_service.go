@@ -328,10 +328,21 @@ func (gpm *GenericPoolManager) deleteFunctionService(ctx context.Context, fn *fv
 	// state to preserve across attempts, so there's nothing an aggregated
 	// error would buy over the simpler early return.
 	for i := range svcs.Items {
-		name := svcs.Items[i].Name
-		if err := gpm.kubernetesClient.CoreV1().Services(ns).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !kerrors.IsNotFound(err) {
+		if err := gpm.deleteObservedService(ctx, &svcs.Items[i]); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// deleteObservedService protects both a recreated Service and a selector
+// change on the same Service. On conflict the reconciler rechecks ownership.
+func (gpm *GenericPoolManager) deleteObservedService(ctx context.Context, svc *apiv1.Service) error {
+	err := gpm.kubernetesClient.CoreV1().Services(svc.Namespace).Delete(ctx, svc.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &svc.UID, ResourceVersion: &svc.ResourceVersion},
+	})
+	if kerrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }

@@ -17,6 +17,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/test/integration/framework"
 )
 
@@ -170,6 +171,13 @@ func TestDynamicTenantLifecycle(t *testing.T) {
 	//    once no functions remain; the controller then tears the namespace's
 	//    RBAC/Secret down via its finalizer.
 	fc := f.FissionClient().CoreV1()
+	// The specialized pod is detached from its pool ReplicaSet. Verify that
+	// cleanup reaches the tenant namespace before offboarding removes access.
+	pods := f.KubeClient().CoreV1().Pods(tenantNS)
+	specialized := metav1.ListOptions{LabelSelector: fv1.FUNCTION_NAME + "=" + fnName + ",managed=false"}
+	active, err := pods.List(ctx, specialized)
+	require.NoError(t, err)
+	require.NotEmpty(t, active.Items)
 	require.NoError(t, fc.HTTPTriggers(tenantNS).Delete(ctx, "route-"+fnName, metav1.DeleteOptions{}))
 	require.NoError(t, fc.Functions(tenantNS).Delete(ctx, fnName, metav1.DeleteOptions{}))
 	require.NoError(t, fc.Environments(tenantNS).Delete(ctx, envName, metav1.DeleteOptions{}))
@@ -178,6 +186,13 @@ func TestDynamicTenantLifecycle(t *testing.T) {
 		assert.Truef(c, apierrors.IsNotFound(err), "function %q should clear before offboarding (err=%v)", fnName, err)
 	}, time.Minute, time.Second)
 
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		remaining, err := pods.List(ctx, specialized)
+		require.NoError(c, err)
+		for _, pod := range remaining.Items {
+			assert.NotNilf(c, pod.DeletionTimestamp, "specialized pod %s/%s still active", tenantNS, pod.Name)
+		}
+	}, time.Minute, time.Second)
 	ns.DisableTenant(t, ctx)
 	f.WaitForTenantOffboarded(t, ctx, tenantNS)
 

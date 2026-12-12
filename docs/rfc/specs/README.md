@@ -29,6 +29,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
 | `podcleanup.tla` | Delayed deletion of specialized pods | Pool manager |
 | `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
 | `pooldeployment.tla` | Pool Deployment updates, adoption and deletion | Pool manager |
@@ -109,6 +110,17 @@ A failed list preserves all candidates.
 The model assumes one visible pod, a consistent scan and expired idle windows.
 It excludes informer lag during a scan and concurrent claims after the read.
 See `poolclaim` for the patch version check and `TestPoolClaim` and `TestReapSharedImage` for the Go tests.
+
+## Tenant pods and Services
+
+The `poolplacement` model checks a default namespace and a tenant namespace,
+with and without a dedicated namespace for default workloads.
+Environment cleanup must find the specialized pod in the pool namespace.
+An Istio Service must use that same namespace even if the Function omits the Environment reference namespace.
+Deletion must check the Function UID and preserve a replacement Service or a changed selector.
+The model combines a new Service UID and an updated resource version into one replacement event.
+It assumes successful reads and excludes propagation delays and selector repair.
+See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
 
 ## Specialized pod cleanup
 
@@ -372,6 +384,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `poolplacement-tenant.cfg` searches the default workload namespace for a tenant pod and violates `PodFound`.
+- `poolplacement-reference.cfg` uses an omitted reference namespace and violates `ServicePlaced`.
+- `poolplacement-owner.cfg` ignores a new Function UID before the read and violates `KeepReplacement`.
+- `poolplacement-race.cfg` deletes a Service that changed after the read and violates `KeepReplacement`.
 - `podcleanup-queue.cfg` reads the target UID from the informer after reuse and violates `KeepTarget`.
 - `podcleanup-cache.cfg` evicts a replacement service and violates `KeepService`.
 - `podcleanup-delete.cfg` deletes by name and violates `KeepPod`.

@@ -19,7 +19,7 @@ import (
 
 func getIstioServiceLabels(fnName string) map[string]string {
 	return map[string]string{
-		"functionName": fnName,
+		fv1.FUNCTION_NAME: fnName,
 	}
 }
 
@@ -31,11 +31,11 @@ func getIstioServiceLabels(fnName string) map[string]string {
 // handler.
 func (gpm *GenericPoolManager) createIstioServiceForFunction(ctx context.Context, fn *fv1.Function) error {
 	sel := map[string]string{
-		"functionName": fn.Name,
-		"functionUid":  string(fn.UID),
+		fv1.FUNCTION_NAME: fn.Name,
+		fv1.FUNCTION_UID:  string(fn.UID),
 	}
 	svcName := utils.GetFunctionIstioServiceName(fn.Name, fn.Namespace)
-	envNs := gpm.nsResolver.GetFunctionNS(fn.Spec.Environment.Namespace)
+	envNs := gpm.nsResolver.GetFunctionNS(fn.Namespace)
 
 	svc := apiv1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -76,13 +76,20 @@ func (gpm *GenericPoolManager) createIstioServiceForFunction(ctx context.Context
 // (a missing service is success). Driven by the Function reconciler on delete;
 // replaces the old istio DeleteFunc handler.
 func (gpm *GenericPoolManager) deleteIstioServiceForFunction(ctx context.Context, fn *fv1.Function) error {
-	envNs := gpm.nsResolver.GetFunctionNS(fn.Spec.Environment.Namespace)
+	envNs := gpm.nsResolver.GetFunctionNS(fn.Namespace)
 	svcName := utils.GetFunctionIstioServiceName(fn.Name, fn.Namespace)
-	err := gpm.kubernetesClient.CoreV1().Services(envNs).Delete(ctx, svcName, metav1.DeleteOptions{})
-	if err != nil && !kerrors.IsNotFound(err) {
+	svc, err := gpm.kubernetesClient.CoreV1().Services(envNs).Get(ctx, svcName, metav1.GetOptions{})
+	if kerrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	return nil
+	// Istio reuses the Service name across Function incarnations.
+	if svc.Spec.Selector[fv1.FUNCTION_UID] != string(fn.UID) || svc.Spec.Selector[fv1.FUNCTION_NAME] != fn.Name {
+		return nil
+	}
+	return gpm.deleteObservedService(ctx, svc)
 }
 
 // refreshFuncPods deletes the function's specialized pods so the next request
