@@ -23,6 +23,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
 | `poollifecycle.tla` | Pool size zero, runtime updates and delayed requests | Pool manager |
+| `funcdispatch.tla` | Function deletion, backend transitions and finalizer retries | Executor |
 | `envdispatch.tla` | Environment cache misses, update retries and name reuse | Executor |
 | `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
@@ -61,6 +62,19 @@ A runtime change also updates an image pool created before the plain pool.
 The model treats completed reconciliation as atomic and assumes successful API operations.
 It excludes requests already specializing, informer lag and the legacy fixed pool size for Environment versions below 3.
 See `TestPoolLifecycle`, `TestPoolLifecycleReplacement` and `TestEnvPoolsizeUpdate`.
+
+## Function deletion
+
+The `funcdispatch` model follows one Function key after a successful reconcile.
+A cache miss requires API confirmation before cleanup.
+Failed cleanup must leave enough information to retry.
+If an executor switch and deletion arrive together, both owners must finish cleanup before finalizer release.
+A retry must preserve a replacement UID's finalizer.
+If deletion starts while an operator disables finalizers, the pending deletion still requires cleanup.
+The model checks decisions within one executor lifetime.
+It treats backend success as complete cleanup and excludes individual Kubernetes writes and eventual retry scheduling.
+See `TestFunctionCacheMiss`, `TestFunctionCleanupRetry`, `TestFunctionDeleteAfterSwitch`,
+`TestFunctionFinalizerReplacement` and `TestFunctionFinalizerDrain`.
 
 ## Environment reconciliation
 
@@ -334,6 +348,11 @@ are **expected to fail** — each documents why a guard exists:
 - `poollifecycle-stale.cfg` keeps an old Environment cached and violates `CurrentCache`.
 - `poollifecycle-early.cfg` skips an existing image pool and violates `OnlyCurrentImage`.
 - `poollifecycle-late.cfg` admits an outdated request and violates `NoStaleRequest`.
+- `funcdispatch-miss.cfg` accepts a cache miss as proof of deletion and violates `LivePreserved`.
+- `funcdispatch-retry.cfg` forgets a failed cleanup target and violates `RetryPossible`.
+- `funcdispatch-switch.cfg` skips the previous backend and violates `ReleasedClean`.
+- `funcdispatch-uid.cfg` removes a replacement's finalizer and violates `ReplacementProtected`.
+- `funcdispatch-drain.cfg` ignores a concurrent deletion and violates `DrainSafe`.
 - `envdispatch-error.cfg` treats an API error as deletion and violates `ConfirmedDelete`.
 - `envdispatch-miss.cfg` overwrites the previous image during verification and violates `NoLostImage`.
 - `envdispatch-replace.cfg` forgets to retire the previous UID and violates `NoOrphan`.

@@ -17,12 +17,12 @@ import (
 	"context"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -126,23 +126,26 @@ func resolveExecutorType(fn *fv1.Function) fv1.ExecutorType {
 type functionReconciler struct {
 	logger         logr.Logger
 	client         client.Client
+	apiReader      client.Reader
 	backends       map[fv1.ExecutorType]executortype.FuncReconciler
 	finalizer      bool     // add+honour the cleanup finalizer (opt-in)
 	lastReconciled sync.Map // client.ObjectKey -> *fv1.Function
 }
 
-// updateFinalizerWithRetry re-reads the Function and re-applies mutate under
-// RetryOnConflict, absorbing benign write races (concurrent status writers,
-// other finalizer actors) without surfacing them as reconciler errors. It
-// reports gone=true when the Function disappeared, which callers treat as
-// already-deleted. mutate returns false when the desired state already holds
-// (no write needed). On a Conflict the fresh Get re-reads the latest object, so
-// each retry re-evaluates mutate against current state.
-func (r *functionReconciler) updateFinalizerWithRetry(ctx context.Context, key types.NamespacedName, mutate func(*fv1.Function) bool) (gone bool, err error) {
+// updateFinalizerWithRetry reads directly from the API on every conflict.
+// A new UID, spec or deletion event belongs to a separate reconcile. Return
+// stale in that case so the caller also skips dispatch of the obsolete spec.
+func (r *functionReconciler) updateFinalizerWithRetry(ctx context.Context, observed *fv1.Function, mutate func(*fv1.Function) bool) (stale bool, err error) {
+	key := client.ObjectKeyFromObject(observed)
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fn := &fv1.Function{}
-		if err := r.client.Get(ctx, key, fn); err != nil {
+		if err := r.apiReader.Get(ctx, key, fn); err != nil {
 			return err
+		}
+		if fn.UID != observed.UID || fn.Generation != observed.Generation ||
+			fn.DeletionTimestamp.IsZero() != observed.DeletionTimestamp.IsZero() {
+			stale = true
+			return nil
 		}
 		if !mutate(fn) {
 			return nil
@@ -152,102 +155,87 @@ func (r *functionReconciler) updateFinalizerWithRetry(ctx context.Context, key t
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
-	return false, err
+	return stale, err
+}
+
+// retirePrevious keeps the cleanup target until the backend succeeds.
+// A failed create after a successful teardown must not replay that teardown.
+func (r *functionReconciler) retirePrevious(ctx context.Context, old *fv1.Function) error {
+	if b, ok := r.backends[resolveExecutorType(old)]; ok {
+		if err := b.DeleteFunction(ctx, old); err != nil {
+			return err
+		}
+	}
+	r.lastReconciled.Delete(client.ObjectKeyFromObject(old))
+	return nil
 }
 
 func (r *functionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var old *fv1.Function
+	if v, ok := r.lastReconciled.Load(req.NamespacedName); ok {
+		old = v.(*fv1.Function)
+	}
 	fn := &fv1.Function{}
 	if err := r.client.Get(ctx, req.NamespacedName, fn); err != nil {
-		if apierrors.IsNotFound(err) {
-			// Gone (no finalizer of ours held it): tear down using the last-reconciled
-			// object, routed to the executor type that owned it.
-			if old, ok := r.lastReconciled.LoadAndDelete(req.NamespacedName); ok {
-				oldFn := old.(*fv1.Function)
-				if b, ok := r.backends[resolveExecutorType(oldFn)]; ok {
-					if err := b.DeleteFunction(ctx, oldFn); err != nil {
-						return ctrl.Result{}, err
-					}
-				}
-			}
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		if old == nil {
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, err
+		// A cache miss alone cannot authorize teardown. Preserve the last
+		// successful spec for the next diff while the informer catches up.
+		err = r.apiReader.Get(ctx, req.NamespacedName, &fv1.Function{})
+		if err == nil {
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.retirePrevious(ctx, old)
 	}
 
-	// Deletion in progress. Only observable here while a finalizer holds the
-	// object; if it is ours, tear the workloads down and release it. If it is not
-	// ours, leave the cache intact so the NotFound path tears down once the object
-	// is actually removed.
-	if !fn.DeletionTimestamp.IsZero() {
-		if !controllerutil.ContainsFinalizer(fn, functionFinalizer) {
-			return ctrl.Result{}, nil
+	deleting := !fn.DeletionTimestamp.IsZero()
+	held := controllerutil.ContainsFinalizer(fn, functionFinalizer)
+	if deleting && !held {
+		// Another finalizer holds the object. Keep the cleanup target for NotFound.
+		return ctrl.Result{}, nil
+	}
+	if !deleting && held != r.finalizer {
+		stale, err := r.updateFinalizerWithRetry(ctx, fn, func(f *fv1.Function) bool {
+			if r.finalizer {
+				return controllerutil.AddFinalizer(f, functionFinalizer)
+			}
+			return controllerutil.RemoveFinalizer(f, functionFinalizer)
+		})
+		if err != nil || stale {
+			return ctrl.Result{}, err
 		}
-		if b, ok := r.backends[resolveExecutorType(fn)]; ok {
+	}
+
+	// The queue can combine an executor switch or name reuse with deletion.
+	// Retire the previous owner before releasing the current finalizer.
+	newType := resolveExecutorType(fn)
+	if old != nil && (old.UID != fn.UID || resolveExecutorType(old) != newType) {
+		if err := r.retirePrevious(ctx, old); err != nil {
+			return ctrl.Result{}, err
+		}
+		old = nil
+	}
+
+	if deleting {
+		if b, ok := r.backends[newType]; ok {
 			if err := b.DeleteFunction(ctx, fn); err != nil {
-				return ctrl.Result{}, err // keep the finalizer; retry teardown
+				return ctrl.Result{}, err
 			}
 		}
-		// Release the finalizer under RetryOnConflict so a concurrent writer
-		// (status update, another finalizer actor) does not surface as a
-		// reconciler error. gone == true means another actor already removed the
-		// last finalizer or the object was force-deleted; teardown already ran
-		// above, so the success path applies either way.
-		if _, err := r.updateFinalizerWithRetry(ctx, req.NamespacedName, func(f *fv1.Function) bool {
+		if _, err := r.updateFinalizerWithRetry(ctx, fn, func(f *fv1.Function) bool {
 			return controllerutil.RemoveFinalizer(f, functionFinalizer)
 		}); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.lastReconciled.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
-	}
-
-	// Keep the cleanup finalizer in sync with the opt-in flag. Adding/removing a
-	// finalizer is a metadata write (Generation unchanged), so it does not
-	// re-trigger this reconciler through GenerationChangedPredicate.
-	if r.finalizer && !controllerutil.ContainsFinalizer(fn, functionFinalizer) {
-		gone, err := r.updateFinalizerWithRetry(ctx, req.NamespacedName, func(f *fv1.Function) bool {
-			return controllerutil.AddFinalizer(f, functionFinalizer)
-		})
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if gone {
-			// Deleted out from under us; nothing was created yet, and the deletion
-			// path handles teardown via the watch event.
-			return ctrl.Result{}, nil
-		}
-		// The helper mutated a fresh re-read, so the local fn now lacks the
-		// finalizer and carries an older resourceVersion. Nothing below writes fn
-		// back — it is only read (resolveExecutorType, ReconcileFunction) and
-		// deep-copied into lastReconciled — so proceeding with it is safe; the
-		// finalizer is metadata-only and is re-read on the next reconcile.
-	} else if !r.finalizer && controllerutil.ContainsFinalizer(fn, functionFinalizer) {
-		// Toggled off: drain the finalizer so a later delete is never wedged on it.
-		if _, err := r.updateFinalizerWithRetry(ctx, req.NamespacedName, func(f *fv1.Function) bool {
-			return controllerutil.RemoveFinalizer(f, functionFinalizer)
-		}); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	newType := resolveExecutorType(fn)
-
-	var old *fv1.Function
-	if v, ok := r.lastReconciled.Load(req.NamespacedName); ok {
-		old = v.(*fv1.Function)
-	}
-
-	// A delete+recreate of the same name (UID change) or a switch of executor type
-	// can coalesce into one reconcile (the workqueue carries only namespace/name).
-	// Tear the old incarnation down under its old type, then treat the new one as a
-	// fresh create under its (possibly different) type.
-	if old != nil && (old.UID != fn.UID || resolveExecutorType(old) != newType) {
-		if ob, ok := r.backends[resolveExecutorType(old)]; ok {
-			if err := ob.DeleteFunction(ctx, old); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		old = nil
 	}
 
 	backend, ok := r.backends[newType]
@@ -306,6 +294,7 @@ func RegisterReconciler(mgr ctrl.Manager, logger logr.Logger, executorTypes map[
 	r := &functionReconciler{
 		logger:    logger.WithName("function_reconciler"),
 		client:    mgr.GetClient(),
+		apiReader: mgr.GetAPIReader(),
 		backends:  backends,
 		finalizer: finalizerEnabled,
 	}

@@ -69,8 +69,9 @@ func TestFunctionReconcilerDispatch(t *testing.T) {
 
 	newReconciler := func(c client.Client, pm, nd *fakeBackend) *functionReconciler {
 		return &functionReconciler{
-			logger: logr.Discard(),
-			client: c,
+			logger:    logr.Discard(),
+			client:    c,
+			apiReader: c,
 			backends: map[fv1.ExecutorType]executortype.FuncReconciler{
 				fv1.ExecutorTypePoolmgr:   pm,
 				fv1.ExecutorTypeNewdeploy: nd,
@@ -216,4 +217,23 @@ func TestCollectBackends(t *testing.T) {
 	assert.Contains(t, backends, fv1.ExecutorTypePoolmgr)
 	assert.Contains(t, backends, fv1.ExecutorTypeNewdeploy)
 	assert.NotContains(t, backends, fv1.ExecutorTypeContainer)
+}
+
+func TestFunctionTransitionRetry(t *testing.T) {
+	t.Parallel()
+	old := fn("fn", fv1.ExecutorTypePoolmgr, "u1")
+	current := fn("fn", fv1.ExecutorTypeNewdeploy, "u1")
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(old)}
+	nd := &fakeBackend{reconcErr: assert.AnError}
+	pm := &fakeBackend{}
+	r := newReconcilerWith(crClient(current), false, nd)
+	r.backends[fv1.ExecutorTypePoolmgr] = pm
+	r.lastReconciled.Store(req.NamespacedName, old)
+	_, err := r.Reconcile(t.Context(), req)
+	require.ErrorIs(t, err, assert.AnError)
+	nd.reconcErr = nil
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	assert.Len(t, pm.deleted, 1, "successful teardown must not repeat on a create retry")
+	assert.Equal(t, []reconcileCall{{"fn", true}, {"fn", true}}, nd.reconciled)
 }
