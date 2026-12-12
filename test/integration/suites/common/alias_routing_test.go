@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -947,4 +948,24 @@ func TestRouteFunctionRecreation(t *testing.T) {
 	status, _, err := r.Get(ctx, pinned)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNotFound, status)
+
+	// A digest match from the previous Function must not resolve either.
+	aliases := fc.FunctionAliases(af.ns.Name)
+	_, err = aliases.Create(ctx, &fv1.FunctionAlias{
+		ObjectMeta: metav1.ObjectMeta{Name: af.AliasName, Namespace: af.ns.Name},
+		Spec:       fv1.FunctionAliasSpec{FunctionName: af.FnName, PackageDigest: v.Spec.PackageDigest},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		alias, err := aliases.Get(ctx, af.AliasName, metav1.GetOptions{})
+		if !assert.NoError(c, err) {
+			return
+		}
+		cond := meta.FindStatusCondition(alias.Status.Conditions, fv1.FunctionAliasConditionResolved)
+		if assert.NotNil(c, cond) {
+			assert.Equal(c, metav1.ConditionFalse, cond.Status)
+			assert.Equal(c, fv1.FunctionAliasReasonDigestUnmatched, cond.Reason)
+			assert.Empty(c, alias.Status.ResolvedVersion)
+		}
+	}, time.Minute, time.Second)
 }

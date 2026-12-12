@@ -15,6 +15,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -49,7 +50,7 @@ type AliasReconciler struct {
 }
 
 // RegisterAliasReconciler wires the RFC-0025 alias resolver onto mgr. Under
-// dynamic/cluster-wide tenancy (utils.CrdWatchClusterWide) both watches are
+// dynamic/cluster-wide tenancy (utils.CrdWatchClusterWide) all watches are
 // additionally scoped to live tenant namespaces via
 // controller.MembershipPredicate, and a FissionTenant watch re-converges a
 // namespace's aliases on onboarding — mirroring
@@ -61,10 +62,15 @@ func RegisterAliasReconciler(mgr ctrl.Manager, logger logr.Logger) error {
 		client: mgr.GetClient(),
 	}
 
-	// GenerationChangedPredicate drops our own status-only writes (Status is
+	// The UID and generation filter drops our own status-only writes (Status is
 	// a subresource; it never bumps Generation), so this reconciler's status
 	// patches never re-trigger themselves via the .For() watch.
-	aliasPredicates := []predicate.Predicate{predicate.GenerationChangedPredicate{}}
+	aliasPredicates := []predicate.Predicate{controller.GenerationOrUIDChanged()}
+	// A Function replacement can arrive as a single update. Ignore ordinary
+	// spec and status changes since they do not change snapshot ownership.
+	functionPredicates := []predicate.Predicate{predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		return e.ObjectOld.GetUID() != e.ObjectNew.GetUID()
+	}}}
 	var versionPredicates []predicate.Predicate
 	// Environment is watched with GenerationChangedPredicate only (no status
 	// subresource splits Generation from spec writes here, unlike
@@ -74,6 +80,7 @@ func RegisterAliasReconciler(mgr ctrl.Manager, logger logr.Logger) error {
 	if utils.CrdWatchClusterWide() {
 		mp := controller.MembershipPredicate(utils.DefaultNSResolver())
 		aliasPredicates = append(aliasPredicates, mp)
+		functionPredicates = append(functionPredicates, mp)
 		versionPredicates = append(versionPredicates, mp)
 		envPredicates = append(envPredicates, mp)
 	}
@@ -81,6 +88,7 @@ func RegisterAliasReconciler(mgr ctrl.Manager, logger logr.Logger) error {
 	b := builder.ControllerManagedBy(mgr).
 		Named("versioning-alias").
 		For(&fv1.FunctionAlias{}, builder.WithPredicates(aliasPredicates...)).
+		Watches(&fv1.Function{}, handler.EnqueueRequestsFromMapFunc(r.mapFunctionToAliases), builder.WithPredicates(functionPredicates...)).
 		Watches(&fv1.FunctionVersion{}, handler.EnqueueRequestsFromMapFunc(r.mapVersionToAliases),
 			builder.WithPredicates(versionPredicates...)).
 		Watches(&fv1.Environment{}, handler.EnqueueRequestsFromMapFunc(r.mapEnvToAliases),
@@ -93,6 +101,24 @@ func RegisterAliasReconciler(mgr ctrl.Manager, logger logr.Logger) error {
 	}
 
 	return b.Complete(r)
+}
+
+// A Function can be replaced without any version or alias changing.
+// Match the spec even if the alias label has not yet been repaired.
+func (r *AliasReconciler) mapFunctionToAliases(ctx context.Context, fn client.Object) []reconcile.Request {
+	aliases := &fv1.FunctionAliasList{}
+	if err := r.client.List(ctx, aliases, client.InNamespace(fn.GetNamespace())); err != nil {
+		r.logger.Error(err, "listing aliases for Function", "function", client.ObjectKeyFromObject(fn))
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range aliases.Items {
+		a := &aliases.Items[i]
+		if a.Spec.FunctionName == fn.GetName() {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+		}
+	}
+	return requests
 }
 
 // mapVersionToAliases enqueues every FunctionAlias in a FunctionVersion
@@ -202,11 +228,12 @@ func (r *AliasReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 		return reconcile.Result{}, err
 	}
 
-	if err := r.repairMetadata(ctx, alias); err != nil {
+	fn, err := r.repairMetadata(ctx, alias)
+	if err != nil {
 		return reconcile.Result{}, err
 	}
 
-	resolvedVersion, resolvedOK, reason, err := r.resolve(ctx, alias)
+	resolvedVersion, resolvedOK, reason, err := r.resolve(ctx, alias, fn)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -224,7 +251,7 @@ func (r *AliasReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 // be absent (a dangling alias, or one that races Function creation): the
 // ownerRef is simply left as-is in that case rather than treated as an
 // error.
-func (r *AliasReconciler) repairMetadata(ctx context.Context, alias *fv1.FunctionAlias) error {
+func (r *AliasReconciler) repairMetadata(ctx context.Context, alias *fv1.FunctionAlias) (*fv1.Function, error) {
 	changed := false
 
 	if alias.Labels[fv1.VersionFunctionNameLabel] != alias.Spec.FunctionName {
@@ -245,19 +272,19 @@ func (r *AliasReconciler) repairMetadata(ctx context.Context, alias *fv1.Functio
 			changed = true
 		}
 	case apierrors.IsNotFound(err):
-		// Tolerate: nothing to repair against.
+		fn = nil // No live owner to verify yet.
 	default:
-		return fmt.Errorf("versioning: getting function %s/%s for alias %s/%s ownerRef repair: %w",
+		return nil, fmt.Errorf("versioning: getting function %s/%s for alias %s/%s ownerRef repair: %w",
 			alias.Namespace, alias.Spec.FunctionName, alias.Namespace, alias.Name, err)
 	}
 
 	if !changed {
-		return nil
+		return fn, nil
 	}
 	if err := r.client.Update(ctx, alias); err != nil {
-		return fmt.Errorf("versioning: updating alias %s/%s metadata: %w", alias.Namespace, alias.Name, err)
+		return nil, fmt.Errorf("versioning: updating alias %s/%s metadata: %w", alias.Namespace, alias.Name, err)
 	}
-	return nil
+	return fn, nil
 }
 
 // hasOwnerRef reports whether refs already contains want, matched on
@@ -285,22 +312,27 @@ func upsertOwnerRef(refs []metav1.OwnerReference, want metav1.OwnerReference) []
 }
 
 // resolve computes alias's current effective target. Name-pinned
-// (Spec.Version) resolves to that FunctionVersion iff it still exists — a
+// (Spec.Version) resolves only to a version owned by the current Function — a
 // version can be garbage collected out from under a stale name-pinned alias.
 // Digest-pinned (Spec.PackageDigest) resolves to the highest-Sequence
-// FunctionVersion belonging to Spec.FunctionName whose recorded digest
+// FunctionVersion belonging to the current Function UID whose recorded digest
 // matches; ties cannot occur (Sequence is strictly increasing per function).
 // A miss on either path reports ok=false without an error — the caller
-// leaves Status.ResolvedVersion untouched, so the alias keeps serving its
-// last resolved target (eventual consistency: the router does not need to
-// know why resolution is currently unmet).
-func (r *AliasReconciler) resolve(ctx context.Context, alias *fv1.FunctionAlias) (resolvedVersion string, ok bool, reason string, err error) {
+// retains Status.ResolvedVersion for history. Consumers must verify the
+// version owner before using a retained target.
+func (r *AliasReconciler) resolve(ctx context.Context, alias *fv1.FunctionAlias, fn *fv1.Function) (resolvedVersion string, ok bool, reason string, err error) {
+	if fn == nil {
+		return "", false, fv1.FunctionAliasReasonFunctionNotFound, nil
+	}
 	switch {
 	case alias.Spec.Version != "":
 		v := &fv1.FunctionVersion{}
 		getErr := r.client.Get(ctx, client.ObjectKey{Namespace: alias.Namespace, Name: alias.Spec.Version}, v)
 		switch {
 		case getErr == nil:
+			if !OwnedBy(v, fn) {
+				return "", false, fv1.FunctionAliasReasonVersionNotFound, nil
+			}
 			return v.Name, true, fv1.FunctionAliasReasonResolved, nil
 		case apierrors.IsNotFound(getErr):
 			return "", false, fv1.FunctionAliasReasonVersionNotFound, nil
@@ -319,7 +351,7 @@ func (r *AliasReconciler) resolve(ctx context.Context, alias *fv1.FunctionAlias)
 		var best *fv1.FunctionVersion
 		for i := range versions.Items {
 			v := &versions.Items[i]
-			if v.Spec.FunctionName != alias.Spec.FunctionName || v.Spec.PackageDigest != alias.Spec.PackageDigest {
+			if !OwnedBy(v, fn) || v.Spec.PackageDigest != alias.Spec.PackageDigest {
 				continue
 			}
 			if best == nil || v.Spec.Sequence > best.Spec.Sequence {
@@ -375,10 +407,12 @@ func (r *AliasReconciler) writeStatus(ctx context.Context, alias *fv1.FunctionAl
 			changed = true
 		}
 		message = fmt.Sprintf("resolved to FunctionVersion %q", resolvedVersion)
+	case reason == fv1.FunctionAliasReasonFunctionNotFound:
+		message = fmt.Sprintf("Function %q not found", alias.Spec.FunctionName)
 	case reason == fv1.FunctionAliasReasonDigestUnmatched:
 		message = fmt.Sprintf("no FunctionVersion for function %q records packageDigest %q yet", alias.Spec.FunctionName, alias.Spec.PackageDigest)
 	default:
-		message = fmt.Sprintf("FunctionVersion %q not found", alias.Spec.Version)
+		message = fmt.Sprintf("FunctionVersion %q not found for current Function %q", alias.Spec.Version, alias.Spec.FunctionName)
 	}
 
 	condStatus := metav1.ConditionFalse

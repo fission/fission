@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `aliasowner.tla` | Alias resolution across Function replacement | RFC-0025 |
 | `toolqueue.tla` | MCP Function and alias event ordering | RFC-0025 |
 | `toolalias.tla` | MCP tool withdrawal and alias fallback | RFC-0025 |
 | `routeowner.tla` | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
@@ -145,6 +146,20 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Version ownership during alias resolution
+
+`aliasowner` starts with a name or digest pin to version 9 of Function A.
+Function B reuses the name and has version 1 with the same digest.
+The model also checks deletion without replacement.
+A positive resolution must belong to the live Function.
+A digest pin must find B's version even when A's sequence number is higher.
+A failed lookup retains the previous version name with a false condition.
+The model assumes a successful reconciliation after each delivered event.
+It excludes secondary traffic weights and garbage collection.
+`TestAliasResolutionAfterFunctionReplacement` covers both pin types.
+`TestAliasOwnerAppears` checks the Function watch mapping.
+`TestRouteFunctionRecreation` checks a retained snapshot on a cluster.
 
 ## MCP reconciliation order
 
@@ -548,6 +563,9 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `aliasowner-name.cfg` accepts a stale name pin and violates `Owned`.
+- `aliasowner-digest.cfg` selects a higher sequence from the old Function and violates `Owned`.
+- `aliasowner-watch.cfg` misses the owner change and violates `Owned`.
 - `toolqueue-parallel.cfg` lets an older read overwrite the final target and violates `Current`.
 - `toolqueue-sdk.cfg` publishes updates out of order and violates `Consistent`.
 - `toolqueue-drop.cfg` discards an event during reconciliation and violates `Current`.

@@ -84,13 +84,9 @@ const (
 	// distinguishable from one that is merely queued.
 	WorkflowRunConditionAccepted = "Accepted"
 
-	// FunctionAlias conditions (RFC-0025). Resolved reports whether the
-	// alias's spec target (Version or PackageDigest) currently resolves to a
-	// FunctionVersion: True with reason FunctionAliasReasonResolved once
-	// Status.ResolvedVersion is populated; False with reason
-	// FunctionAliasReasonVersionNotFound (name-pinned target missing) or
-	// FunctionAliasReasonDigestUnmatched (digest-pinned target not yet — or
-	// no longer — recorded by any FunctionVersion) otherwise.
+	// Resolved is true only when the live Function owns the alias target.
+	// FunctionNotFound, VersionNotFound, and DigestUnmatched explain a miss.
+	// Status.ResolvedVersion can still contain the last known target.
 	FunctionAliasConditionResolved = "Resolved"
 	// FunctionAliasConditionEnvDrift surfaces the RFC-0025 "Environment &
 	// Package changes across the version boundary" gap: an Environment
@@ -201,9 +197,10 @@ const (
 	WorkflowRunReasonNoController = "NoWorkflowController"
 
 	// FunctionAlias condition reasons (RFC-0025)
-	FunctionAliasReasonResolved        = "Resolved"
-	FunctionAliasReasonVersionNotFound = "VersionNotFound"
-	FunctionAliasReasonDigestUnmatched = "DigestUnmatched"
+	FunctionAliasReasonResolved         = "Resolved"
+	FunctionAliasReasonFunctionNotFound = "FunctionNotFound"
+	FunctionAliasReasonVersionNotFound  = "VersionNotFound"
+	FunctionAliasReasonDigestUnmatched  = "DigestUnmatched"
 	// EnvDrift condition reasons.
 	FunctionAliasReasonEnvGenerationDrift = "EnvGenerationDrift" // live Environment Generation has moved past the resolved version's EnvObservedGeneration
 	FunctionAliasReasonEnvCurrent         = "EnvCurrent"         // live Environment Generation still matches the resolved version's EnvObservedGeneration
