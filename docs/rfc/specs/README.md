@@ -8,6 +8,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `queue.tla` | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
 | `workflowfold.tla` | CAS-append event-log fold: racing reconcilers, crash/replan, retries, cancel, terminal stability | RFC-0021 `EventLog`, RFC-0022 engine |
 | `workflowbranch.tla` | Parallel-region protocol: concurrent branches over one CAS log, join discipline (unique, all-branches-ok), fail-fast, nothing-after-join | RFC-0022 phase 3 Parallel/Map |
+| `workflowstart.tla` | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
@@ -88,6 +89,28 @@ P2 checks that a canceled receiver cannot block the sender.
 P3 checks that the setter uses available capacity if a live waiter remains.
 The model assumes live callers can receive and omits specialization failure and queue insertion.
 Run `go test -race -run 'TestP[123]' ./pkg/executor/fscache` to check these cases in Go.
+
+## Workflow replay and cleanup
+
+`workflowregion` checks deterministic selection when more than one branch fails at entry.
+It also checks that timers in two regions can use the same branch and state names.
+`workflowspill` models two workers that write different large outputs before they compete to append a result.
+It assumes different documents have different SHA-256 digests.
+A losing write can consume storage until run cleanup.
+
+`workflowtimer` checks one timer armed at a known sequence and delivered at most twice.
+It models a conflicting append and the subsequent history check as one step.
+The Go tests also cover cleanup between pages of history.
+Older queued messages have no sequence and can only check for termination across the full history.
+`workflowstart` checks two controllers that observed an empty stream.
+It treats deletion as one step and flags the first retry without progress.
+Cleanup retains a head marker even if deletion wins before the first event.
+
+Run the corresponding Go tests with the race detector.
+
+```sh
+go test -race -run 'Test(W9|W1[01567]|LateWorkflowTimer|LegacyTimerAfterJoin|Cleanup)' ./pkg/workflow
+```
 
 ## Router endpoint cache
 
@@ -214,6 +237,9 @@ are **expected to fail** — each documents why a guard exists:
 - `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
 - `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
 - `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.
+- `workflowstart-stale.cfg` applies an old lookup failure to a started run and violates `W15OneDecision`.
+- `workflowstart-open.cfg` leaves an empty stream open after deletion and violates `W16NoRestart`.
+- `workflowstart-spin.cfg` retries a conflicting append without reading the missing events and violates `W17NoSpin`.
 - `workflowtimer-fresh.cfg` reads the head at delivery and violates `W12Closed` after cancellation.
 - `workflowtimer-unfenced.cfg` trims an active stream without advancing its head and violates `W13Reclaimed`.
 - `workflowtimer-duplicate.cfg` reuses the current head on redelivery and violates `W14OneDelivery`.

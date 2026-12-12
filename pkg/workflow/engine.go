@@ -88,9 +88,15 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 		return nil, err
 	}
 
+	var conflictHead int64
 	for {
 		if err := e.foldTail(ctx, stream, s, deref); err != nil {
 			return nil, err
+		}
+		// Trim preserves the head but removes the payloads. A stale
+		// reconcile cannot catch up by issuing the same append forever.
+		if s.LastSeq < conflictHead {
+			return nil, fmt.Errorf("stream %s missing events through sequence %d after conflict", stream, conflictHead)
 		}
 		// Every dispatch from here on is computed from this fold or a newer
 		// one, so completion records it has consumed are no longer needed.
@@ -174,6 +180,7 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 					// spinning the reconcile worker forever.
 					return nil, fmt.Errorf("stream %s head %d is behind folded seq %d (stale checkpoint or trimmed stream)", stream, head, s.LastSeq)
 				}
+				conflictHead = head
 				continue // someone else advanced the log; re-read and replan
 			}
 			return nil, err
@@ -279,18 +286,14 @@ func (e *Engine) appendAt(ctx context.Context, stream string, expectedSeq int64,
 }
 
 // FailUnstartable terminally fails a run that can never start (e.g. its
-// Workflow does not exist past the GitOps-ordering grace). Guarded like
-// every other append: an existing terminal wins.
+// Workflow does not exist past the GitOps-ordering grace). The lookup
+// observed an empty stream. Any intervening decision supersedes it.
 func (e *Engine) FailUnstartable(ctx context.Context, run *fv1.WorkflowRun, cause string) error {
-	stream := streamName(run)
-	head, err := e.el.Head(ctx, stream)
-	if err != nil {
-		return err
-	}
 	ev := Event{Type: EvRunFailed, ErrorType: fv1.WorkflowErrPermanentError, Cause: causeOf(fmt.Errorf("%s", cause))}
-	_, err = appendGuarded(ctx, e.el, stream, head, ev, func(raced Event) bool {
-		return isTerminalEvent(raced.Type)
-	})
+	_, err := e.appendAt(ctx, streamName(run), 0, ev)
+	if errors.Is(err, statestore.ErrVersionConflict) {
+		return nil
+	}
 	return err
 }
 
