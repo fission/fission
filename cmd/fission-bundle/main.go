@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -127,9 +128,6 @@ Options:
   --version                       Print version information`
 
 func main() {
-	mgr := &errgroup.Group{}
-	defer func() { _ = mgr.Wait() }()
-
 	// Set up command line parsing
 	args := setupCommandLineArgs()
 
@@ -163,28 +161,25 @@ func main() {
 	// Set up signal handling for graceful shutdown
 	ctx := signals.SetupSignalHandler()
 
-	// Enable profiling if configured
-	profile.ProfileIfEnabled(ctx, logger, mgr)
-
 	// Initialize OpenTelemetry
 	serviceName := getServiceNameFromArgs(args)
 	shutdown, err := otel.InitProvider(ctx, logger, serviceName)
 	if err != nil {
 		logger.Error(err, "error initializing provider for OTLP")
-		return
+		os.Exit(1)
+	}
+	err = startRequestedService(ctx, args, crd.NewClientGenerator(), logger)
+	if err != nil {
+		logger.Error(err, "service exited", "service", serviceName)
+	} else {
+		logger.Info("exiting")
 	}
 	if shutdown != nil {
-		defer shutdown(ctx)
+		shutdown(ctx)
 	}
-
-	// Initialize client generator
-	clientGen := crd.NewClientGenerator()
-
-	// Start the appropriate service based on command line arguments
-	startRequestedService(ctx, args, clientGen, logger, mgr)
-
-	<-ctx.Done()
-	logger.Info("exiting")
+	if err != nil {
+		os.Exit(1)
+	}
 }
 
 // setupCommandLineArgs parses command line arguments and returns them
@@ -430,10 +425,10 @@ func getServiceNameFromArgs(args *CommandLineArgs) string {
 
 // startRequestedService starts the service selected by the command line
 // arguments via the dispatch table.
-func startRequestedService(ctx context.Context, args *CommandLineArgs, clientGen crd.ClientGeneratorInterface, logger logr.Logger, mgr *errgroup.Group) {
+func startRequestedService(ctx context.Context, args *CommandLineArgs, clientGen crd.ClientGeneratorInterface, logger logr.Logger) error {
 	svc := selectBundleService(args)
 	if svc == nil {
-		return
+		return errors.New("no service selected")
 	}
 	// One resolution seam for every sibling-service URL — see
 	// svcinfo.AddressResolver for the documented precedence.
@@ -441,26 +436,41 @@ func startRequestedService(ctx context.Context, args *CommandLineArgs, clientGen
 		args:      args,
 		clientGen: clientGen,
 		logger:    logger,
-		mgr:       mgr,
 		resolver: svcinfo.NewEnvResolver(svcinfo.FlagValues{
 			ExecutorURL:   args.executorUrl,
 			RouterURL:     args.routerUrl,
 			StorageSvcURL: args.storageSvcUrl,
 		}),
 	}
+	return runService(ctx, svc, deps)
+}
+
+// Some services block in Start and others return after launching workers.
+// A worker failure must interrupt both forms. Cancel partially started
+// workers before joining them, even when initialization itself failed.
+func runService(parent context.Context, svc *bundleService, deps bundleDeps) error {
+	ctx, cancel := context.WithCancel(parent)
+	mgr, ctx := errgroup.WithContext(ctx)
+	deps.mgr = mgr
+	profile.ProfileIfEnabled(ctx, deps.logger, mgr)
 	err := svc.run(ctx, deps)
-	if svc.oneShot {
-		// Job-style entries (Helm Jobs) must exit with a status instead of
-		// falling through to main's long-running service wait.
-		if err != nil {
-			logger.Error(err, "job failed", "service", svc.name)
-			os.Exit(1)
-		}
-		os.Exit(0)
+	if err == nil && !svc.oneShot {
+		<-ctx.Done()
 	}
+	// A blocking service can report cancellation from a signal or from
+	// the worker that failed. Preserve that worker's original error.
+	if !svc.oneShot && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		err = nil
+	}
+	cancel()
+	workerErr := mgr.Wait()
 	if err != nil {
-		logger.Error(err, "service exited", "service", svc.name)
+		return err
 	}
+	if parent.Err() != nil && errors.Is(workerErr, context.Canceled) {
+		return nil
+	}
+	return workerErr
 }
 
 // startStorageService initializes and starts the storage service

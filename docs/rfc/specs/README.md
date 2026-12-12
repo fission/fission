@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
 | `toolname.tla` | MCP tool name conflicts and owner withdrawal | RFC-0011 |
 | `triggerowner.tla` | HTTPTrigger replacement and stale reconciliation | RFC-0013 |
@@ -150,6 +151,17 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Bundle startup and shutdown
+
+`bundle` models a service that can start a worker before initialization finishes.
+Only a healthy service can wait for a signal.
+A job must finish when its entry point returns.
+On startup failure the dispatcher cancels the worker before waiting for it.
+If the worker fails first, the dispatcher must wake and report failure to Kubernetes.
+`TestBundleLifecycle` checks services that block in their entry point and services that return after startup.
+The model assumes a cooperative worker and one failure or signal at a time.
+It excludes errors that a subsystem logs without returning.
 
 ## Tenant removal and queued MCP updates
 
@@ -613,6 +625,11 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `bundle-startup.cfg` waits after startup failure and violates `OnlyHealthyWaits`.
+- `bundle-worker.cfg` ignores a failed worker and violates `OnlyHealthyWaits`.
+- `bundle-job.cfg` waits for a signal after job completion and violates `OnlyHealthyWaits`.
+- `bundle-cancel.cfg` joins a worker before cancellation and violates `CanDrain`.
+- `bundle-status.cfg` reports success after worker failure and violates `ExitStatus`.
 - `tooltenant-finalizer.cfg` restores membership on a late finalizer update and violates `Membership`.
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
