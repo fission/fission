@@ -381,12 +381,13 @@ func (s *PoolDeleteStrategy) drainThenDelete(ctx context.Context, fsvc *fscache.
 
 	// Strategic-merge null deletes the label; a no-op for pods that never
 	// carried it.
-	patch := fmt.Sprintf(`{"metadata":{"labels":{"%s":null}}}`, fv1.SERVED_LABEL)
 	for i := range fsvc.KubernetesObjects {
 		obj := fsvc.KubernetesObjects[i]
 		if !strings.EqualFold(obj.Kind, "pod") {
 			continue
 		}
+		// The API rejects a patch that would change the immutable UID.
+		patch := fmt.Sprintf(`{"metadata":{"uid":%q,"labels":{"%s":null}}}`, obj.UID, fv1.SERVED_LABEL)
 		_, err := s.kubeClient.CoreV1().Pods(obj.Namespace).Patch(ctx, obj.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 		if err != nil && !k8sErrs.IsNotFound(err) {
 			s.logger.Error(err, "error unlabeling idle pod for drain", "pod", obj.Name, "ns", obj.Namespace)
@@ -423,6 +424,11 @@ func (s *PoolDeleteStrategy) drainThenDelete(ctx context.Context, fsvc *fscache.
 					time.Sleep(time.Duration(attempt) * 5 * time.Second)
 				}
 				if derr = reaper.DeleteKubeObject(dctx, kubeClient, &objs[i]); derr == nil {
+					break
+				}
+				// A UID conflict means the original pod is already gone.
+				if strings.EqualFold(objs[i].Kind, "pod") && objs[i].UID != "" && k8sErrs.IsConflict(derr) {
+					derr = nil
 					break
 				}
 			}

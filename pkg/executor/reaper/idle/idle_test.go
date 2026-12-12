@@ -6,6 +6,7 @@ package idle
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 	"testing"
@@ -519,4 +520,59 @@ func TestReaperMetrics(t *testing.T) {
 		assert.InDelta(t, before+1, sampleCount(errs, prepareFail), 0.001,
 			"a Prepare failure must increment the error counter at stage=prepare")
 	})
+}
+
+func TestDrainPodIdentity(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"before patch", "during grace", "retry", "unchanged"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				pod := &apiv1.Pod{Name: "warm", Namespace: "default", UID: "original", Labels: map[string]string{fv1.SERVED_LABEL: "true"}}
+				kc := k8sfake.NewSimpleClientset(pod)
+				s := NewPoolDeleteStrategy(logr.Discard(), nil, fscache.MakeFunctionServiceCache(logr.Discard()), kc, time.Minute, time.Second, true, nil)
+				ref := apiv1.ObjectReference{Kind: "pod", Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID}
+				f := &fscache.FuncSvc{Name: pod.Name, Function: &metav1.ObjectMeta{Name: "hello"}, KubernetesObjects: []apiv1.ObjectReference{ref}}
+				// The fake accepts UID changes. Check the API preconditions
+				// here and simulate a conflict when a replacement is live.
+				kc.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"original","labels":{"%s":null}}}`, fv1.SERVED_LABEL), string(a.(k8stesting.PatchAction).GetPatch()))
+					if phase == "before patch" {
+						return true, nil, k8sErrs.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)
+					}
+					return false, nil, nil
+				})
+				failNext := phase == "retry"
+				kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+					assert.Equal(t, &metav1.Preconditions{UID: &ref.UID}, pre)
+					if failNext {
+						failNext = false
+						return true, nil, assert.AnError
+					}
+					if phase != "unchanged" {
+						return true, nil, k8sErrs.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)
+					}
+					return false, nil, nil
+				})
+				s.drainThenDelete(t.Context(), f)
+				synctest.Wait()
+				require.Len(t, kc.Actions(), 1)
+				assert.Equal(t, "patch", kc.Actions()[0].GetVerb())
+				time.Sleep(drainGraceMin + 20*time.Second)
+				synctest.Wait()
+				if phase == "retry" {
+					assert.Len(t, kc.Actions(), 3)
+				} else {
+					assert.Len(t, kc.Actions(), 2)
+				}
+				_, err := kc.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+				if phase == "unchanged" {
+					assert.True(t, k8sErrs.IsNotFound(err))
+				} else {
+					assert.NoError(t, err)
+				}
+			})
+		})
+	}
 }

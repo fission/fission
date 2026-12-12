@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `idledrain.tla` | Idle pod identity during drain and deletion | RFC-0002 |
 | `executorsweep.tla` | Startup cleanup after a concurrent update or replacement | Executor reaper |
 | `serviceadoption.tla` | Headless Service ownership after executor downtime | RFC-0002 and RFC-0025 |
 | `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
@@ -138,6 +139,18 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Idle pod drainage
+
+`idledrain` follows a cached pod UID through immediate deletion or a drain grace period.
+A replacement can take the same name before the label patch, during the grace period,
+or before a retry.
+The original UID must guard every write.
+The resource version can change when the executor removes the routing label.
+
+The model allows one transient delete failure and assumes the cached reference includes a UID.
+It excludes executor restarts and concurrent writes to the original pod.
+`TestDrainPodIdentity` checks the patch, grace period and delete requests with a virtual clock.
 
 ## Startup cleanup
 
@@ -456,6 +469,9 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `idledrain-patch.cfg` removes the routing label of a replacement and violates `PreserveRouting`.
+- `idledrain-delete.cfg` deletes a replacement on the first attempt and violates `PreservePod`.
+- `idledrain-retry.cfg` loses the UID on retry and violates `PreservePod`.
 - `executorsweep-name.cfg` deletes by name and violates `PreserveChanges`.
 - `executorsweep-uid.cfg` misses an in-place update and violates `PreserveChanges`.
 - `executorsweep-abort.cfg` stops after one conflict and violates `FinishSweep`.
