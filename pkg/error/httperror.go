@@ -47,6 +47,10 @@ func MakeErrorFromHTTP(resp *http.Response) error {
 		errCode = ErrorNameExists
 	case http.StatusRequestTimeout:
 		errCode = ErrorRequestTimeout
+	case http.StatusServiceUnavailable:
+		errCode = ErrorServiceUnavailable
+	case statusClientClosedRequest:
+		errCode = ErrorClientClosedRequest
 	case http.StatusTooManyRequests:
 		errCode = ErrorTooManyRequests
 	case http.StatusUnauthorized:
@@ -76,6 +80,12 @@ func (err Error) HTTPStatus() int {
 		code = http.StatusNotFound
 	case ErrorNameExists:
 		code = http.StatusConflict
+	case ErrorRequestTimeout:
+		code = http.StatusRequestTimeout
+	case ErrorServiceUnavailable:
+		code = http.StatusServiceUnavailable
+	case ErrorClientClosedRequest:
+		code = statusClientClosedRequest
 	case ErrorTooManyRequests:
 		code = http.StatusTooManyRequests
 	default:
@@ -125,6 +135,9 @@ func IsTooManyRequests(err error) bool {
 	return fe.Code == ErrorTooManyRequests
 }
 
+// Nonstandard status used when the caller cancels the request.
+const statusClientClosedRequest = 499
+
 const (
 	ErrorInternal = iota
 
@@ -138,6 +151,8 @@ const (
 	ErrorSizeLimitExceeded
 	ErrorRequestTimeout
 	ErrorTooManyRequests
+	ErrorServiceUnavailable
+	ErrorClientClosedRequest
 )
 
 // must match order and len of the above const
@@ -152,4 +167,7 @@ var errorDescriptions = []string{
 	"Checksum verification failed",
 	"Size limit exceeded",
 	"Request time limit exceeded",
+	"Too many requests",
+	"Service unavailable",
+	"Client closed request",
 }

@@ -38,3 +38,18 @@ func TestGetHTTPError(t *testing.T) {
 		require.Equal(t, want, code)
 	}
 }
+
+func TestHTTPStatusRoundTrip(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusServiceUnavailable, 499} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			t.Parallel()
+			err := MakeErrorFromHTTP(&http.Response{StatusCode: status, Body: http.NoBody})
+			var fe Error
+			require.ErrorAs(t, err, &fe)
+			require.NotEmpty(t, fe.Description())
+			got, _ := GetHTTPError(err)
+			require.Equal(t, status, got)
+		})
+	}
+}
