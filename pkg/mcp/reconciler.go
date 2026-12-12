@@ -30,11 +30,14 @@ import (
 // function's own Tool config) rather than failing or removing the tool.
 var errAliasUnresolved = errors.New("function alias has not resolved a target yet")
 
+// A known incompatible target must withdraw the previous tool. It differs
+// from a missing target, which can be a temporary informer miss.
+var errAliasToolUnavailable = errors.New("alias target does not expose this function as a tool")
+
 // FunctionToolReconciler keeps the in-memory tool registry and the shared MCP
 // server's tool set in sync with the Function CRDs. It mirrors the timer's
 // reconciler: cache-backed client.Get, IsNotFound → remove, and a best-effort
-// ToolExposed status condition. The GenerationChangedPredicate (applied in
-// controller.Register) drops the status-only updates this reconciler writes.
+// ToolExposed status condition. The UID and generation filter drops the status-only updates this reconciler writes.
 //
 // It runs on every replica (no leader election): each replica serves tools/list
 // from its own registry, so each must reconcile. The work is idempotent registry
@@ -64,39 +67,28 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	entry, err := r.resolveEntry(ctx, fn)
-	// fallback marks that this reconcile is serving entry from the live
-	// function's own Tool config because the alias it names has never
-	// resolved -- NOT from the alias's resolved snapshot. Threaded through to
-	// the ToolExposed condition below (distinct Reason) so an operator can
-	// tell snapshot-serving from fallback-serving via kubectl without reading
-	// logs; it flips back to the normal Reason on the reconcile after the
-	// alias first resolves, since that pass takes the non-error branch above
-	// and fallback stays false.
+	// Report when the tool uses the live configuration during an alias miss.
 	fallback := false
 	if errors.Is(err, errAliasUnresolved) {
-		if r.reg.HasFunction(req.NamespacedName) {
-			// Keep the last tool entry serving -- mirrors the router's own
-			// eventual-consistency posture for an alias mid-resolve (or
-			// momentarily broken) rather than yanking a working tool out from
-			// under an agent for a transient condition. The condition is left
-			// untouched too: whatever Reason the last successful reconcile
-			// wrote (ToolExposed or ToolAliasFallback) already accurately
-			// describes what's still being served.
+		if r.reg.hasResolvedAlias(req.NamespacedName, fn.UID, fn.Spec.Tool.Alias) {
+			// A temporary miss can reuse a snapshot only for the same Function and alias.
 			r.logger.V(1).Info("alias target unresolved; keeping last-known tool entry",
 				"function", req.NamespacedName, "alias", fn.Spec.Tool.Alias)
 			return ctrl.Result{}, nil
 		}
-		// Never resolved before: fall back to the live function's own Tool
-		// config so a tool is advertised immediately rather than staying
-		// invisible until the alias first resolves. Clear Alias so the entry
-		// proxies straight to the live function -- toolEntryFromFunction sets
-		// it from tc.Alias unconditionally, but routing tools/call through a
-		// ":<alias>" route the router has never materialized would just 404
-		// the whole time the alias stays unresolved, which defeats the point
-		// of advertising a working fallback tool at all.
+		// Route directly to the live Function until this alias resolves.
 		entry = toolEntryFromFunction(fn)
 		entry.Alias = ""
 		fallback = true
+	} else if errors.Is(err, errAliasToolUnavailable) {
+		r.removeTool(req.NamespacedName)
+		controller.SetConditions(ctx, r.logger, r.client, fn, metav1.Condition{
+			Type:    fv1.FunctionConditionToolExposed,
+			Status:  metav1.ConditionFalse,
+			Reason:  fv1.FunctionReasonToolAliasUnavailable,
+			Message: err.Error(),
+		})
+		return ctrl.Result{}, nil
 	} else if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -205,6 +197,9 @@ func (r *FunctionToolReconciler) resolveEntry(ctx context.Context, fn *fv1.Funct
 		return ToolEntry{}, err
 	}
 
+	if alias.Spec.FunctionName != fn.Name {
+		return ToolEntry{}, fmt.Errorf("%w: alias %q belongs to a different function", errAliasToolUnavailable, alias.Name)
+	}
 	target := alias.EffectiveTarget()
 	if target == "" {
 		return ToolEntry{}, errAliasUnresolved
@@ -221,6 +216,12 @@ func (r *FunctionToolReconciler) resolveEntry(ctx context.Context, fn *fv1.Funct
 		return ToolEntry{}, err
 	}
 
+	if !versioning.OwnedBy(v, fn) {
+		return ToolEntry{}, fmt.Errorf("%w: version %q belongs to a different function", errAliasToolUnavailable, v.Name)
+	}
+	if v.Spec.Snapshot.Tool == nil {
+		return ToolEntry{}, fmt.Errorf("%w: version %q has no tool configuration", errAliasToolUnavailable, v.Name)
+	}
 	entry := toolEntryFromFunction(versioning.VersionedFunction(fn, v))
 	entry.Alias = tc.Alias
 	return entry, nil

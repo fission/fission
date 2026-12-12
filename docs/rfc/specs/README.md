@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `toolalias.tla` | MCP tool withdrawal and alias fallback | RFC-0025 |
 | `routeowner.tla` | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
 | `claimcleanup.tla` | Failed specialization and Istio target cleanup | Pool manager |
 | `podaddress.tla` | Pod ownership at adoption and address validation on a cache hit | Pool manager |
@@ -143,6 +144,17 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## MCP tool aliases
+
+`toolalias` starts with a tool from a resolved alias.
+One reconciliation follows a possible Function replacement, alias change, or target change.
+A missing target permits reuse of the snapshot only for the same Function UID and alias.
+Otherwise the live Tool configuration supplies the fallback.
+A known target from another Function or a snapshot without Tool settings requires withdrawal.
+The model treats reconciliation as atomic and excludes API failures and tool name conflicts.
+`TestAliasToolOwnership` checks registry and condition updates.
+`TestAliasToolWithdrawalAndRecovery` checks the SDK tool list over HTTP.
 
 ## Route ownership after Function replacement
 
@@ -525,6 +537,11 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `toolalias-owner.cfg` accepts another Function's version and violates `OwnedSnapshot`.
+- `toolalias-tool.cfg` reads absent Tool settings and violates `SafeProjection`.
+- `toolalias-uid.cfg` reuses a deleted Function's entry and violates `SameFunction`.
+- `toolalias-alias.cfg` reuses another alias's entry and violates `SameAlias`.
+- `toolalias-withdraw.cfg` leaves an incompatible tool visible and violates `HideInvalid`.
 - `routeowner-public.cfg` keeps the old trigger handler and violates `PublicCurrent`.
 - `routeowner-internal.cfg` keeps the old internal handler and violates `InternalCurrent`.
 - `routeowner-pin.cfg` projects an old snapshot onto the replacement and violates `DropPin`.

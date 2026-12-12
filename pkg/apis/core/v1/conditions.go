@@ -136,6 +136,9 @@ const (
 	// jsonpath='{.status.conditions}'` can tell snapshot-serving from
 	// fallback-serving without reading logs.
 	FunctionReasonToolAliasFallback = "ToolAliasFallback"
+	// The alias or target belongs to another Function, or the snapshot
+	// predates Tool opt-in. The MCP server removes any previous entry.
+	FunctionReasonToolAliasUnavailable = "ToolAliasUnavailable"
 
 	// Provisioned condition reasons (RFC-0026 provisioner).
 	FunctionReasonProvisionedSatisfied = "ProvisionedSatisfied" // ProvisionedReady >= ProvisionedTarget

@@ -36,6 +36,7 @@ type ToolEntry struct {
 	ToolName    string
 	Namespace   string
 	FnName      string
+	FunctionUID types.UID
 	Description string
 	InputSchema jsontext.Value
 
@@ -160,12 +161,17 @@ func (r *Registry) Lookup(toolName string) (ToolEntry, bool) {
 	return e, ok
 }
 
-// HasFunction reports whether a tool is currently registered for the given
-// function. Used by the reconciler to decide, when an alias-addressed
-// function's target is momentarily unresolved, whether to keep serving the
-// last-registered entry untouched (true) or fall back to the live Function's
-// own Tool config because nothing has ever been registered for it yet
-// (false).
+// hasResolvedAlias distinguishes a previously resolved tool from a live
+// fallback and from a tool left by a deleted Function with the same name.
+func (r *Registry) hasResolvedAlias(nn types.NamespacedName, uid types.UID, alias string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	name, ok := r.byFn[nn]
+	entry := r.byName[name]
+	return ok && entry.FunctionUID == uid && entry.Alias == alias
+}
+
+// HasFunction reports whether this function has a registered tool.
 func (r *Registry) HasFunction(nn types.NamespacedName) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -198,6 +204,7 @@ func toolEntryFromFunction(fn *fv1.Function) ToolEntry {
 		ToolName:    name,
 		Namespace:   fn.Namespace,
 		FnName:      fn.Name,
+		FunctionUID: fn.UID,
 		Description: tc.Description,
 		InputSchema: schema,
 		// Alias is whatever fn.Spec.Tool.Alias says on the fn actually passed

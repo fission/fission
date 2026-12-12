@@ -45,7 +45,7 @@ func newReconciler(t *testing.T, objs ...client.Object) (*FunctionToolReconciler
 
 func exposedFn(name string, tool *fv1.ToolConfig) *fv1.Function {
 	return &fv1.Function{
-		Name: name, Namespace: "default", Generation: 1,
+		Name: name, Namespace: "default", Generation: 1, UID: types.UID("uid-" + name),
 		Spec: fv1.FunctionSpec{Tool: tool},
 	}
 }
@@ -182,12 +182,13 @@ func TestFunctionToolReconcilerNameConflict(t *testing.T) {
 
 // mkVersion builds a minimal FunctionVersion snapshot for tests. The fake
 // client does not run CEL/webhook admission, so only the fields resolveEntry
-// itself reads (FunctionName, Snapshot) need to be populated.
+// itself reads (FunctionName, FunctionUID, Snapshot) need to be populated.
 func mkVersion(name, fnName string, snapshot fv1.FunctionSpec) *fv1.FunctionVersion {
 	return &fv1.FunctionVersion{
 		Name: name, Namespace: "default",
 		Spec: fv1.FunctionVersionSpec{
 			FunctionName:  fnName,
+			FunctionUID:   types.UID("uid-" + fnName),
 			Sequence:      1,
 			Snapshot:      snapshot,
 			PackageDigest: "sha256:" + strings.Repeat("a", 64),
@@ -446,4 +447,80 @@ func TestFunctionToolReconcilerRefusesBadHeaderAnnotation(t *testing.T) {
 	require.NotNil(t, cond)
 	assert.Equal(t, metav1.ConditionFalse, cond.Status)
 	assert.Equal(t, fv1.FunctionReasonToolInvalidSchema, cond.Reason)
+}
+
+func TestAliasToolOwnership(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"tool absent", "old version", "different function", "wrong alias", "missing after recreate", "changed alias"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			fn := exposedFn("hello", &fv1.ToolConfig{Description: "live", Alias: "prod"})
+			fn.UID = "original"
+			alias := mkAlias("prod", fn.Name, "hello-v1", "")
+			old := mkVersion("hello-v1", fn.Name, fv1.FunctionSpec{Tool: &fv1.ToolConfig{Description: "snapshot"}})
+			old.Spec.FunctionUID = fn.UID
+			next := mkVersion("hello-v2", fn.Name, fv1.FunctionSpec{Tool: &fv1.ToolConfig{Description: "next"}})
+			next.Spec.FunctionUID = fn.UID
+			switch mode {
+			case "tool absent":
+				next.Spec.Snapshot.Tool = nil
+			case "old version":
+				next.Spec.FunctionUID = "other"
+			case "different function":
+				next.Spec.FunctionName = "other"
+			}
+			r, reg, c := newReconciler(t, fn, alias, old, next)
+			key := client.ObjectKeyFromObject(fn)
+			reconcile := func() {
+				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				require.NoError(t, err)
+			}
+			reconcile()
+			require.True(t, reg.HasFunction(key))
+			if mode == "changed alias" {
+				live := &fv1.Function{}
+				require.NoError(t, c.Get(ctx, key, live))
+				live.Spec.Tool.Alias = "waiting"
+				require.NoError(t, c.Update(ctx, live))
+				reconcile()
+				e, ok := reg.Lookup("default-hello")
+				require.True(t, ok)
+				assert.Equal(t, "live", e.Description)
+				assert.Empty(t, e.Alias)
+				return
+			}
+			if mode == "missing after recreate" {
+				require.NoError(t, c.Delete(ctx, fn))
+				require.NoError(t, c.Delete(ctx, alias))
+				fn.UID = "replacement"
+				fn.ResourceVersion = ""
+				require.NoError(t, c.Create(ctx, fn))
+				reconcile()
+				e, ok := reg.Lookup("default-hello")
+				require.True(t, ok)
+				assert.Equal(t, "live", e.Description)
+				assert.Empty(t, e.Alias)
+				return
+			}
+			alias.Spec.Version = next.Name
+			if mode == "wrong alias" {
+				alias.Spec.FunctionName = "other"
+			}
+			require.NoError(t, c.Update(ctx, alias))
+			require.NotPanics(t, reconcile)
+			assert.False(t, reg.HasFunction(key))
+			got := &fv1.Function{}
+			require.NoError(t, c.Get(ctx, key, got))
+			cond := meta.FindStatusCondition(got.Status.Conditions, fv1.FunctionConditionToolExposed)
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Equal(t, fv1.FunctionReasonToolAliasUnavailable, cond.Reason)
+			alias.Spec.Version = old.Name
+			alias.Spec.FunctionName = fn.Name
+			require.NoError(t, c.Update(ctx, alias))
+			reconcile()
+			assert.True(t, reg.HasFunction(key))
+		})
+	}
 }

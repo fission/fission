@@ -5,9 +5,11 @@
 package mcp
 
 import (
+	"net/http/httptest"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -130,4 +132,36 @@ func TestFunctionAliasToolReconciler_DeleteIsNoop(t *testing.T) {
 	// here -- List-and-filter over Functions doesn't touch the alias object).
 	_, err = ar.Reconcile(ctx, ctrl.Request{Namespace: "default", Name: "gone-alias"})
 	require.NoError(t, err)
+}
+
+func TestAliasToolWithdrawalAndRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fn := exposedFn("hello", &fv1.ToolConfig{Description: "live", Alias: "prod"})
+	old := mkVersion("old", "hello", fv1.FunctionSpec{})
+	current := mkVersion("current", "hello", fv1.FunctionSpec{Tool: &fv1.ToolConfig{Description: "snapshot"}})
+	alias := mkAlias("prod", "hello", "current", "")
+	ar, tool, _, c := newAliasReconciler(t, fn, old, current, alias)
+	srv := httptest.NewServer(tool.server.HTTPHandler())
+	t.Cleanup(srv.Close)
+	sdk := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
+	sess, err := sdk.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: srv.URL}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sess.Close() })
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(alias)}
+	for _, target := range []string{"current", "old", "current"} {
+		require.NoError(t, c.Get(ctx, req.NamespacedName, alias))
+		alias.Spec.Version = target
+		require.NoError(t, c.Update(ctx, alias))
+		_, err := ar.Reconcile(ctx, req)
+		require.NoError(t, err)
+		list, err := sess.ListTools(ctx, nil)
+		require.NoError(t, err)
+		if target == "old" {
+			require.Empty(t, list.Tools)
+			continue
+		}
+		require.Len(t, list.Tools, 1)
+		assert.Equal(t, "snapshot", list.Tools[0].Description)
+	}
 }
