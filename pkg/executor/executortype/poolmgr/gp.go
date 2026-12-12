@@ -415,6 +415,11 @@ func (gp *GenericPool) destroy(ctx context.Context) error {
 		PropagationPolicy: &deletePropagation,
 	}
 
+	// A delayed cleanup must not delete a replacement with the same name.
+	if gp.deployment.UID != "" {
+		delOpt.Preconditions = &metav1.Preconditions{UID: &gp.deployment.UID}
+	}
+
 	err := gp.kubernetesClient.AppsV1().
 		Deployments(gp.fnNamespace).Delete(ctx, gp.deployment.Name, delOpt)
 	if err != nil {

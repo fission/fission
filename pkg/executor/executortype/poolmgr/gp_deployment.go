@@ -321,14 +321,18 @@ func (gp *GenericPool) createPoolDeployment(ctx context.Context, env *fv1.Enviro
 	}
 	depl, err := gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Get(ctx, deployment.Name, metav1.GetOptions{})
 	if err == nil {
+		if depl.Labels[fv1.ENVIRONMENT_UID] != string(env.UID) || depl.Labels[fv1.POOL_OCI_IMAGE_HASH] != gp.ociImageHash {
+			return fmt.Errorf("deployment %s/%s belongs to another pool", gp.fnNamespace, depl.Name)
+		}
 		if depl.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != gp.instanceID {
-			deployment.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] = gp.instanceID
-			// Update with the latest deployment spec. Kubernetes will trigger
-			// rolling update if spec is different from the one in the cluster.
-			depl, err = gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Update(ctx, deployment, metav1.UpdateOptions{})
+			// Adoption must preserve the identity read above.
+			depl, err = gp.writePoolDeployment(ctx, depl, deployment)
+			if err != nil {
+				return err
+			}
 		}
 		gp.deployment = depl
-		return err
+		return nil
 	} else if !k8sErrs.IsNotFound(err) {
 		gp.logger.Error(err, "error getting deployment in kubernetes", "deployment", deployment.Name)
 		return err
@@ -355,36 +359,24 @@ func (gp *GenericPool) updatePoolDeployment(ctx context.Context, env *fv1.Enviro
 		logger.V(1).Info("env resource version matching with pool env")
 		return nil
 	}
-	newDeployment := gp.deployment.DeepCopy()
 	spec, err := gp.genDeploymentSpec(env)
 	if err != nil {
 		logger.Error(err, "error generating deployment spec")
 		return err
 	}
-	newDeployment.Spec = *spec
-	deployMeta := gp.genDeploymentMeta(env)
-	deployMeta.Name = gp.deployment.Name
-	newDeployment.ObjectMeta = deployMeta
-
-	poolsize := getEnvPoolSize(env)
-	switch env.Spec.AllowedFunctionsPerContainer {
-	case fv1.AllowedFunctionsPerContainerInfinite:
-		poolsize = 1
-	}
-	if gp.oci != nil {
-		// Per-image pools keep ONE warm pod (RFC-0012): the env's poolsize
-		// multiplies per PACKAGE here (N built packages x poolsize pods,
-		// for both variants), and the kubelet's image cache makes recreation
-		// cheap — warm depth is the generic pool's job, bounded-economics is
-		// this pool's. This is the RFC's Gate C poolsize lever, applied by
-		// default.
-		poolsize = 1
-	}
-	newDeployment.Spec.Replicas = &poolsize
-
-	depl, err := gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Update(ctx, newDeployment, metav1.UpdateOptions{})
+	// The deployment controller can advance resourceVersion between
+	// environment changes, even when the pool spec is unchanged.
+	current, err := gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Get(ctx, gp.deployment.Name, metav1.GetOptions{})
 	if err != nil {
-		logger.Error(err, "error updating deployment in kubernetes", "deployment", depl.Name)
+		return fmt.Errorf("reading pool deployment %s: %w", gp.deployment.Name, err)
+	}
+	if current.UID != gp.deployment.UID {
+		return fmt.Errorf("pool deployment %s/%s was replaced", gp.fnNamespace, current.Name)
+	}
+	desired := &appsv1.Deployment{ObjectMeta: gp.genDeploymentMeta(env), Spec: *spec}
+	depl, err := gp.writePoolDeployment(ctx, current, desired)
+	if err != nil {
+		logger.Error(err, "error updating deployment in kubernetes", "deployment", current.Name)
 		return err
 	}
 	gp.deployment = depl
@@ -393,4 +385,16 @@ func (gp *GenericPool) updatePoolDeployment(ctx context.Context, env *fv1.Enviro
 	gp.envMu.Unlock()
 	logger.Info("Updated deployment for pool", "deployment", depl.Name)
 	return nil
+}
+
+// writePoolDeployment updates only the object read by this reconciliation.
+// A conflict returns to the reconciler for a fresh read. The name stays
+// fixed even though the environment resource version in a new name changes.
+func (gp *GenericPool) writePoolDeployment(ctx context.Context, current, desired *appsv1.Deployment) (*appsv1.Deployment, error) {
+	desired.Name = current.Name
+	desired.Namespace = current.Namespace
+	desired.UID = current.UID
+	desired.ResourceVersion = current.ResourceVersion
+	desired.Finalizers = current.Finalizers
+	return gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Update(ctx, desired, metav1.UpdateOptions{})
 }

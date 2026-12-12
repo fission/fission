@@ -115,7 +115,7 @@ for cfg in \
   workflowadvance.cfg workflowdelivery.cfg workflowresponse.cfg workflowbackoff.cfg \
   eventlogsub.cfg quota.cfg aliasgc.cfg \
   endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg idlescale.cfg \
-  poolhandoff.cfg pooladopt.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
+  poolhandoff.cfg pooladopt.cfg pooldeployment.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
   poolreap.cfg poolwait.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
@@ -165,6 +165,11 @@ for pair in \
   "readyqueue-cancel:Q2Reachable" \
   "readyqueue-batch:Q2Reachable" \
   "readyqueue-extra:Q3Exclusive" \
+  "pooldeployment-adopt:P1KeepReplacement" \
+  "pooldeployment-delete:P1KeepReplacement" \
+  "pooldeployment-blind:P2NoLostWrite" \
+  "pooldeployment-cached:P3CurrentRead" \
+  "pooldeployment-error:P4PublishOnSuccess" \
   "poolenv-reload:E1OneEnvironment" \
   "poolenv-alias:E2NoTemplateWrites" \
   "pooladopt-deployment:D1ClaimedPodsReachable" \

@@ -24,6 +24,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `pooldeployment.tla` | Pool Deployment updates, adoption and deletion | Pool manager |
 | `poolenv.tla` | Consistent environment reads during specialization and deployment updates | Pool manager |
 | `pooladopt.tla` | Restart adoption, pool ownership and concurrent specialization | Pool manager |
 | `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
@@ -43,6 +44,17 @@ The model covers completed claims and a concurrent cold start.
 It excludes a crash between the Kubernetes patch and local publication,
 shared service addresses and requests that started on the previous executor.
 `TestD1ClaimedPodsReachable` exercises the real adoption path against a fake Kubernetes client.
+
+## Pool Deployment changes
+
+`pooldeployment` checks one writer and one competing change to a Deployment.
+A status change may have advanced the resource version since pool creation.
+The pool manager reads the current Deployment, checks its identity and sends its resource version with the update.
+A failed write leaves the previous environment active.
+Deletion checks the UID because a replacement can reuse the name.
+The model assumes atomic Kubernetes requests.
+The fake-client tests also check finalizers and the environment and image labels on startup adoption.
+Run `go test -race -run TestPoolDeployment ./pkg/executor/executortype/poolmgr`.
 
 ## Specialization reservations
 
@@ -255,6 +267,11 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `pooldeployment-adopt.cfg` accepts a replacement before the write and violates `P1KeepReplacement`.
+- `pooldeployment-delete.cfg` deletes by name alone and violates `P1KeepReplacement`.
+- `pooldeployment-blind.cfg` overwrites a concurrent update and violates `P2NoLostWrite`.
+- `pooldeployment-cached.cfg` reuses a stale resource version and violates `P3CurrentRead`.
+- `pooldeployment-error.cfg` publishes an unsuccessful update and violates `P4PublishOnSuccess`.
 - `poolenv-reload.cfg` reads a different environment after pod selection and violates `E1OneEnvironment`.
 - `poolenv-alias.cfg` writes template annotations into the shared environment and violates `E2NoTemplateWrites`.
 - `pooladopt-deployment.cfg` publishes into the deployment cache and violates `D1ClaimedPodsReachable`.
