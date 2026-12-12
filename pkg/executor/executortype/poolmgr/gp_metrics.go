@@ -6,10 +6,10 @@ package poolmgr
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"time"
 
+	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -75,8 +75,11 @@ func (gp *GenericPool) updateCPUUtilizationSvc(ctx context.Context) {
 	}
 }
 
-// getPercent returns  x percent of the quantity i.e multiple it x/100
-func (gp *GenericPool) getPercent(cpuUsage resource.Quantity, percentage float64) (resource.Quantity, error) {
-	val := int64(math.Ceil(float64(cpuUsage.MilliValue()) * percentage))
-	return resource.ParseQuantity(fmt.Sprintf("%dm", val))
+// Use the same 85% CPU threshold on specialization and restart.
+func podCPUThreshold(pod *apiv1.Pod) resource.Quantity {
+	var total resource.Quantity
+	for _, container := range pod.Spec.Containers {
+		total.Add(*container.Resources.Limits.Cpu())
+	}
+	return *resource.NewMilliQuantity(int64(math.Ceil(float64(total.MilliValue())*0.85)), resource.DecimalSI)
 }

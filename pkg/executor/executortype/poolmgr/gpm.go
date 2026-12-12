@@ -541,16 +541,9 @@ func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logg
 		gpm.logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.ResolveNamespace(gpm.nsResolver.FunctionNamespace))
 	}
 
-	funcSvc, err := gp.fsCache.GetByFunction(&f.ObjectMeta)
-
-	// delete function service address from cache only when function service address found in cache
-	if err == nil {
-		gp.fsCache.DeleteEntry(funcSvc)
-	}
-
 	funcLabels := gp.labelsForFunction(&f.ObjectMeta)
 
-	podList, err := gpm.kubernetesClient.CoreV1().Pods(f.Spec.Environment.Namespace).List(ctx, metav1.ListOptions{
+	podList, err := gpm.kubernetesClient.CoreV1().Pods(gpm.nsResolver.GetFunctionNS(f.Spec.Environment.Namespace)).List(ctx, metav1.ListOptions{
 		LabelSelector: labels.Set(funcLabels).AsSelector().String(),
 	})
 
@@ -569,11 +562,12 @@ func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logg
 			continue
 		}
 		err := gpm.kubernetesClient.CoreV1().Pods(po.ObjectMeta.Namespace).Delete(ctx, po.Name, metav1.DeleteOptions{})
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
+		if err != nil && !k8serrors.IsNotFound(err) {
 			return err
+		}
+		value, _ := gp.fsCache.PodToFsvc.Load(po.Name)
+		if svc, ok := value.(*fscache.FuncSvc); ok && len(svc.KubernetesObjects) > 0 && svc.KubernetesObjects[0].UID == po.UID {
+			gp.fsCache.DeleteFunctionSvc(ctx, svc)
 		}
 	}
 
@@ -695,7 +689,7 @@ func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context,
 	}
 }
 
-// adoptSpecializedPods re-stamps every ready poolmgr pod's instanceID annotation
+// adoptSpecializedPods re-stamps every active poolmgr pod's instanceID annotation
 // and re-registers specialized pods (managed=false) into the fsCache from their
 // labels/annotations, so functions keep being served across an executor restart.
 func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *sync.WaitGroup, envMap map[string]fv1.Environment) {
@@ -792,46 +786,11 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 						"podEnvRuntimeHash", pod.Labels[fv1.ENVIRONMENT_RUNTIME_HASH], "liveEnvRuntimeHash", envRuntimeHash(&env))
 					return
 				}
-				// All label/annotation checks passed: claim the pod, then
-				// read the post-patch object below (fresh ResourceVersion)
-				// exactly as the pre-restructure code did.
-				claimed, ok := stamp(pod)
-				if !ok {
-					return
-				}
-				pod = claimed
-
-				// fsCache keys on (UID, Generation), not ResourceVersion (see
-				// #3596 and functionServiceCache.go's UR->UG migration). A synthetic
-				// ObjectMeta left at the zero-value Generation would key this
-				// entry as (UID, 0), which no live Function (Generation >= 1)
-				// can ever match — GetByFunction would deterministically miss
-				// every adopted pod, leaking stale byFunction/byAddress
-				// entries until TTL reap. Parse it from the pod's
-				// FUNCTION_GENERATION label (stamped at specialization time,
-				// gp_pod.go's specializedPodLabels). When the label is missing
-				// or malformed — a pod specialized by a release predating the
-				// label, still warm during a rolling upgrade — fall back to
-				// the live Function's CURRENT generation instead of skipping:
-				// on a completed rollout there is no old-code replica left to
-				// adopt a skipped pod, so skipping every pre-label pod turns
-				// the upgrade window AdoptExistingResources exists to smooth
-				// into a cluster-wide cold-start spike. The fallback guards on
-				// UID so a pod belonging to a deleted-and-recreated function
-				// of the same name is never adopted against the new Function.
-				var fnGen int64
-				genParsed := false
-				if fnGenStr, ok := pod.Labels[fv1.FUNCTION_GENERATION]; ok {
-					g, perr := strconv.ParseInt(fnGenStr, 10, 64)
-					if perr == nil {
-						fnGen = g
-						genParsed = true
-					} else {
-						gpm.logger.Error(perr, "unparsable function-generation label, falling back to the live Function's generation",
-							"pod", pod.Name, "value", fnGenStr)
-					}
-				}
-				if !genParsed {
+				// Older pods may lack a generation label. Resolve their key
+				// before stamping so a failed lookup leaves them reclaimable.
+				retain := 0
+				fnGen, parseErr := strconv.ParseInt(pod.Labels[fv1.FUNCTION_GENERATION], 10, 64)
+				if parseErr != nil || fnGen <= 0 {
 					fn, gerr := gpm.fissionClient.CoreV1().Functions(fnNS).Get(ctx, fnName, metav1.GetOptions{})
 					if gerr != nil {
 						gpm.logger.Error(gerr, "failed to adopt pod for function: no usable function-generation label and live Function lookup failed",
@@ -844,12 +803,22 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 						return
 					}
 					fnGen = fn.Generation
+					retain = fn.GetRetainPods()
+				} else if gpm.crClient != nil {
+					// Read retention from the synced informer without a live
+					// API call per pod. A newer spec cannot set an old floor.
+					var fn fv1.Function
+					key := client.ObjectKey{Namespace: fnNS, Name: fnName}
+					if err := gpm.crClient.Get(ctx, key, &fn); err == nil && string(fn.UID) == fnUID && fn.Generation == fnGen {
+						retain = fn.GetRetainPods()
+					}
 				}
 
-				// Carry the pod's version label into the synthetic meta:
-				// GetLiveByFunctionUID classifies entries as live by the
-				// ABSENCE of FUNCTION_VERSION, so an adopted versioned pod's
-				// entry must keep the label or it masquerades as live.
+				claimed, ok := stamp(pod)
+				if !ok {
+					return
+				}
+				pod = claimed
 				var fnLabels map[string]string
 				if v := pod.Labels[fv1.FUNCTION_VERSION]; v != "" {
 					fnLabels = map[string]string{fv1.FUNCTION_VERSION: v}
@@ -877,28 +846,12 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 						},
 					},
 					Executor: fv1.ExecutorTypePoolmgr,
+					CPULimit: podCPUThreshold(pod),
 					Ctime:    time.Now(),
 					Atime:    time.Now(),
 				}
 
-				existing, aerr := gpm.fsCache.Add(fsvc)
-				if aerr != nil {
-					gpm.logger.Error(aerr, "failed to adopt pod for function", "pod", pod.Name)
-					return
-				}
-				if existing != nil {
-					// Add DEDUPS by (function UID, generation) and returns the
-					// incumbent with a NIL error — the old IsNameExistError
-					// branch here was dead code. This pod is stamped (shielded
-					// from cleanup) but has no cache identity, so no reaper
-					// owns it; it is recycled only by a Function update or an
-					// env change. Pre-existing behaviour, now at least said
-					// out loud instead of silently minted.
-					gpm.logger.Info("adopt: duplicate specialized pod for function generation; pod has no cache identity",
-						"pod", pod.Name, "incumbent", existing.Name)
-					return
-				}
-
+				gpm.fsCache.AdoptPoolPod(fsvc, retain)
 				gpm.logger.Info("adopt function pod",
 					"pod", pod.Name, "labels", pod.Labels, "annotations", pod.Annotations)
 			})

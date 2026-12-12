@@ -1,6 +1,6 @@
 # RFC protocol specs (TLA+)
 
-These models check concurrent protocols in the router, state store and workflow engine.
+These models check concurrent protocols in the router, executor, state store and workflow engine.
 The specs are the design source of truth for these protocols: change the protocol → change the spec → TLC must pass before implementation follows.
 
 | Spec | Models | For |
@@ -14,11 +14,23 @@ The specs are the design source of truth for these protocols: change the protoco
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
+| `pooladopt.tla` | Restart adoption, pool ownership and concurrent specialization | Pool manager |
 | `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
 | `leaderreserve.tla` | Reservation ownership and rejection during leadership changes | Pool manager |
+
+## Pool adoption
+
+`pooladopt.tla` models two pods with distinct addresses for one function generation.
+Each successful claim must leave the pod reachable through the pool cache used by admission and idle cleanup.
+A repeated adoption must preserve active requests.
+A new adoption starts with no request charged.
+The model covers completed claims and a concurrent cold start.
+It excludes a crash between the Kubernetes patch and local publication,
+shared service addresses and requests that started on the previous executor.
+`TestD1ClaimedPodsReachable` exercises the real adoption path against a fake Kubernetes client.
 
 ## Specialization reservations
 
@@ -126,6 +138,10 @@ are **expected to fail** — each documents why a guard exists:
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
+- `pooladopt-deployment.cfg` publishes into the deployment cache and violates `D1ClaimedPodsReachable`.
+- `pooladopt-early.cfg` stamps an unresolved pod and violates `D1ClaimedPodsReachable`.
+- `pooladopt-reset.cfg` clears a concurrent request and violates `D2NoFalseIdle`.
+- `pooladopt-charge.cfg` counts adoption as a request and violates `D3NoPhantomRequest`.
 - `poolreap-cleanup.cfg` lets a delayed cleanup remove the replacement pod and violates `R2SamePod`.
 - `poolreap-busy.cfg` omits the active request check and violates `R1NoBusyEviction`.
 - `poolreap-reuse.cfg` omits the identity check and violates `R2SamePod`.

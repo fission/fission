@@ -208,3 +208,18 @@ func TestRefreshSparesPod(t *testing.T) {
 		})
 	}
 }
+
+func TestRefreshEvictsAdoptedPods(t *testing.T) {
+	t.Parallel()
+	fix := newRefreshFixture(t)
+	for _, name := range fix.remainingPods(t) {
+		fix.gpm.fsCache.AdoptPoolPod(fscache.FuncSvc{
+			Name: name, Address: name, Function: &fix.fn.ObjectMeta,
+			KubernetesObjects: []apiv1.ObjectReference{{Kind: "pod", Name: name}},
+		}, 0)
+	}
+	require.NoError(t, fix.gpm.RefreshFuncPods(t.Context(), logr.Discard(), fix.fn))
+	idle, err := fix.gpm.fsCache.ListOldForPool(-1, nil)
+	require.NoError(t, err)
+	require.Empty(t, idle)
+}

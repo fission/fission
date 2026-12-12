@@ -11,10 +11,12 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sTypes "k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/fscache"
@@ -84,16 +86,7 @@ func runAdoptWithEnv(t *testing.T, pod *apiv1.Pod, env fv1.Environment, fissionO
 	return gpm
 }
 
-// TestAdoptSpecializedPodsPopulatesGeneration is the regression test for the
-// synthetic ObjectMeta adoptSpecializedPods builds from pod labels/annotations:
-// it must carry Generation (read from the fv1.FUNCTION_GENERATION pod label)
-// so the resulting fsCache entry is keyed the same way (crd.CacheKeyUG =
-// UID+Generation) as a live Function's GetByFunction lookup. Pre-migration,
-// the synthetic ObjectMeta's zero-value Generation keyed the entry as
-// (UID, 0), which no live Function (Generation >= 1) could ever match —
-// RefreshFuncPods' GetByFunction would deterministically miss adopted pods,
-// leaving stale byFunction/byAddress entries with dead addresses until TTL
-// reap.
+// Admission and adoption must use the same (UID, generation) key.
 func TestAdoptSpecializedPodsPopulatesGeneration(t *testing.T) {
 	pod := specializedAdoptPod("fn1-pod", "default", "fn-uid-1", "3")
 	fsCache := runAdopt(t, pod)
@@ -104,8 +97,8 @@ func TestAdoptSpecializedPodsPopulatesGeneration(t *testing.T) {
 		UID:        "fn-uid-1",
 		Generation: 3, // matches the pod's FUNCTION_GENERATION label
 	}
-	got, err := fsCache.GetByFunction(liveFnMeta)
-	require.NoError(t, err, "adopted entry must be retrievable via GetByFunction keyed on the live Function's Generation")
+	got, err := fsCache.GetFuncSvc(t.Context(), liveFnMeta, 1, 1)
+	require.NoError(t, err, "adopted entry must be retrievable via pool lookup keyed on the live Function's Generation")
 	require.Equal(t, "10.9.9.9:8888", got.Address)
 }
 
@@ -124,13 +117,13 @@ func liveFn(uid string, generation int64) *fv1.Function {
 // fv1.FUNCTION_GENERATION label: instead of skipping it (which, once the
 // rollout completes and no old-code replica remains, turns the upgrade window
 // into a cluster-wide cold-start spike), adoptSpecializedPods adopts it
-// against the live Function's CURRENT generation so GetByFunction keyed on the
+// against the live Function's CURRENT generation so pool lookup keyed on the
 // live Function finds it.
 func TestAdoptSpecializedPodsMissingGenerationFallsBack(t *testing.T) {
 	pod := specializedAdoptPod("fn1-pod", "default", "fn-uid-1", "")
 	fsCache := runAdopt(t, pod, liveFn("fn-uid-1", 5))
 
-	got, err := fsCache.GetByFunction(&liveFn("fn-uid-1", 5).ObjectMeta)
+	got, err := fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 5).ObjectMeta, 1, 1)
 	require.NoError(t, err, "a label-less pod must be adopted against the live Function's current generation")
 	require.Equal(t, "10.9.9.9:8888", got.Address)
 }
@@ -143,7 +136,7 @@ func TestAdoptSpecializedPodsUnparsableGenerationFallsBack(t *testing.T) {
 	pod := specializedAdoptPod("fn1-pod", "default", "fn-uid-1", "not-a-number")
 	fsCache := runAdopt(t, pod, liveFn("fn-uid-1", 5))
 
-	got, err := fsCache.GetByFunction(&liveFn("fn-uid-1", 5).ObjectMeta)
+	got, err := fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 5).ObjectMeta, 1, 1)
 	require.NoError(t, err, "an unparsable label must fall back to the live Function's current generation")
 	require.Equal(t, "10.9.9.9:8888", got.Address)
 }
@@ -155,8 +148,9 @@ func TestAdoptSpecializedPodsMissingGenerationNoLiveFunction(t *testing.T) {
 	pod := specializedAdoptPod("fn1-pod", "default", "fn-uid-1", "")
 	fsCache := runAdopt(t, pod) // no Function seeded: lookup 404s
 
-	require.Empty(t, fsCache.ListByFunctionUID("fn-uid-1"),
-		"a label-less pod whose Function no longer exists must not be adopted")
+	idle, err := fsCache.ListOldForPool(-1, nil)
+	require.NoError(t, err)
+	require.Empty(t, idle)
 }
 
 // TestAdoptSpecializedPodsMissingGenerationUIDMismatch: the fallback guards on
@@ -166,10 +160,9 @@ func TestAdoptSpecializedPodsMissingGenerationUIDMismatch(t *testing.T) {
 	pod := specializedAdoptPod("fn1-pod", "default", "fn-uid-old", "")
 	fsCache := runAdopt(t, pod, liveFn("fn-uid-new", 5))
 
-	require.Empty(t, fsCache.ListByFunctionUID("fn-uid-old"),
-		"a pod whose function UID differs from the live Function's must not be adopted")
-	require.Empty(t, fsCache.ListByFunctionUID("fn-uid-new"),
-		"the stale pod must not be registered under the new Function's UID either")
+	idle, err := fsCache.ListOldForPool(-1, nil)
+	require.NoError(t, err)
+	require.Empty(t, idle)
 }
 
 // podAfterAdopt reads the pod back from the fake clientset so tests can assert
@@ -197,7 +190,7 @@ func TestAdoptActiveNotReadyPod(t *testing.T) {
 	after := podAfterAdopt(t, gpm, "default", "fn1-pod")
 	require.Equal(t, "inst-1", after.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL],
 		"an active-but-not-ready pod must be claimed, or the post-adopt reaper kills it")
-	_, err := gpm.fsCache.GetByFunction(&metav1.ObjectMeta{Name: "fn1", Namespace: "default", UID: "fn-uid-1", Generation: 3})
+	_, err := gpm.fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 3).ObjectMeta, 1, 1)
 	require.NoError(t, err, "the entry is what gives the idle reaper ownership of the pod")
 }
 
@@ -211,7 +204,7 @@ func TestAdoptSkipsTerminalPod(t *testing.T) {
 
 	after := podAfterAdopt(t, gpm, "default", "fn1-pod")
 	require.Empty(t, after.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL], "a terminal pod must not be claimed")
-	_, err := gpm.fsCache.GetByFunction(&metav1.ObjectMeta{Name: "fn1", Namespace: "default", UID: "fn-uid-1", Generation: 3})
+	_, err := gpm.fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 3).ObjectMeta, 1, 1)
 	require.Error(t, err)
 }
 
@@ -229,7 +222,7 @@ func TestAdoptHalfSpecializedPodNotStamped(t *testing.T) {
 	after := podAfterAdopt(t, gpm, "default", "fn1-pod")
 	require.Empty(t, after.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL],
 		"a pod that fails adoption must stay unstamped — unstamped is what lets cleanup recycle it")
-	_, err := gpm.fsCache.GetByFunction(&metav1.ObjectMeta{Name: "fn1", Namespace: "default", UID: "fn-uid-1", Generation: 3})
+	_, err := gpm.fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 3).ObjectMeta, 1, 1)
 	require.Error(t, err)
 }
 
@@ -251,7 +244,7 @@ func TestAdoptSkipsStaleEnvRuntime(t *testing.T) {
 	after := podAfterAdopt(t, gpm, "default", "fn1-pod")
 	require.Empty(t, after.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL],
 		"a stale-runtime pod must be left for the cleanup pass")
-	_, err := gpm.fsCache.GetByFunction(&metav1.ObjectMeta{Name: "fn1", Namespace: "default", UID: "fn-uid-1", Generation: 3})
+	_, err := gpm.fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 3).ObjectMeta, 1, 1)
 	require.Error(t, err)
 }
 
@@ -267,7 +260,7 @@ func TestAdoptSkipsRecreatedEnv(t *testing.T) {
 
 	after := podAfterAdopt(t, gpm, "default", "fn1-pod")
 	require.Empty(t, after.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
-	_, err := gpm.fsCache.GetByFunction(&metav1.ObjectMeta{Name: "fn1", Namespace: "default", UID: "fn-uid-1", Generation: 3})
+	_, err := gpm.fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 3).ObjectMeta, 1, 1)
 	require.Error(t, err)
 }
 
@@ -286,6 +279,80 @@ func TestAdoptMatchingEnvRuntime(t *testing.T) {
 
 	after := podAfterAdopt(t, gpm, "default", "fn1-pod")
 	require.Equal(t, "inst-1", after.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
-	_, err := gpm.fsCache.GetByFunction(&metav1.ObjectMeta{Name: "fn1", Namespace: "default", UID: "fn-uid-1", Generation: 3})
+	_, err := gpm.fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 3).ObjectMeta, 1, 1)
 	require.NoError(t, err)
+}
+
+func TestD1ClaimedPodsReachable(t *testing.T) {
+	t.Parallel()
+	first := specializedAdoptPod("first", "default", "fn-uid-1", "3")
+	second := specializedAdoptPod("second", "default", "fn-uid-1", "3")
+	second.Status.PodIP = "10.9.9.10"
+	second.Annotations[fv1.ANNOTATION_SVC_HOST] = "10.9.9.10:8888"
+	gpm := &GenericPoolManager{
+		logger:           logr.Discard(),
+		kubernetesClient: k8sfake.NewSimpleClientset(first, second),
+		nsResolver:       utils.DefaultNSResolver(),
+		instanceID:       "inst-1",
+		fsCache:          fscache.MakeFunctionServiceCache(logr.Discard()),
+	}
+	envs := map[string]fv1.Environment{"default/env1": {Name: "env1", Namespace: "default"}}
+	adopt := func() {
+		var wg sync.WaitGroup
+		gpm.adoptSpecializedPods(t.Context(), &wg, envs)
+		wg.Wait()
+	}
+	adopt()
+	for _, pod := range []*apiv1.Pod{first, second} {
+		claimed := podAfterAdopt(t, gpm, pod.Namespace, pod.Name)
+		require.Equal(t, gpm.instanceID, claimed.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
+	}
+	idle, err := gpm.fsCache.ListOldForPool(-1, nil)
+	require.NoError(t, err)
+	require.Len(t, idle, 2, "the pool reaper must own both claimed pods")
+	fn := liveFn("fn-uid-1", 3)
+	a, err := gpm.fsCache.GetFuncSvc(t.Context(), &fn.ObjectMeta, 1, 2)
+	require.NoError(t, err)
+	adopt()
+	b, err := gpm.fsCache.GetFuncSvc(t.Context(), &fn.ObjectMeta, 1, 2)
+	require.NoError(t, err)
+	require.NotEqual(t, a.Name, b.Name)
+	idle, err = gpm.fsCache.ListOldForPool(-1, nil)
+	require.NoError(t, err)
+	require.Empty(t, idle, "repeated adoption must preserve active requests")
+}
+
+func TestD1UnresolvablePodRemainsUnclaimed(t *testing.T) {
+	t.Parallel()
+	pod := specializedAdoptPod("orphan", "default", "deleted", "")
+	gpm := runAdoptWithEnv(t, pod, fv1.Environment{Name: "env1", Namespace: "default"})
+	after := podAfterAdopt(t, gpm, pod.Namespace, pod.Name)
+	require.Empty(t, after.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
+}
+
+func TestAdoptRetainAndCPU(t *testing.T) {
+	t.Parallel()
+	pod := specializedAdoptPod("warm", "default", "fn-uid-1", "3")
+	pod.Spec.Containers = []apiv1.Container{{Resources: apiv1.ResourceRequirements{
+		Limits: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("1")},
+	}}}
+	fn := liveFn("fn-uid-1", 3)
+	fn.Spec.RetainPods = 1
+	gpm := &GenericPoolManager{
+		logger:           logr.Discard(),
+		kubernetesClient: k8sfake.NewSimpleClientset(pod),
+		crClient:         crfake.NewClientBuilder().WithScheme(scheme()).WithObjects(fn).Build(),
+		nsResolver:       utils.DefaultNSResolver(),
+		instanceID:       "inst-1",
+		fsCache:          fscache.MakeFunctionServiceCache(logr.Discard()),
+	}
+	var wg sync.WaitGroup
+	gpm.adoptSpecializedPods(t.Context(), &wg, map[string]fv1.Environment{"default/env1": {Name: "env1", Namespace: "default"}})
+	wg.Wait()
+	idle, err := gpm.fsCache.ListOldForPool(-1, nil)
+	require.NoError(t, err)
+	require.Empty(t, idle, "the configured retain floor must survive a restart")
+	got, err := gpm.fsCache.GetFuncSvc(t.Context(), &fn.ObjectMeta, 1, 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(850), got.CPULimit.MilliValue())
 }

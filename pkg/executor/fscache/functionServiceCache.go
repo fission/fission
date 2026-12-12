@@ -257,6 +257,29 @@ func (fsc *FunctionServiceCache) GetLiveByFunctionUID(uid types.UID) (*FuncSvc, 
 	return &fsvcCopy, nil
 }
 
+// AdoptPoolPod restores a specialized pod without charging a request or
+// consuming an in-flight specialization. A late startup pass must leave
+// live request counts and taps intact if the address is already in use.
+func (fsc *FunctionServiceCache) AdoptPoolPod(svc FuncSvc, retain int) {
+	c := fsc.connFunctionCache
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	key := crd.CacheKeyUGFromMeta(svc.Function)
+	group := c.cache[key]
+	if group == nil {
+		group = NewFuncSvcGroup()
+		c.cache[key] = group
+	}
+	if group.svcs[svc.Address] != nil {
+		return
+	}
+	group.svcRetain = max(group.svcRetain, retain)
+	group.svcs[svc.Address] = &funcSvcInfo{val: &svc, cpuLimit: svc.CPULimit}
+	// Taps mutate the cached Atime. Keep the pod index snapshot independent.
+	fsc.PodToFsvc.Store(svc.Name, new(svc))
+}
+
 // AddFunc publishes a specialized pod and settles the caller's reservation.
 func (fsc *FunctionServiceCache) AddFunc(ctx context.Context, fsvc FuncSvc, requestsPerPod, svcsRetain int) {
 	fsc.addFunc(ctx, fsvc, requestsPerPod, svcsRetain, true)
