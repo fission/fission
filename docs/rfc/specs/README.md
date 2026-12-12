@@ -17,6 +17,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
+| `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
 
 ## Deployment scale-down
 
@@ -37,6 +38,15 @@ R3 requires a fresh age check under the same lock as deletion.
 The model abstracts router taps as timestamp updates.
 It excludes traffic that the executor has yet to observe, retention policy and Kubernetes cleanup.
 Run `go test -race -run TestPoolReap ./pkg/executor/fscache` to exercise these checks.
+
+## Pool waiters
+
+Only a pending specialization can deliver a pod to a queued caller.
+W1 checks that a nonempty queue has a provider.
+W2 bounds the sum of pending and published pods.
+Each of two pods can serve two requests.
+The model treats awakened callers as new arrivals and excludes cancellation during delivery, which `poolhandoff` checks separately.
+Run `go test -race -run TestW1HasProvider ./pkg/executor/fscache` for the Go checks.
 
 ## Pool handoff
 
@@ -107,6 +117,8 @@ are **expected to fail** — each documents why a guard exists:
 - `poolreap-busy.cfg` omits the active request check and violates `R1NoBusyEviction`.
 - `poolreap-reuse.cfg` omits the identity check and violates `R2SamePod`.
 - `poolreap-split.cfg` allows a timestamp refresh after validation and violates `R3IdleAtEviction`.
+- `poolwait-hot.cfg` counts CPU-limited pods as providers and violates `W1HasProvider`.
+- `poolwait-stranded.cfg` leaves callers queued after a failure and violates `W1HasProvider`.
 - `poolhandoff-extra.cfg` allows one extra send and violates `P1PodCapacity`.
 - `poolhandoff-block.cfg` allows cancellation to strand a sender and violates `P2CancelableSend`.
 - `slicehandoff-detached.cfg` unlocks the shard before locking the entry and violates `H1PublishedSliceReachable`.

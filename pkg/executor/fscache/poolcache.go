@@ -111,10 +111,8 @@ func (c *PoolCache) getSvcValue(ctx context.Context, function crd.CacheKeyUG, re
 		return nil, nil, ferror.MakeError(ferror.ErrorNotFound,
 			fmt.Sprintf("function Name '%s' not found", function))
 	}
-	totalActiveRequests := 0
 	// check if any specialized pod is available
 	for addr := range funcSvcGroup.svcs {
-		totalActiveRequests += funcSvcGroup.svcs[addr].activeRequests
 		if funcSvcGroup.svcs[addr].activeRequests < requestsPerPod &&
 			funcSvcGroup.svcs[addr].currentCPUUsage.Cmp(funcSvcGroup.svcs[addr].cpuLimit) < 1 {
 			// mark active
@@ -127,16 +125,18 @@ func (c *PoolCache) getSvcValue(ctx context.Context, function crd.CacheKeyUG, re
 			return new(*svc), nil, nil
 		}
 	}
-	concurrencyUsed := len(funcSvcGroup.svcs) + (funcSvcGroup.svcWaiting - funcSvcGroup.queue.Len())
+	queued := funcSvcGroup.queue.Len()
+	pending := funcSvcGroup.svcWaiting - queued
+	concurrencyUsed := len(funcSvcGroup.svcs) + pending
 	// if concurrency is available then be aggressive and use it as we are not sure if specialization will complete for other requests
 	if concurrency > 0 && concurrencyUsed < concurrency {
 		funcSvcGroup.svcWaiting++
 		return nil, nil, ferror.MakeError(ferror.ErrorNotFound, fmt.Sprintf("function '%s' not found", function))
 	}
-	// if no concurrency is available then check if there is any virtual capacity in the existing pods to serve the request in future
-	// if specialization doesnt complete within request then request will be timeout
-	capacity := (concurrencyUsed * requestsPerPod) - (totalActiveRequests + funcSvcGroup.svcWaiting)
-	if capacity > 0 {
+	// Only SetSvcValue can deliver to a waiter. Each pending pod
+	// reserves its first slot for the caller that started it. Spare
+	// slots on CPU-limited pods cannot satisfy this queue.
+	if pending*(requestsPerPod-1) > queued {
 		funcSvcGroup.svcWaiting++
 		svcWait := &svcWait{
 			svcChannel: make(chan *FuncSvc),
@@ -157,27 +157,47 @@ func (c *PoolCache) getSvcValue(ctx context.Context, function crd.CacheKeyUG, re
 
 // GetSvcValue returns a function service with status in Active else return error
 func (c *PoolCache) GetSvcValue(ctx context.Context, function crd.CacheKeyUG, requestsPerPod int, concurrency int) (*FuncSvc, error) {
-	value, svcWaitValue, err := c.getSvcValue(ctx, function, requestsPerPod, concurrency)
-	if svcWaitValue != nil {
+	for {
+		value, waiter, err := c.getSvcValue(ctx, function, requestsPerPod, concurrency)
+		if waiter == nil {
+			return value, err
+		}
 		select {
 		case <-ctx.Done():
 			// The setter may already have popped this waiter. Only the
 			// operation that removes it owns the waiting count.
 			c.lock.Lock()
-			if grp := c.cache[function]; grp != nil && grp.queue.remove(svcWaitValue.position) {
+			if grp := c.cache[function]; grp != nil && grp.queue.remove(waiter.position) {
 				grp.svcWaiting--
 			}
 			c.lock.Unlock()
 			return nil, ctx.Err()
-		case funcSvc, ok := <-svcWaitValue.svcChannel:
-			if !ok {
-				// Expired can close the channel concurrently with ctx.Done.
-				return nil, ctx.Err()
+		case svc, ok := <-waiter.svcChannel:
+			if ok {
+				return svc, nil
 			}
-			return funcSvc, nil
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			// The final specialization ended without a slot for us.
+			// Re-enter admission so a retry still respects concurrency.
 		}
 	}
-	return value, err
+}
+
+// wakeStranded runs with the pool lock held. When the last specialization
+// finishes, no sender remains for any callers left in the queue. Closing
+// their channels lets them compete for a new reservation without holding
+// the lock or granting extra capacity.
+func (grp *funcSvcGroup) wakeStranded() {
+	if grp.svcWaiting != grp.queue.Len() {
+		return
+	}
+	for grp.svcWaiting > 0 {
+		waiter := grp.queue.Pop()
+		grp.svcWaiting--
+		close(waiter.svcChannel)
+	}
 }
 
 // ReserveCapacity atomically checks the function's concurrency cap against
@@ -365,6 +385,7 @@ func (c *PoolCache) SetSvcValue(ctx context.Context, function crd.CacheKeyUG, ad
 			case <-waiter.ctx.Done():
 			}
 		}
+		grp.wakeStranded()
 	}
 	if c.logger.V(1).Enabled() {
 		otelUtils.LoggerWithTraceID(ctx, c.logger).V(1).Info("SetSvcValue",
@@ -470,10 +491,7 @@ func (c *PoolCache) MarkSpecializationFailure(function crd.CacheKeyUG) {
 	if grp, ok := c.cache[function]; ok {
 		if grp.svcWaiting > grp.queue.Len() {
 			grp.svcWaiting--
-			if grp.svcWaiting == grp.queue.Len() {
-				expiredRequests := grp.queue.Expired()
-				grp.svcWaiting = grp.svcWaiting - expiredRequests
-			}
+			grp.wakeStranded()
 		}
 	}
 }

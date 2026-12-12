@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: The Fission Authors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package fscache
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/resource"
+
+	"github.com/fission/fission/pkg/crd"
+	ferror "github.com/fission/fission/pkg/error"
+)
+
+func TestW1HasProvider(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"cpu limited", "two failures", "failure then success", "success then failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				c := NewPoolCache(logr.Discard())
+				key := crd.CacheKeyUG{UID: "fn"}
+				for range 2 {
+					require.NoError(t, c.ReserveCapacity(key, 2, 0))
+				}
+				complete := func(address string) {
+					c.SetSvcValue(t.Context(), key, address, &FuncSvc{Address: address}, resource.MustParse("1"), 2, 0)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				outcomes := make(chan error, 2)
+				request := func() {
+					_, err := c.GetSvcValue(ctx, key, 2, 2)
+					outcomes <- err
+				}
+				if scenario == "cpu limited" {
+					for _, address := range []string{"a", "b"} {
+						complete(address)
+						c.SetCPUUtilization(key, address, resource.MustParse("2"))
+					}
+					go request()
+					synctest.Wait()
+					require.Len(t, outcomes, 1, "no specialization can serve this waiter")
+					require.True(t, ferror.IsTooManyRequests(<-outcomes))
+					return
+				}
+				go request()
+				go request()
+				synctest.Wait()
+				require.Empty(t, outcomes)
+				if scenario == "success then failure" {
+					complete("a")
+				} else {
+					c.MarkSpecializationFailure(key)
+				}
+				if scenario == "failure then success" {
+					complete("b")
+				} else {
+					c.MarkSpecializationFailure(key)
+				}
+				synctest.Wait()
+				require.Len(t, outcomes, 2, "a caller is still parked after the last completion")
+				retries := 0
+				for range 2 {
+					if err := <-outcomes; err != nil {
+						require.True(t, IsNotFoundError(err), "retry must own a cold-start reservation: %v", err)
+						retries++
+					}
+				}
+				expected := 1
+				if scenario == "two failures" {
+					expected = 2
+				}
+				require.Equal(t, expected, retries)
+				require.True(t, ferror.IsTooManyRequests(c.ReserveCapacity(key, 2, 0)), "W2: reservations must stay within the cap")
+			})
+		})
+	}
+}
