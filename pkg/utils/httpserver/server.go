@@ -61,13 +61,17 @@ type ServerOptions struct {
 	// Listener is an optional pre-bound listener the server serves on. The
 	// server takes ownership and closes it on shutdown.
 	Listener net.Listener
+	// Optional keeps a diagnostics listener failure local to that server.
+	// By default a failed listener returns an error to the service group.
+	Optional bool
 	// Handler is the HTTP handler to serve.
 	Handler http.Handler
 }
 
 // Serve runs an HTTP server until ctx is cancelled, then drains in-flight
 // requests (bounded by GRACEFUL_SHUTDOWN_TIMEOUT, default 30s) before
-// returning.
+// returning. Use the context from errgroup.WithContext so a listener
+// failure interrupts the service and starts the drain.
 func Serve(ctx context.Context, log logr.Logger, mgr *errgroup.Group, opts ServerOptions) {
 	addr := opts.Addr
 	if opts.Listener == nil && !strings.Contains(addr, ":") {
@@ -102,6 +106,9 @@ func Serve(ctx context.Context, log logr.Logger, mgr *errgroup.Group, opts Serve
 		}
 		if err != nil && err != http.ErrServerClosed {
 			l.Error(err, "server error")
+			if !opts.Optional {
+				return fmt.Errorf("%s listener %s: %w", opts.Name, displayAddr, err)
+			}
 		}
 		return nil
 	})

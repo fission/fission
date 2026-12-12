@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -222,4 +223,37 @@ func TestServeInjectedListener(t *testing.T) {
 	assert.Equal(t, "pong", body)
 	cancel()
 	_ = mgr.Wait()
+}
+
+// The service owner must wake when the listener fails, even when Serve
+// itself runs inline and blocks until cancellation.
+func TestServeListenerFailure(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		optional bool
+	}{
+		{name: "api"},
+		{name: "diagnostics", optional: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				mgr, service := errgroup.WithContext(ctx)
+				go Serve(service, logr.Discard(), mgr, ServerOptions{Name: tc.name, Addr: "65536", Optional: tc.optional})
+				synctest.Wait()
+				if tc.optional {
+					assert.NoError(t, service.Err())
+					cancel()
+					assert.NoError(t, mgr.Wait())
+					return
+				}
+				assert.ErrorIs(t, service.Err(), context.Canceled)
+				cancel()
+				assert.ErrorContains(t, mgr.Wait(), "65536")
+			})
+		})
+	}
 }

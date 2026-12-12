@@ -7,6 +7,9 @@ on:
     paths:
       - 'docs/rfc/specs/**'
       - 'cmd/fission-bundle/main.go'
+      - 'cmd/builder/main.go'
+      - 'cmd/fetcher/main.go'
+      - 'pkg/utils/httpserver/server.go'
       - 'charts/fission-all/templates/_certs.tpl'
       - 'charts/fission-all/templates/webhook-server/**'
       - 'charts/fission-all/values.yaml'
@@ -33,6 +36,9 @@ on:
     paths:
       - 'docs/rfc/specs/**'
       - 'cmd/fission-bundle/main.go'
+      - 'cmd/builder/main.go'
+      - 'cmd/fetcher/main.go'
+      - 'pkg/utils/httpserver/server.go'
       - 'charts/fission-all/templates/_certs.tpl'
       - 'charts/fission-all/templates/webhook-server/**'
       - 'charts/fission-all/values.yaml'
