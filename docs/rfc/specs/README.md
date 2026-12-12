@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `triggerowner.tla` | HTTPTrigger replacement and stale reconciliation | RFC-0013 |
 | `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
 | `aliasowner.tla` | Alias resolution across Function replacement | RFC-0025 |
 | `toolqueue.tla` | MCP Function and alias event ordering | RFC-0025 |
@@ -147,6 +148,18 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Replacing an HTTPTrigger
+
+`triggerowner` starts with route A.
+Trigger B reuses the namespace, name and generation of A.
+The model interleaves one stale reconciliation with replacement and a late delete by UID.
+A stale read before replacement must fail its final ownership check.
+A stale read after replacement must fail cache verification.
+Only B may remain in the table and its reverse indexes after replacement.
+The model assumes a current cache on verification and excludes name-only deletes, unresolved routes and mux publication.
+`TestTriggerReplacementWithoutDelete` checks cleanup and delayed writes.
+`TestIncrementalTriggerReplacement` checks both paths on the rebuilt mux.
 
 ## Refreshing alias handlers
 
@@ -574,6 +587,11 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `triggerowner-detect.cfg` ignores a replacement with the same generation and violates `Current`.
+- `triggerowner-retire.cfg` retains both routes and violates `Current`.
+- `triggerowner-index.cfg` leaves a stale reverse index and violates `Indexed`.
+- `triggerowner-verify.cfg` trusts a stale list and violates `Current`.
+- `triggerowner-guard.cfg` commits a stale read across replacement and violates `Current`.
 - `aliasrefresh-cascade.cfg` omits the internal alias update on a Function event and violates `StickyCurrent`.
 - `aliasrefresh-sticky.cfg` ignores the live generation and violates `StickyCurrent`.
 - `aliasrefresh-internal.cfg` ignores alias replacement on the internal listener and violates `SplitCurrent`.

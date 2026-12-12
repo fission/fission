@@ -212,6 +212,7 @@ func (r ApplyResult) String() string {
 type Table struct {
 	mu       sync.Mutex
 	public   map[types.UID]*RouteSpec
+	byName   map[types.NamespacedName]types.UID
 	internal map[InternalKey]*InternalSpec
 	// fnIndex maps a function to the triggers (by UID) whose routes resolve
 	// through it, so a function event can re-apply exactly the affected
@@ -241,6 +242,7 @@ type Table struct {
 func New() *Table {
 	return &Table{
 		public:          make(map[types.UID]*RouteSpec),
+		byName:          make(map[types.NamespacedName]types.UID),
 		internal:        make(map[InternalKey]*InternalSpec),
 		fnIndex:         newBiIndex[types.UID](),
 		aliasIndex:      newBiIndex[types.UID](),
@@ -260,8 +262,36 @@ func (t *Table) ApplyTrigger(spec *RouteSpec, build func() http.Handler) ApplyRe
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	t.clearUnresolvedLocked(types.NamespacedName{Namespace: spec.Namespace, Name: spec.Name})
+	return t.applyTriggerLocked(spec, build)
+}
 
+// TriggerOwner returns the UID that currently owns a route for key.
+func (t *Table) TriggerOwner(key types.NamespacedName) types.UID {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.byName[key]
+}
+
+// ApplyTriggerIfOwner prevents a slow resolve from reinstalling an old
+// trigger after another reconciliation replaced it.
+func (t *Table) ApplyTriggerIfOwner(spec *RouteSpec, observed types.UID, build func() http.Handler) (ApplyResult, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	owner := t.byName[types.NamespacedName{Namespace: spec.Namespace, Name: spec.Name}]
+	if owner != observed && owner != spec.TriggerUID {
+		return NoChange, false
+	}
+	return t.applyTriggerLocked(spec, build), true
+}
+
+func (t *Table) applyTriggerLocked(spec *RouteSpec, build func() http.Handler) ApplyResult {
+	key := types.NamespacedName{Namespace: spec.Namespace, Name: spec.Name}
+	if previous, exists := t.byName[key]; exists && previous != spec.TriggerUID {
+		t.dropTriggerLocked(key)
+	} else {
+		t.clearUnresolvedLocked(key)
+	}
+	t.byName[key] = spec.TriggerUID
 	old, ok := t.public[spec.TriggerUID]
 	if !ok {
 		spec.Handler = NewHandlerRef(build())
@@ -305,32 +335,45 @@ func (t *Table) DeleteTrigger(uid types.UID) ApplyResult {
 	if !ok {
 		return NoChange
 	}
-	t.clearUnresolvedLocked(types.NamespacedName{Namespace: spec.Namespace, Name: spec.Name})
+	return t.dropTriggerLocked(types.NamespacedName{Namespace: spec.Namespace, Name: spec.Name})
+}
+
+// DeleteTriggerByName handles a delete event after the UID is gone.
+func (t *Table) DeleteTriggerByName(key types.NamespacedName) ApplyResult {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.dropTriggerLocked(key)
+}
+
+// RejectTrigger removes the observed route and records any dependencies
+// that could make it resolvable. A newer owner keeps its indexes intact.
+func (t *Table) RejectTrigger(key types.NamespacedName, observed types.UID, fns, aliases []types.NamespacedName) (ApplyResult, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.byName[key] != observed {
+		return NoChange, false
+	}
+	res := t.dropTriggerLocked(key)
+	if len(fns) > 0 {
+		t.unresolved.reindex(key, fns)
+	}
+	if len(aliases) > 0 {
+		t.unresolvedAlias.reindex(key, aliases)
+	}
+	return res, true
+}
+
+func (t *Table) dropTriggerLocked(key types.NamespacedName) ApplyResult {
+	t.clearUnresolvedLocked(key)
+	uid, ok := t.byName[key]
+	if !ok {
+		return NoChange
+	}
+	delete(t.byName, key)
 	delete(t.public, uid)
 	t.fnIndex.dropTrigger(uid)
 	t.aliasIndex.dropTrigger(uid)
 	return ShapeChanged
-}
-
-// DeleteTriggerByName removes the route of the trigger with the given
-// namespace/name — the form a delete event arrives in (the object, and with
-// it the UID, is already gone). Linear over the table; deletes are rare,
-// human-driven events. Removes every matching UID (a missed delete event
-// followed by a recreate can briefly leave two UIDs for one name).
-func (t *Table) DeleteTriggerByName(key types.NamespacedName) ApplyResult {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.clearUnresolvedLocked(key)
-	res := NoChange
-	for uid, spec := range t.public {
-		if spec.Namespace == key.Namespace && spec.Name == key.Name {
-			delete(t.public, uid)
-			t.fnIndex.dropTrigger(uid)
-			t.aliasIndex.dropTrigger(uid)
-			res = ShapeChanged
-		}
-	}
-	return res
 }
 
 // ApplyFunction reconciles one internal-listener route, keyed by an

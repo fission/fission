@@ -182,9 +182,9 @@ func TestApplyTriggerDecisionTable(t *testing.T) {
 		assert.Empty(t, tbl.Snapshot())
 	})
 
-	t.Run("delete by name removes every matching UID and cleans the index", func(t *testing.T) {
+	t.Run("delete by name removes the replacement and cleans the index", func(t *testing.T) {
 		tbl := New()
-		// Two UIDs for one name: the recreate-with-missed-delete case.
+		// The second UID replaces the first before the delete event.
 		tbl.ApplyTrigger(spec("u1", 1, map[string]int64{"fn": 1}, nil),
 			func() http.Handler { return tagHandler("v1") })
 		stale := spec("u2", 1, map[string]int64{"fn": 1}, nil)
@@ -454,4 +454,32 @@ func TestOwnedFunctionKeepsNewSuffix(t *testing.T) {
 	assert.Equal(t, NoChange, tbl.ApplyOwnedFunction(key, "second", 1, build))
 	require.Equal(t, ShapeChanged, tbl.DeleteFunctionRoutes(key.NamespacedName))
 	assert.Equal(t, []InternalKey{other}, tbl.InternalKeys())
+}
+
+func TestTriggerReplacementWithoutDelete(t *testing.T) {
+	t.Parallel()
+	tbl := New()
+	old := spec("old", 1, map[string]int64{"first": 1}, nil)
+	old.AliasGens = map[string]int64{"old-alias": 1}
+	next := spec("next", 1, map[string]int64{"second": 1}, nil)
+	next.Name = old.Name
+	next.ExactPath = "/new"
+	next.AliasGens = map[string]int64{"new-alias": 1}
+	tbl.ApplyTrigger(old, func() http.Handler { return tagHandler("old") })
+	require.Equal(t, ShapeChanged, tbl.ApplyTrigger(next, func() http.Handler { return tagHandler("current") }))
+	key := types.NamespacedName{Namespace: old.Namespace, Name: old.Name}
+	assert.Equal(t, map[types.UID]types.NamespacedName{next.TriggerUID: key}, tbl.PublicTriggers())
+	assert.Empty(t, tbl.TriggersForFunction(types.NamespacedName{Namespace: old.Namespace, Name: "first"}))
+	assert.Empty(t, tbl.TriggersForAlias(old.Namespace, "old-alias"))
+	assert.Equal(t, []types.NamespacedName{key}, tbl.TriggersForAlias(old.Namespace, "new-alias"))
+	// A stale reconcile can finish with a resolved or an unresolved target.
+	_, applied := tbl.ApplyTriggerIfOwner(old, old.TriggerUID, mustNotBuild(t))
+	assert.False(t, applied)
+	missing := types.NamespacedName{Namespace: old.Namespace, Name: "missing"}
+	_, removed := tbl.RejectTrigger(key, old.TriggerUID, []types.NamespacedName{missing}, nil)
+	assert.False(t, removed)
+	assert.Empty(t, tbl.TriggersForFunction(missing))
+	assert.Equal(t, NoChange, tbl.DeleteTrigger(old.TriggerUID))
+	require.Len(t, tbl.Snapshot(), 1)
+	assert.Equal(t, "current", serve(t, tbl.Snapshot()[0].Handler))
 }

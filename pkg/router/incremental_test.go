@@ -712,3 +712,32 @@ func TestIncrementalMaterializeFailureRetries(t *testing.T) {
 	require.NoError(t, err)
 	requireCondition(t, got, fv1.HTTPTriggerConditionRouteAdmitted, metav1.ConditionTrue, fv1.HTTPTriggerReasonRouteAdmitted)
 }
+
+func TestIncrementalTriggerReplacement(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fn := incrFn("fn", "default", 1)
+	old := incrTrigger("t", "default", 1, "/old", "fn")
+	ts, cl := newIncrementalTS(t, fn, old)
+	_, err := ts.resync(ctx, true)
+	require.NoError(t, err)
+	require.NoError(t, cl.Delete(ctx, old))
+	next := incrTrigger("t", "default", 1, "/new", "fn")
+	next.UID = "replacement"
+	next.ResourceVersion = ""
+	require.NoError(t, cl.Create(ctx, next))
+	result, err := ts.applyTriggerIncremental(ctx, next)
+	require.NoError(t, err)
+	require.Equal(t, routetable.ShapeChanged, result)
+	// Simulate a resync LIST captured before the event.
+	result, err = ts.applyTriggerIncremental(ctx, old)
+	require.NoError(t, err)
+	assert.Equal(t, routetable.NoChange, result)
+	ts.materialize(ctx)
+	public, _ := muxes(ts)
+	assert.False(t, muxMatches(public, http.MethodGet, "/old"))
+	assert.True(t, muxMatches(public, http.MethodGet, "/new"))
+	drift, err := ts.resync(ctx, false)
+	require.NoError(t, err)
+	assert.Zero(t, drift)
+}
