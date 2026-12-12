@@ -60,17 +60,10 @@ type (
 		connFunctionCache *PoolCache // function-key -> funcSvc : map[string]*funcSvc
 		PodToFsvc         sync.Map   // pod-name -> funcSvc: map[string]*FuncSvc
 		WebsocketFsvc     sync.Map   // funcSvc-name -> bool: map[string]bool
-		// lock serializes the composite read/modify operations that the
-		// removed single-goroutine actor used to mutually exclude: the
-		// _touchByAddress Atime write against the ListOld/Log
-		// scans. The per-key stores (byFunction/byAddress/byFunctionUG and
-		// connFunctionCache) are independently synchronized.
-		//
-		// Boundary note: GetByFunction/GetLiveByFunctionUID
-		// also refresh fsvc.Atime, but WITHOUT this lock. That race predates
-		// the actor's removal (the actor never covered those paths either) and
-		// is intentionally left out of scope here; a new Atime writer that
-		// needs to be serialized against the scans must take this lock.
+		// lock protects the three deployment indexes as a unit and any
+		// access to the mutable timestamps of the services they contain.
+		// PoolCache has its own lock. Never hold this lock while waiting
+		// for a pool reservation or calling Kubernetes.
 		lock sync.Mutex
 	}
 )
@@ -131,6 +124,9 @@ func (fsc *FunctionServiceCache) DumpDebugInfo(ctx context.Context) error {
 // an RV-keyed lookup would miss the entry Add()/DeleteEntry() operate on,
 // splitting one function's cache entry across RV churn.
 func (fsc *FunctionServiceCache) GetByFunction(m *metav1.ObjectMeta) (*FuncSvc, error) {
+	fsc.lock.Lock()
+	defer fsc.lock.Unlock()
+
 	key := crd.CacheKeyUGFromMeta(m)
 
 	fsvc, err := fsc.byFunction.Get(key)
@@ -173,6 +169,9 @@ func (fsc *FunctionServiceCache) GetFuncSvc(ctx context.Context, m *metav1.Objec
 // Entries' Atime is not refreshed — this is an administrative enumeration,
 // not a request-path hit.
 func (fsc *FunctionServiceCache) ListByFunctionUID(uid types.UID) []*FuncSvc {
+	fsc.lock.Lock()
+	defer fsc.lock.Unlock()
+
 	index := fsc.byFunctionUG.Copy()
 	fsvcs := make([]*FuncSvc, 0, 1)
 	for key := range index {
@@ -181,7 +180,6 @@ func (fsc *FunctionServiceCache) ListByFunctionUID(uid types.UID) []*FuncSvc {
 		}
 		fsvc, err := fsc.byFunction.Get(key)
 		if err != nil {
-			// Transient TOCTOU gap with a concurrent delete; skip.
 			continue
 		}
 		fsvcCopy := *fsvc
@@ -201,6 +199,9 @@ func (fsc *FunctionServiceCache) ListByFunctionUID(uid types.UID) []*FuncSvc {
 // Atime is not refreshed — administrative enumeration, not a request-path
 // hit.
 func (fsc *FunctionServiceCache) ListByFunctionVersion(namespace, versionName string) []*FuncSvc {
+	fsc.lock.Lock()
+	defer fsc.lock.Unlock()
+
 	index := fsc.byFunctionUG.Copy()
 	fsvcs := make([]*FuncSvc, 0, 1)
 	for key, m := range index {
@@ -209,7 +210,6 @@ func (fsc *FunctionServiceCache) ListByFunctionVersion(namespace, versionName st
 		}
 		fsvc, err := fsc.byFunction.Get(key)
 		if err != nil {
-			// Transient TOCTOU gap with a concurrent delete; skip.
 			continue
 		}
 		fsvcCopy := *fsvc
@@ -226,6 +226,9 @@ func (fsc *FunctionServiceCache) ListByFunctionVersion(namespace, versionName st
 // last. If live entries exist at several Generations (spec updated, then
 // re-specialized), the newest Generation wins.
 func (fsc *FunctionServiceCache) GetLiveByFunctionUID(uid types.UID) (*FuncSvc, error) {
+	fsc.lock.Lock()
+	defer fsc.lock.Unlock()
+
 	index := fsc.byFunctionUG.Copy()
 	var liveKey *crd.CacheKeyUG
 	for key, m := range index {
@@ -282,13 +285,13 @@ func (fsc *FunctionServiceCache) MarkSpecializationFailure(key crd.CacheKeyUG) {
 
 // Add adds a function service to cache if it does not exist already.
 func (fsc *FunctionServiceCache) Add(fsvc FuncSvc) (*FuncSvc, error) {
+	fsc.lock.Lock()
+	defer fsc.lock.Unlock()
+
 	existing, err := fsc.byFunction.Set(crd.CacheKeyUGFromMeta(fsvc.Function), &fsvc)
 	if err != nil {
 		if IsNameExistError(err) {
-			err2 := fsc.TouchByAddress(existing.Address)
-			if err2 != nil {
-				return nil, err2
-			}
+			existing.Atime = time.Now()
 			fCopy := *existing
 			return &fCopy, nil
 		}
@@ -355,6 +358,9 @@ func (fsc *FunctionServiceCache) _touchByAddress(address string) error {
 // bare-UID delete destroyed the survivors' only index entry, so e.g. a
 // still-live minScale-0 Deployment was never idle-reaped again.
 func (fsc *FunctionServiceCache) DeleteEntry(fsvc *FuncSvc) {
+	fsc.lock.Lock()
+	defer fsc.lock.Unlock()
+
 	fsc.byFunction.Delete(crd.CacheKeyUGFromMeta(fsvc.Function))
 	fsc.byAddress.Delete(fsvc.Address)
 	fsc.byFunctionUG.Delete(crd.CacheKeyUGFromMeta(fsvc.Function))
@@ -417,18 +423,25 @@ func (fsc *FunctionServiceCache) ListOld(age time.Duration) ([]*FuncSvc, error) 
 	for key := range fscs {
 		fsvc, err := fsc.byFunction.Get(key)
 		if err != nil {
-			// A byFunctionUG entry without a byFunction entry is a transient
-			// TOCTOU gap (concurrent delete). Skip it and return what we have;
-			// the previous actor implementation aborted the whole service loop
-			// here, which silently wedged every future cache request.
+			// A dangling secondary index must not hide other idle entries.
 			fsc.logger.Error(err, "error while getting service")
-			return funcObjects, nil
+			continue
 		}
 		if time.Since(fsvc.Atime) > age {
-			funcObjects = append(funcObjects, fsvc)
+			funcObjects = append(funcObjects, new(*fsvc))
 		}
 	}
 	return funcObjects, nil
+}
+
+// StillIdle rechecks a deployment snapshot without refreshing its access
+// time. A replacement under the same function key invalidates the scan.
+func (fsc *FunctionServiceCache) StillIdle(candidate *FuncSvc, threshold time.Duration) bool {
+	fsc.lock.Lock()
+	defer fsc.lock.Unlock()
+	current, err := fsc.byFunction.Get(crd.CacheKeyUGFromMeta(candidate.Function))
+	return err == nil && current.Ctime.Equal(candidate.Ctime) && current.Address == candidate.Address &&
+		time.Since(current.Atime) >= threshold
 }
 
 // ListOldForPool returns a list of aged function services in cache for

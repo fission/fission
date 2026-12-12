@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -231,33 +233,18 @@ func TestFunctionServiceCacheConcurrentTouchAndList(t *testing.T) {
 	wg.Wait()
 }
 
-// TestListOldPartialReturnOnDanglingIndex locks the one deliberate behavior
-// change in the actor->lock refactor: a byFunctionUG entry with no matching
-// byFunction entry (a TOCTOU gap under concurrent delete) must make ListOld
-// log and return the entries it did resolve — not hang. The old actor `return`ed
-// out of its service() loop on this byFunction.Get miss, never sent a response,
-// and permanently wedged every later cache request.
-func TestListOldPartialReturnOnDanglingIndex(t *testing.T) {
-	fsc := MakeFunctionServiceCache(loggerfactory.GetLogger())
-	require.NotNil(t, fsc)
-
-	// In-package access lets us forge the dangling secondary-index state the
-	// concurrent-delete race would otherwise produce: present in byFunctionUG,
-	// absent in byFunction.
-	fsc.byFunctionUG.Upsert(crd.CacheKeyUG{UID: "ghost-uid"}, metav1.ObjectMeta{Name: "ghost", UID: types.UID("ghost-uid")})
-
-	done := make(chan struct{})
-	go func() {
-		vals, err := fsc.ListOld(0)
+// A dangling secondary index must not truncate the idle scan.
+func TestListOldSkipsDanglingIndex(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fc, live, version := versionedPairFixture(t)
+		fc.byFunctionUG.Upsert(crd.CacheKeyUG{UID: "ghost"}, metav1.ObjectMeta{UID: "ghost"})
+		synctest.Sleep(time.Minute)
+		got, err := fc.ListOld(0)
 		require.NoError(t, err)
-		require.Empty(t, vals)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("ListOld hung on a dangling byFunctionUG entry (the actor-wedge regression)")
-	}
+		require.Len(t, got, 2)
+		assert.ElementsMatch(t, []string{live.Address, version.Address}, []string{got[0].Address, got[1].Address})
+	})
 }
 
 // TestGetByFunctionStatusOnlyResourceVersionBump locks the #3596
@@ -470,4 +457,26 @@ func TestDeleteEntryScopedToOwnGeneration(t *testing.T) {
 		require.Error(t, err, "with only versioned entries cached there is no live entry to return")
 		require.True(t, IsNotFoundError(err))
 	})
+}
+
+func TestConcurrentDeploymentCacheSnapshots(t *testing.T) {
+	t.Parallel()
+	fc, live, version := versionedPairFixture(t)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 25 {
+				_, err := fc.GetByFunction(live.Function)
+				assert.NoError(t, err)
+				_, err = fc.GetLiveByFunctionUID(live.Function.UID)
+				assert.NoError(t, err)
+				assert.Len(t, fc.ListByFunctionUID(live.Function.UID), 2)
+				assert.Len(t, fc.ListByFunctionVersion("default", "fn-v1"), 1)
+				assert.NoError(t, fc.TouchByAddress(version.Address))
+				_, err = fc.Add(live)
+				assert.NoError(t, err)
+			}
+		})
+	}
+	wg.Wait()
 }

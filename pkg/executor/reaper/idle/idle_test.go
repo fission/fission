@@ -18,6 +18,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apiv1 "k8s.io/api/core/v1"
+	k8sErrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -259,6 +260,21 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 	})
 }
 
+// Run the actual scan so each candidate has the identity and timestamp
+// that the reaper receives from the deployment cache.
+func reapListedDeployment(t *testing.T, s *ScaleDownStrategy, svc *fscache.FuncSvc) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		_, err := s.fsCache.Add(*svc)
+		require.NoError(t, err)
+		synctest.Sleep(time.Hour)
+		listed, err := s.ListIdle()
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		require.NoError(t, s.Reap(t.Context(), listed[0]))
+	})
+}
+
 func TestScaleDownStrategy_Reap(t *testing.T) {
 	t.Parallel()
 	const ns, deplName, fnName = "default", "fn-depl", "fn"
@@ -306,9 +322,55 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 		s := NewScaleDownStrategy(logr.Discard(), fv1.ExecutorTypeNewdeploy,
 			fissionfake.NewClientset(makeFn(1)), fscache.MakeFunctionServiceCache(logr.Discard()), kc, 2*time.Minute, 5*time.Second, true)
 
-		require.NoError(t, s.Reap(t.Context(), makeFsvc()))
+		reapListedDeployment(t, s, makeFsvc())
 		assert.Equal(t, int32(1), scaled, "deployment scaled to MinScale")
 	})
+
+	for _, name := range []string{"S1StillIdle", "S2SameDeployment", "S3NoLostUpdate", "recreated function", "scale conflict"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			svc := makeFsvc()
+			svc.Address = "service:8888"
+			svc.KubernetesObjects[0].UID = "original"
+			depl := deployWithReplicas(3)
+			depl.UID = "original"
+			depl.ResourceVersion = "17"
+			if name == "S2SameDeployment" {
+				depl.UID = "replacement"
+			}
+			kc := k8sfake.NewSimpleClientset(depl)
+			fc := fscache.MakeFunctionServiceCache(logr.Discard())
+			if name == "S1StillIdle" {
+				kc.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, depl, fc.TouchByAddress(svc.Address)
+				})
+			}
+			fn := makeFn(1)
+			if name == "recreated function" {
+				fn.UID = "replacement"
+			}
+			attempts := 0
+			var scale *autoscalingv1.Scale
+			kc.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				require.Equal(t, "scale", action.GetSubresource())
+				scale = action.(k8stesting.UpdateAction).GetObject().(*autoscalingv1.Scale)
+				attempts++
+				if name == "scale conflict" {
+					return true, nil, k8sErrs.NewConflict(action.GetResource().GroupResource(), deplName, assert.AnError)
+				}
+				return true, scale, nil
+			})
+			s := NewScaleDownStrategy(logr.Discard(), fv1.ExecutorTypeNewdeploy, fissionfake.NewClientset(fn), fc, kc, 2*time.Minute, 5*time.Second, true)
+			reapListedDeployment(t, s, svc)
+			if name == "S3NoLostUpdate" || name == "scale conflict" {
+				assert.Equal(t, 1, attempts)
+				require.NotNil(t, scale)
+				assert.Equal(t, depl.ResourceVersion, scale.ResourceVersion)
+			} else {
+				assert.Nil(t, scale, "a stale candidate must not issue a scale request")
+			}
+		})
+	}
 
 	t.Run("no scale when already at or below MinScale", func(t *testing.T) {
 		kc := k8sfake.NewSimpleClientset(deployWithReplicas(1))
@@ -317,7 +379,7 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 		s := NewScaleDownStrategy(logr.Discard(), fv1.ExecutorTypeNewdeploy,
 			fissionfake.NewClientset(makeFn(1)), fscache.MakeFunctionServiceCache(logr.Discard()), kc, 2*time.Minute, 5*time.Second, true)
 
-		require.NoError(t, s.Reap(t.Context(), makeFsvc()))
+		reapListedDeployment(t, s, makeFsvc())
 		assert.Equal(t, int32(-1), scaled, "no scale issued when already at MinScale")
 	})
 
@@ -326,7 +388,7 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 		s := NewScaleDownStrategy(logr.Discard(), fv1.ExecutorTypeNewdeploy,
 			fissionfake.NewClientset(), fscache.MakeFunctionServiceCache(logr.Discard()), kc, 2*time.Minute, 5*time.Second, true)
 
-		require.NoError(t, s.Reap(t.Context(), makeFsvc()), "a deleted function is handled by the deploy manager, not the reaper")
+		reapListedDeployment(t, s, makeFsvc())
 	})
 }
 
@@ -427,14 +489,14 @@ func TestReaperMetrics(t *testing.T) {
 
 	t.Run("a real reap records one lag sample", func(t *testing.T) {
 		before := sampleCount(lag, newdeploy)
-		require.NoError(t, newScaleDown(k8sfake.NewSimpleClientset(newDeploy(3))).Reap(t.Context(), newFsvc()))
+		reapListedDeployment(t, newScaleDown(k8sfake.NewSimpleClientset(newDeploy(3))), newFsvc())
 		assert.InDelta(t, before+1, sampleCount(lag, newdeploy), 0.001, "scaling down to MinScale is a reap")
 	})
 
 	t.Run("a skip records nothing", func(t *testing.T) {
 		before := sampleCount(lag, newdeploy)
 		// Already at MinScale: nothing is released, so it is not a reap.
-		require.NoError(t, newScaleDown(k8sfake.NewSimpleClientset(newDeploy(1))).Reap(t.Context(), newFsvc()))
+		reapListedDeployment(t, newScaleDown(k8sfake.NewSimpleClientset(newDeploy(1))), newFsvc())
 		assert.InDelta(t, before, sampleCount(lag, newdeploy), 0.001, "an at-MinScale deployment must not count as reaped")
 	})
 

@@ -15,6 +15,16 @@ The specs are the design source of truth for these protocols: change the protoco
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
 | `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
+| `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
+
+## Deployment scale-down
+
+S1 checks the latest local access time before the executor sends a scale request.
+S2 checks that the deployment UID matches the scanned reference.
+S3 uses the deployment resource version from the GET to reject a conflicting update.
+The model assumes Kubernetes enforces this version and checks one replacement and one concurrent writer.
+Traffic after the final cache check can still overlap the remote scale operation.
+Run `go test -race -run TestScaleDownStrategy_Reap ./pkg/executor/reaper/idle` for the fake-client checks.
 
 ## Idle pool eviction
 
@@ -85,6 +95,9 @@ java -jar tla2tools.jar -deadlock -config aliasgc-norecheck.cfg aliasgc.tla
 
 are **expected to fail** — each documents why a guard exists:
 
+- `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
+- `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
+- `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
 - `poolreap-busy.cfg` omits the active request check and violates `R1NoBusyEviction`.
 - `poolreap-reuse.cfg` omits the identity check and violates `R2SamePod`.
 - `poolreap-split.cfg` allows a timestamp refresh after validation and violates `R3IdleAtEviction`.

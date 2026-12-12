@@ -185,10 +185,10 @@ func getDeploymentObj(kubeobjs []apiv1.ObjectReference) *apiv1.ObjectReference {
 	return nil
 }
 
-func scaleDeploymentToMinScale(ctx context.Context, logger logr.Logger, kubeClient kubernetes.Interface, namespace, name string, replicas int32) error {
+func scaleDeploymentToMinScale(ctx context.Context, logger logr.Logger, kubeClient kubernetes.Interface, namespace, name, resourceVersion string, replicas int32) error {
 	logger.Info("scaling down idle deployment", "deployment", name, "namespace", namespace, "replicas", replicas)
 	_, err := kubeClient.AppsV1().Deployments(namespace).UpdateScale(ctx, name, &autoscalingv1.Scale{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, ResourceVersion: resourceVersion},
 		Spec:       autoscalingv1.ScaleSpec{Replicas: replicas},
 	}, metav1.UpdateOptions{})
 	return err
@@ -496,6 +496,10 @@ func (s *ScaleDownStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) err
 		return err
 	}
 
+	if fn.UID != fsvc.Function.UID {
+		// A newly created function may reuse the old name.
+		return nil
+	}
 	if s.checkEnv {
 		if _, ok := s.envUIDs[fsvc.Environment.UID]; !ok {
 			s.logger.Info("function environment no longer exists", "environment", fsvc.Environment.Name, "function", fsvc.Name)
@@ -522,7 +526,17 @@ func (s *ScaleDownStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) err
 	if currentDeploy.Spec.Replicas != nil && *currentDeploy.Spec.Replicas <= minScale {
 		return nil
 	}
-	if err := scaleDeploymentToMinScale(ctx, s.logger, s.kubeClient, deployObj.Namespace, deployObj.Name, minScale); err != nil {
+	// A replacement may have appeared before the GET, or a request
+	// may have refreshed this service while the API calls were in flight.
+	if currentDeploy.UID != deployObj.UID || !s.fsCache.StillIdle(fsvc, threshold) {
+		return nil
+	}
+	// A concurrent update after the GET must win. Re-evaluate on the next
+	// tick instead of retrying an obsolete scale decision.
+	if err := scaleDeploymentToMinScale(ctx, s.logger, s.kubeClient, deployObj.Namespace, deployObj.Name, currentDeploy.ResourceVersion, minScale); err != nil {
+		if k8sErrs.IsConflict(err) {
+			return nil
+		}
 		return err
 	}
 	metrics.RecordIdleReap(ctx, s.ExecutorType(), reapLag(idleFor, threshold))
