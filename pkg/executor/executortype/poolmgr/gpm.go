@@ -1312,7 +1312,7 @@ func (gpm *GenericPoolManager) WebsocketStartEventChecker(ctx context.Context, k
 						gpm.logger.Error(nil, "could not convert item from PodToFsvc")
 						return
 					}
-					gpm.fsCache.WebsocketFsvc.Store(fsvc.Name, true)
+					gpm.fsCache.WebsocketFsvc.Store(fsvc.Name, fsvc)
 				}
 			},
 		})

@@ -85,6 +85,7 @@ for pair in \
   "endpointreplay-stale:I2SliceOwner" \
   "poolhandoff-extra:P1PodCapacity" \
   "poolhandoff-block:P2CancelableSend" \
+  "poolreap-cleanup:R2SamePod" \
   "poolreap-busy:R1NoBusyEviction" \
   "poolreap-reuse:R2SamePod" \
   "poolreap-split:R3IdleAtEviction" \

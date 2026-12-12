@@ -362,7 +362,8 @@ func (c *PoolCache) setSvcValue(ctx context.Context, function crd.CacheKeyUG, ad
 	if _, ok := c.cache[function]; !ok {
 		c.cache[function] = NewFuncSvcGroup()
 	}
-	if _, ok := c.cache[function].svcs[address]; !ok {
+	// A reassigned address must not inherit requests or CPU measurements.
+	if existing := c.cache[function].svcs[address]; existing == nil || !samePoolPod(existing.val, value) {
 		c.cache[function].svcs[address] = &funcSvcInfo{}
 	}
 	c.cache[function].svcRetain = svcsRetain
@@ -451,6 +452,31 @@ func (c *PoolCache) DeleteValue(ctx context.Context, function crd.CacheKeyUG, ad
 	return nil
 }
 
+// Poolmgr records the pod as the first Kubernetes object. Older entries
+// without an object reference can only be compared by name. Ctime differs
+// between the pod index and the copy stored by addFunc.
+func samePoolPod(a, b *FuncSvc) bool {
+	if a.Name != b.Name {
+		return false
+	}
+	if len(a.KubernetesObjects) == 0 || len(b.KubernetesObjects) == 0 {
+		return len(a.KubernetesObjects) == len(b.KubernetesObjects)
+	}
+	return a.KubernetesObjects[0].UID == b.KubernetesObjects[0].UID
+}
+
+func (c *PoolCache) deletePod(candidate *FuncSvc) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	key := crd.CacheKeyUGFromMeta(candidate.Function)
+	if group := c.cache[key]; group != nil {
+		if info := group.svcs[candidate.Address]; info != nil && samePoolPod(info.val, candidate) {
+			c.deleteLocked(key, candidate.Address)
+		}
+	}
+}
+
 // deleteIdle validates a scan candidate under the same lock as admission,
 // taps and deletion. A long request can outlive the idle threshold, and a
 // new pod can reuse the same address between the scan and this call.
@@ -468,7 +494,7 @@ func (c *PoolCache) deleteIdle(candidate *FuncSvc, minAge time.Duration) bool {
 		return false
 	}
 	current := info.val
-	if current.Name != candidate.Name || !current.Ctime.Equal(candidate.Ctime) || time.Since(current.Atime) < minAge {
+	if !samePoolPod(current, candidate) || !current.Ctime.Equal(candidate.Ctime) || time.Since(current.Atime) < minAge {
 		return false
 	}
 	c.deleteLocked(key, candidate.Address)

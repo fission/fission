@@ -59,7 +59,7 @@ type (
 		byFunctionUG      *cache.Cache[crd.CacheKeyUG, metav1.ObjectMeta]
 		connFunctionCache *PoolCache // function-key -> funcSvc : map[string]*funcSvc
 		PodToFsvc         sync.Map   // pod-name -> funcSvc: map[string]*FuncSvc
-		WebsocketFsvc     sync.Map   // funcSvc-name -> bool: map[string]bool
+		WebsocketFsvc     sync.Map   // pod-name -> *FuncSvc with an active websocket
 		// lock protects the three deployment indexes as a unit and any
 		// access to the mutable timestamps of the services they contain.
 		// PoolCache has its own lock. Never hold this lock while waiting
@@ -377,26 +377,27 @@ func (fsc *FunctionServiceCache) DeleteEntry(fsvc *FuncSvc) {
 	metrics.ObserveFunctionRunningSeconds(context.Background(), fsvc.Function.Name, fsvc.Function.Namespace, fsvc.Atime.Sub(fsvc.Ctime).Seconds())
 }
 
-// DeleteFunctionSvc deletes a function service at key composed of [function][address].
-func (fsc *FunctionServiceCache) DeleteFunctionSvc(ctx context.Context, fsvc *FuncSvc) {
-	err := fsc.connFunctionCache.DeleteValue(ctx, crd.CacheKeyUGFromMeta(fsvc.Function), fsvc.Address)
-	if err != nil {
-		fsc.logger.Error(err,
-			"error deleting function service", "function", fsvc.Function.Name,
-			"address", fsvc.Address,
-		)
-	}
+// DeleteFunctionSvc removes only the pod that triggered cleanup.
+func (fsc *FunctionServiceCache) DeleteFunctionSvc(_ context.Context, fsvc *FuncSvc) {
+	fsc.connFunctionCache.deletePod(fsvc)
 	fsc.forgetPod(fsvc)
 }
 
+// HasWebsocket checks the pod identity because Kubernetes can reuse names.
+func (fsc *FunctionServiceCache) HasWebsocket(fsvc *FuncSvc) bool {
+	value, _ := fsc.WebsocketFsvc.Load(fsvc.Name)
+	current, ok := value.(*FuncSvc)
+	return ok && samePoolPod(current, fsvc)
+}
+
 func (fsc *FunctionServiceCache) forgetPod(fsvc *FuncSvc) {
-	// PodToFsvc and WebsocketFsvc are keyed by pod name (== fsvc.Name) and were
-	// never cleaned up, leaking one entry per specialized pod as pods churn.
-	// Both poolmgr cleanup paths (idle reaper and specialized-pod cleanup) route
-	// through here, so removing them once covers both. Delete is a no-op for
-	// executors that never populate these maps.
-	fsc.PodToFsvc.Delete(fsvc.Name)
-	fsc.WebsocketFsvc.Delete(fsvc.Name)
+	// Each index can be repopulated between lookup and removal.
+	for _, index := range []*sync.Map{&fsc.PodToFsvc, &fsc.WebsocketFsvc} {
+		value, _ := index.Load(fsvc.Name)
+		if current, ok := value.(*FuncSvc); ok && samePoolPod(current, fsvc) {
+			index.CompareAndDelete(fsvc.Name, current)
+		}
+	}
 }
 
 // DeleteOld deletes aged function service entries from cache.

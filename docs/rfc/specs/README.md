@@ -126,6 +126,7 @@ are **expected to fail** — each documents why a guard exists:
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
+- `poolreap-cleanup.cfg` lets a delayed cleanup remove the replacement pod and violates `R2SamePod`.
 - `poolreap-busy.cfg` omits the active request check and violates `R1NoBusyEviction`.
 - `poolreap-reuse.cfg` omits the identity check and violates `R2SamePod`.
 - `poolreap-split.cfg` allows a timestamp refresh after validation and violates `R3IdleAtEviction`.

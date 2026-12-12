@@ -13,6 +13,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/fission/fission/pkg/crd"
@@ -100,4 +101,33 @@ func TestPoolCacheConcurrentAdmissionAndTap(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+func TestR2DelayedPodCleanup(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"pod-b", "pod-a"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fc := MakeFunctionServiceCache(logr.Discard())
+			old := FuncSvc{Name: "pod-a", Function: &metav1.ObjectMeta{UID: "fn"}, Address: "10.0.0.1:8888",
+				KubernetesObjects: []corev1.ObjectReference{{Kind: "pod", UID: "old"}}}
+			next := old
+			next.Name = name
+			next.KubernetesObjects = []corev1.ObjectReference{{Kind: "pod", UID: "new"}}
+			for _, svc := range []*FuncSvc{&old, &next} {
+				fc.PodToFsvc.Store(svc.Name, svc)
+				fc.WebsocketFsvc.Store(svc.Name, svc)
+				fc.AddFunc(t.Context(), *svc, 2, 0)
+			}
+			fc.DeleteFunctionSvc(t.Context(), &old)
+			got, err := fc.GetFuncSvc(t.Context(), next.Function, 2, 1)
+			require.NoError(t, err, "the replacement must have its own request count")
+			require.Equal(t, next.KubernetesObjects, got.KubernetesObjects)
+			cached, ok := fc.PodToFsvc.Load(next.Name)
+			require.True(t, ok)
+			assert.Same(t, &next, cached)
+			assert.True(t, fc.HasWebsocket(&next))
+			assert.False(t, fc.HasWebsocket(&old))
+		})
+	}
 }

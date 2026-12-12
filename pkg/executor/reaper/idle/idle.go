@@ -296,7 +296,7 @@ func podKeyFromFsvc(fsvc *fscache.FuncSvc) string {
 }
 
 func (s *PoolDeleteStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) error {
-	if _, ok := s.fsCache.WebsocketFsvc.Load(fsvc.Name); ok {
+	if s.fsCache.HasWebsocket(fsvc) {
 		return nil
 	}
 	// Skip provisioned pods — the provisioner (RFC-0026) is actively

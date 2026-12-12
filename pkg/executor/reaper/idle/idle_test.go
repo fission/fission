@@ -188,7 +188,7 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 	t.Run("websocket connection is skipped", func(t *testing.T) {
 		s, fc := newStrategy()
 		f := idleFsvc()
-		fc.WebsocketFsvc.Store(f.Name, true)
+		fc.WebsocketFsvc.Store(f.Name, f)
 		require.NoError(t, s.Reap(t.Context(), f))
 	})
 
