@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'pkg/router/endpointcache/**'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
       - 'hack/run-tlc.sh'
@@ -15,6 +16,7 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'pkg/router/endpointcache/**'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
       - 'hack/run-tlc.sh'
@@ -45,5 +47,5 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Model-check the RFC protocol specs (queue + workflow fold)
+      - name: Model-check the RFC protocol specs
         run: ./hack/run-tlc.sh

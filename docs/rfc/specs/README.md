@@ -1,28 +1,47 @@
 # RFC protocol specs (TLA+)
 
-Machine-checked models of the genuinely concurrent protocols in the RFC-0021…0027 feature set.
+These models check concurrent protocols in the router, state store and workflow engine.
 The specs are the design source of truth for these protocols: change the protocol → change the spec → TLC must pass before implementation follows.
 
 | Spec | Models | For |
 |------|--------|-----|
-| `queue.tla` | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack/kill | RFC-0021 `Queue`, RFC-0024 dispatcher |
+| `queue.tla` | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
 | `workflowfold.tla` | CAS-append event-log fold: racing reconcilers, crash/replan, retries, cancel, terminal stability | RFC-0021 `EventLog`, RFC-0022 engine |
 | `workflowbranch.tla` | Parallel-region protocol: concurrent branches over one CAS log, join discipline (unique, all-branches-ok), fail-fast, nothing-after-join | RFC-0022 phase 3 Parallel/Map |
 | `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
 | `quota.tla` | Keyspace quota under concurrent writers: check-then-act vs atomic reserve+commit against a `MaxKeys` budget | RFC-0023 `statesvc` scoped KV quota (invariant S3) |
 | `aliasgc.tla` | Retention-GC vs alias-create race: two-phase sweep, delete-time alias re-check | RFC-0025 versions/aliases GC (invariants V2/V3) |
+| `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
+| `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
+
+## Router endpoint cache
+
+`endpointadmission` separates snapshot selection from the atomic counter increment.
+Three readers compete for one slot on one pod in one router replica.
+A1 limits active requests and A2 checks the balance of each counter.
+A reference held by a snapshot or release must survive deletion of the last slice.
+The model treats unused counters as zero and omits garbage collection, executor fallback and cross-replica traffic.
+
+`endpointreplay` permits the store to finish its initial list before either of two Add callbacks completes.
+I1 requires delivery of both before readiness.
+I2 checks ownership after each completed callback, including updates that remove the function labels.
+The model assumes serial delivery and omits reads during an update.
+
+Run the corresponding Go regressions with `go test -race -run 'Test(A1|A2|I1|I2)' ./pkg/router/endpointcache`.
 
 ## RFC-0024 async dispatcher
 
-The dispatcher's settle matrix maps onto `queue.tla` directly: a 2xx delivery is `Ack`, a permanent 4xx is `Kill`, and a 5xx / timeout / transport error is `Nack` (which the model dead-letters once the attempt budget is spent).
+The dispatcher's settle matrix maps onto `queue.tla` directly: a 2xx delivery is `Ack` and a 5xx, timeout or transport error is `Nack` (which the model dead-letters once the attempt budget is spent).
 Its invariants A2/A3/A4 are the model's I1/I2/I3 — settled-exactly-once, current-lease-decides (the epoch guard), and honest dead-letter — so the dispatcher inherits them rather than re-proving them.
-MaxAge expiry is an immediate `Kill`, which the model already covers; the age clock itself is not simulated (it is checked in the `testing/synctest` layer instead, per the simplifications below).
+Permanent 4xx responses and MaxAge expiry use `Kill`, which is outside this model.
 
 ## Running TLC
 
 Requires Java 11+ and `tla2tools.jar` from the official release (https://github.com/tlaplus/tlaplus/releases).
 
 ```sh
+java -jar tla2tools.jar -config endpointadmission.cfg endpointadmission.tla
+java -jar tla2tools.jar -config endpointreplay.cfg endpointreplay.tla
 java -jar tla2tools.jar -deadlock -config queue.cfg queue.tla
 java -jar tla2tools.jar -deadlock -config workflowfold.cfg workflowfold.tla
 java -jar tla2tools.jar -deadlock -config eventlogsub.cfg eventlogsub.tla
@@ -42,8 +61,11 @@ java -jar tla2tools.jar -deadlock -config aliasgc-norecheck.cfg aliasgc.tla
 
 are **expected to fail** — each documents why a guard exists:
 
-- `queue-unguarded.cfg` checks the queue with `EpochGuard = FALSE` (settles keyed by message id alone, no lease-epoch check) and TLC produces the counterexample trace — a slow dispatcher's stale Kill dead-letters a message whose newer delivery already succeeded (`NoSuccessfulDeadLetter` violated).
-  This is the documented reason the Postgres driver's settle statements must be guarded on the epoch column (`... WHERE id = $1 AND epoch = $2`), not the id alone.
+- `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
+- `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
+- `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.
+- `queue-unguarded.cfg` allows a stale settle to decide the outcome during a newer delivery, violating `NoOrphanedCurrentDelivery`.
+
 - `eventlogsub-blindwrite.cfg` checks the topic subscription with `CasGuard = FALSE` (cursor commits as blind last-writer-wins Sets) and TLC finds the leadership-overlap trace — a consumer holding an older cursor view commits its smaller progress over a newer commit and regresses the cursor (`CursorMonotonic` violated).
   This is the documented reason RFC-0027's cursor writes must be KV version-CAS (`SetOptions.IfVersion`), not blind `Set`s.
 - `quota-nonatomic.cfg` checks the keyspace quota with `AtomicQuota = FALSE` (the budget check and the counter increment are separate steps) and TLC finds the check-then-act trace — two writers both observe `count < MaxKeys`, both pass the check, and both commit past the budget (`QuotaNeverExceeded` violated).
@@ -63,4 +85,4 @@ are **expected to fail** — each documents why a guard exists:
 
 ## CI
 
-Phase-1 PRs of RFC-0021/0022 add a `tlc` job (pinned tla2tools version, both green configs plus an assertion that the unguarded config fails) so the specs cannot rot silently.
+The `tlc` job checks all guarded configurations and requires each negative control to fail on its named invariant.

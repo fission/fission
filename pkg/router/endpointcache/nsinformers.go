@@ -26,6 +26,7 @@ import (
 // goroutines have drained. See start for the teardown-fence contract.
 type nsInformer struct {
 	informer cache.SharedIndexInformer
+	synced   cache.InformerSynced
 	cancel   context.CancelFunc
 	done     chan struct{}
 }
@@ -96,13 +97,14 @@ func (n *NamespaceInformers) Sync(namespaces []string) {
 			continue // already running
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		informer, done, err := n.start(ctx, ns)
+		ni, err := n.start(ctx, ns)
 		if err != nil {
 			cancel()
 			n.logger.Error(err, "failed to start endpointslice informer", "namespace", ns)
 			continue
 		}
-		n.informers[ns] = &nsInformer{informer: informer, cancel: cancel, done: done}
+		ni.cancel = cancel
+		n.informers[ns] = ni
 		n.informerCount.Add(1)
 		n.logger.Info("started endpointslice informer for namespace", "namespace", ns)
 	}
@@ -110,10 +112,10 @@ func (n *NamespaceInformers) Sync(namespaces []string) {
 
 // start builds and runs a single-namespace EndpointSlice informer that feeds
 // slice add/update/delete events into the shared Index. The informer runs in a
-// background goroutine via factory.Start; cancelling ctx stops it. Returns the
-// informer (for HasSynced queries) and a done channel closed when the factory
-// goroutine has fully exited.
-func (n *NamespaceInformers) start(ctx context.Context, ns string) (cache.SharedIndexInformer, chan struct{}, error) {
+// background goroutine until ctx is canceled. The handler registration
+// tracks initial replay into the index.
+// The store can sync while the handler still has queued Add events.
+func (n *NamespaceInformers) start(ctx context.Context, ns string) (*nsInformer, error) {
 	// Label filter: only Fission-managed slices (same selector as routerCacheOptions).
 	labelSelector := labels.SelectorFromSet(labels.Set{
 		fv1.MANAGED_BY_LABEL: fv1.MANAGED_BY_VALUE,
@@ -128,9 +130,9 @@ func (n *NamespaceInformers) start(ctx context.Context, ns string) (cache.Shared
 	informer := factory.Discovery().V1().EndpointSlices().Informer()
 
 	// Shared handlers (same as the manager-cache informer path).
-	_, err := informer.AddEventHandler(endpointSliceHandlers(n.index, n.logger))
+	reg, err := informer.AddEventHandler(endpointSliceHandlers(n.index, n.logger))
 	if err != nil {
-		return nil, nil, fmt.Errorf("error adding endpointslice event handler: %w", err)
+		return nil, fmt.Errorf("error adding endpointslice event handler: %w", err)
 	}
 	// Run the factory in the background; cancelling ctx stops it. Start is
 	// non-blocking (it only launches informer goroutines), so done must wait on
@@ -144,33 +146,31 @@ func (n *NamespaceInformers) start(ctx context.Context, ns string) (cache.Shared
 		factory.Shutdown()
 		close(done)
 	}()
-	return informer, done, nil
+	return &nsInformer{informer: informer, synced: reg.HasSynced, done: done}, nil
 }
 
-// HasSynced reports whether all running informers have completed their initial
-// list. Satisfies cache.InformerSynced (func() bool) so the router can gate
-// readiness on the index being populated, same as the manager-cache path.
+// HasSynced reports whether all running informers have delivered their initial
+// list to the index. The router gates readiness on this result.
 // Returns true when no informers are running (vacuously synced).
 func (n *NamespaceInformers) HasSynced() bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, ni := range n.informers {
-		if !ni.informer.HasSynced() {
+		if !ni.synced() {
 			return false
 		}
 	}
 	return true
 }
 
-// WaitForCacheSync blocks until all running informers have completed their
-// initial list or ctx is cancelled. Returns true if all synced, false on
-// timeout/cancel. Tests use it as a deterministic synchronization point;
-// production readiness polls HasSynced instead.
+// WaitForCacheSync blocks until all running informers have delivered their
+// initial list to the index or ctx is canceled. Tests use it for synchronization.
+// Production readiness polls HasSynced instead.
 func (n *NamespaceInformers) WaitForCacheSync(ctx context.Context) bool {
 	n.mu.Lock()
 	informers := make([]cache.InformerSynced, 0, len(n.informers))
 	for _, ni := range n.informers {
-		informers = append(informers, ni.informer.HasSynced)
+		informers = append(informers, ni.synced)
 	}
 	n.mu.Unlock()
 	return cache.WaitForCacheSync(ctx.Done(), informers...)

@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Model-check the RFC-0021/0022 protocol specs with TLC.
+# Model-check the RFC protocol specs with TLC.
 #
 # The "green" configs must pass; each negative config must FAIL with an
 # invariant violation — every negative model documents why a guard exists
@@ -63,7 +63,7 @@ tlc() {
 
 fail=0
 
-for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg; do
+for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg endpointadmission.cfg endpointreplay.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}"; then
@@ -74,24 +74,29 @@ for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.c
   fi
 done
 
-# Negative models MUST fail with an invariant violation: each documents why a
-# guard exists (queue-unguarded → the lease-epoch settle guard;
-# eventlogsub-blindwrite → the version-CAS cursor commit). "cfg:spec" pairs
-# because a negative config shares its base spec's .tla.
-for pair in "queue-unguarded.cfg:queue.tla" "eventlogsub-blindwrite.cfg:eventlogsub.tla" "quota-nonatomic.cfg:quota.tla" "aliasgc-norecheck.cfg:aliasgc.tla"; do
-  cfg="${pair%%:*}"
-  spec="${pair##*:}"
+# Each negative control must fail on the named invariant.
+for pair in \
+  "queue-unguarded:NoOrphanedCurrentDelivery" \
+  "eventlogsub-blindwrite:CursorMonotonic" \
+  "quota-nonatomic:QuotaNeverExceeded" \
+  "aliasgc-norecheck:NoDanglingAlias" \
+  "endpointadmission-reset:A1PodLimit" \
+  "endpointreplay-store:I1ReplayBeforeReady" \
+  "endpointreplay-stale:I2SliceOwner"; do
+  cfg="${pair%%:*}.cfg"
+  spec="${pair%%-*}.tla"
+  invariant="${pair##*:}"
   echo "=== TLC (must FAIL): ${cfg} ==="
   neg_out="${WORK_DIR}/${cfg}.out"
   if tlc "${cfg}" "${spec}" >"${neg_out}" 2>&1; then
     echo "FAIL: ${cfg} passed but MUST fail (its guard is not being exercised)" >&2
     cat "${neg_out}" >&2
     fail=1
-  elif grep -q "is violated" "${neg_out}"; then
+  elif grep -Fq "Invariant ${invariant} is violated" "${neg_out}"; then
     echo "PASS: ${cfg} failed as expected:"
     grep -E "Invariant .* is violated" "${neg_out}" || true
   else
-    echo "FAIL: ${cfg} errored for a non-invariant reason (parse/tooling), not the expected violation" >&2
+    echo "FAIL: ${cfg} did not violate ${invariant}" >&2
     cat "${neg_out}" >&2
     fail=1
   fi
