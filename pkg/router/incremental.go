@@ -119,7 +119,12 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 			return routetable.NoChange, nil
 		}
 	}
-	changedOwner := func() error { return fmt.Errorf("trigger %s changed owner during resolution", key) }
+	changedOwner := func() error {
+		if !ts.routeTable.AdmitsNamespace(key.Namespace) {
+			return nil
+		}
+		return fmt.Errorf("trigger %s changed owner during resolution", key)
+	}
 
 	// Invalid CORS/ingress config: the route must not serve (the one-shot
 	// buildMuxes skips it too), and the user sees why on the trigger's conditions.
@@ -584,6 +589,16 @@ func (ts *HTTPTriggerSet) deleteVersionIncremental(ctx context.Context, namespac
 	return err
 }
 
+// pruneInactiveRoutes is a resolver-sync hook. Cached objects can outlive
+// membership, so their delete events cannot drive this cleanup.
+func (ts *HTTPTriggerSet) pruneInactiveRoutes() bool {
+	if ts.routeTable.PruneInactive() == routetable.ShapeChanged {
+		ts.updateRoutesGauge()
+		ts.signalMaterialize()
+	}
+	return false
+}
+
 // signalMaterialize requests a debounced mux rebuild on the
 // updateRouterRequestChannel, consumed by materializeLoop.
 func (ts *HTTPTriggerSet) signalMaterialize() {
@@ -854,6 +869,9 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	liveFns := make(map[types.NamespacedName]struct{}, len(functionList.Items))
 	for i := range functionList.Items {
 		fn := &functionList.Items[i]
+		if !ts.routeTable.AdmitsNamespace(fn.Namespace) {
+			continue
+		}
 		key := types.NamespacedName{Namespace: fn.Namespace, Name: fn.Name}
 		liveFns[key] = struct{}{}
 		fnTimeout := singleFnTimeout(fn)
@@ -877,6 +895,9 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	liveAliasKeys := make(map[routetable.InternalKey]struct{}, len(aliasList.Items))
 	for i := range aliasList.Items {
 		alias := &aliasList.Items[i]
+		if !ts.routeTable.AdmitsNamespace(alias.Namespace) {
+			continue
+		}
 		liveAliasKeys[internalKeyForAlias(alias)] = struct{}{}
 		res, err := ts.applyAliasInternalRoute(ctx, alias)
 		if err != nil {
@@ -890,6 +911,9 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	liveVersionKeys := make(map[routetable.InternalKey]struct{}, len(versionList.Items))
 	for i := range versionList.Items {
 		v := &versionList.Items[i]
+		if !ts.routeTable.AdmitsNamespace(v.Namespace) {
+			continue
+		}
 		liveVersionKeys[internalKeyForVersion(v)] = struct{}{}
 		res, err := ts.applyVersionIncremental(ctx, v)
 		if err != nil {
@@ -963,6 +987,9 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	liveTriggers := make(map[types.UID]struct{}, len(triggerList.Items))
 	for i := range triggerList.Items {
 		trigger := &triggerList.Items[i]
+		if !ts.routeTable.AdmitsNamespace(trigger.Namespace) {
+			continue
+		}
 		liveTriggers[trigger.UID] = struct{}{}
 		res, err := ts.applyTriggerIncremental(ctx, trigger)
 		if err != nil {

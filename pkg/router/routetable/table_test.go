@@ -483,3 +483,28 @@ func TestTriggerReplacementWithoutDelete(t *testing.T) {
 	require.Len(t, tbl.Snapshot(), 1)
 	assert.Equal(t, "current", serve(t, tbl.Snapshot()[0].Handler))
 }
+
+func TestTenantPruneDuringResolve(t *testing.T) {
+	t.Parallel()
+	active := true
+	table := NewWithMembership(func(string) bool { return active })
+	fn := types.NamespacedName{Namespace: "team", Name: "hello"}
+	key := types.NamespacedName{Namespace: "team", Name: "trigger"}
+	alias := types.NamespacedName{Namespace: "team", Name: "prod"}
+	spec := &RouteSpec{Namespace: key.Namespace, Name: key.Name, TriggerUID: "one"}
+	observed := table.TriggerOwner(key)
+	table.MarkUnresolved(key, []types.NamespacedName{fn}, nil)
+	table.MarkUnresolved(alias, nil, []types.NamespacedName{alias})
+	require.NotEmpty(t, table.TriggersForFunction(fn))
+	require.NotEmpty(t, table.TriggersForAlias(alias.Namespace, alias.Name))
+	active = false
+	assert.Equal(t, NoChange, table.PruneInactive(), "indexes alone need no mux rebuild")
+	build := func() http.Handler { t.Fatal("inactive route built"); return nil }
+	_, ok := table.ApplyTriggerIfOwner(spec, observed, build)
+	assert.False(t, ok)
+	_, ok = table.RejectTrigger(key, observed, []types.NamespacedName{fn}, []types.NamespacedName{alias})
+	assert.False(t, ok)
+	assert.Equal(t, NoChange, table.ApplyOwnedFunction(InternalKey{NamespacedName: fn}, "fn", 1, build))
+	assert.Empty(t, table.TriggersForFunction(fn))
+	assert.Empty(t, table.TriggersForAlias(alias.Namespace, alias.Name))
+}

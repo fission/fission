@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
 | `toolname.tla` | MCP tool name conflicts and owner withdrawal | RFC-0011 |
@@ -151,6 +152,19 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Route removal with a cluster-wide cache
+
+`routetenant` models two namespaces with one route each.
+One namespace leaves while a writer resolves an update and the router builds a mux.
+The cache still lists both objects.
+After cleanup, only active routes can enter the table.
+A mux snapshot can predate cleanup, so the router must request another rebuild when cleanup changes the table.
+The model checks the final mux after all pending work completes.
+It assumes successful builds and one removal.
+It excludes re-enrollment and requests already in flight.
+`TestTenantRouteResync` checks public triggers, functions, aliases and versions before and after enrollment and removal.
+`TestTenantPruneDuringResolve` checks late writes and unresolved references.
 
 ## Bundle startup and shutdown
 
@@ -628,6 +642,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `routetenant-late.cfg` publishes an old resolution after cleanup and violates `TableScoped`.
+- `routetenant-cache.cfg` restores a cached route during resync and violates `TableScoped`.
+- `routetenant-sweep.cfg` skips cleanup and violates `TableScoped`.
+- `routetenant-signal.cfg` omits the rebuild request and violates `MuxConverged`.
 - `bundle-startup.cfg` waits after startup failure and violates `OnlyHealthyWaits`.
 - `bundle-worker.cfg` ignores a failed worker and violates `OnlyHealthyWaits`.
 - `bundle-job.cfg` waits for a signal after job completion and violates `OnlyHealthyWaits`.

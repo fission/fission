@@ -52,7 +52,7 @@ func newIncrementalTSWithClient(t testing.TB, cl client.Client) *HTTPTriggerSet 
 		syncDebouncer:              debounce.New(time.Millisecond),
 		resolver:                   makeFunctionReferenceResolver(logger, cl),
 	}
-	ts.initIncrementalRoutes()
+	ts.initIncrementalRoutes(nil)
 	ts.mutableRouter = newMutableRouter(logger, httpmux.New().Handler())
 	ts.internalMutableRouter = newMutableRouter(logger, httpmux.New().Handler())
 	return ts
@@ -740,4 +740,45 @@ func TestIncrementalTriggerReplacement(t *testing.T) {
 	drift, err := ts.resync(ctx, false)
 	require.NoError(t, err)
 	assert.Zero(t, drift)
+}
+
+// A cluster-wide cache contains staged objects even when their namespace
+// has no tenant. Both the initial pass and the drift guard read that cache.
+func TestTenantRouteResync(t *testing.T) {
+	t.Parallel()
+	fn := incrFn("hello", "team", 1)
+	trigger := incrTrigger("hello", "team", 1, "/hello", fn.Name)
+	v := incrVersion("hello-v1", "team", fn.Name, fn.UID, 1, 1)
+	alias := incrAlias("prod", "team", fn.Name, v.Name, 1)
+	live := incrFn("keep", "other", 1)
+	ts, _ := newIncrementalTS(t, fn, trigger, v, alias, live)
+	active := false
+	ts.initIncrementalRoutes(func(ns string) bool { return ns == "other" || active })
+	check := func() {
+		t.Helper()
+		ts.materialize(t.Context())
+		public, internal := muxes(ts)
+		assert.Equal(t, active, muxMatches(public, http.MethodGet, "/hello"))
+		for _, suffix := range []string{"", ":prod", ":hello-v1"} {
+			assert.Equal(t, active, muxMatches(internal, http.MethodPost, "/fission-function/team/hello"+suffix), "suffix %q", suffix)
+		}
+		assert.True(t, muxMatches(internal, http.MethodPost, "/fission-function/other/keep"))
+	}
+	_, err := ts.resync(t.Context(), true)
+	require.NoError(t, err)
+	check()
+	active = true
+	_, err = ts.resync(t.Context(), false)
+	require.NoError(t, err)
+	check()
+
+	// Leave all four objects in the cache. Removal must take effect
+	// without delete events and survive the next drift check.
+	active = false
+	assert.False(t, ts.pruneInactiveRoutes())
+	check()
+	drift, err := ts.resync(t.Context(), false)
+	require.NoError(t, err)
+	assert.Zero(t, drift)
+	check()
 }

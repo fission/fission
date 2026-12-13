@@ -210,6 +210,7 @@ func (r ApplyResult) String() string {
 // visible to in-flight traffic immediately (that is the point), while shape
 // mutations only become visible when the materializer next snapshots.
 type Table struct {
+	isTenant func(string) bool
 	mu       sync.Mutex
 	public   map[types.UID]*RouteSpec
 	byName   map[types.NamespacedName]types.UID
@@ -240,7 +241,14 @@ type Table struct {
 }
 
 func New() *Table {
+	return NewWithMembership(nil)
+}
+
+// NewWithMembership scopes a cluster-wide cache to live namespaces.
+// The predicate must be safe to call while holding the table lock.
+func NewWithMembership(isTenant func(string) bool) *Table {
 	return &Table{
+		isTenant:        isTenant,
 		public:          make(map[types.UID]*RouteSpec),
 		byName:          make(map[types.NamespacedName]types.UID),
 		internal:        make(map[InternalKey]*InternalSpec),
@@ -249,6 +257,42 @@ func New() *Table {
 		unresolved:      newBiIndex[types.NamespacedName](),
 		unresolvedAlias: newBiIndex[types.NamespacedName](),
 	}
+}
+
+// AdmitsNamespace checks the live resolver. A scoped cache needs no filter.
+func (t *Table) AdmitsNamespace(ns string) bool {
+	return t.isTenant == nil || t.isTenant(ns)
+}
+
+// PruneInactive runs after a membership update. Writers check membership
+// under the same lock so an in-flight resolve cannot undo the sweep.
+func (t *Table) PruneInactive() ApplyResult {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	result := NoChange
+	for key := range t.byName {
+		if !t.AdmitsNamespace(key.Namespace) {
+			t.dropTriggerLocked(key)
+			result = ShapeChanged
+		}
+	}
+	for key := range t.internal {
+		if !t.AdmitsNamespace(key.Namespace) {
+			delete(t.internal, key)
+			result = ShapeChanged
+		}
+	}
+	for key := range t.unresolved.reverse {
+		if !t.AdmitsNamespace(key.Namespace) {
+			t.clearUnresolvedLocked(key)
+		}
+	}
+	for key := range t.unresolvedAlias.reverse {
+		if !t.AdmitsNamespace(key.Namespace) {
+			t.clearUnresolvedLocked(key)
+		}
+	}
+	return result
 }
 
 // ApplyTrigger reconciles one trigger's spec into the table. build is called
@@ -262,6 +306,9 @@ func (t *Table) ApplyTrigger(spec *RouteSpec, build func() http.Handler) ApplyRe
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if !t.AdmitsNamespace(spec.Namespace) {
+		return NoChange
+	}
 	return t.applyTriggerLocked(spec, build)
 }
 
@@ -278,7 +325,7 @@ func (t *Table) ApplyTriggerIfOwner(spec *RouteSpec, observed types.UID, build f
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	owner := t.byName[types.NamespacedName{Namespace: spec.Namespace, Name: spec.Name}]
-	if owner != observed && owner != spec.TriggerUID {
+	if !t.AdmitsNamespace(spec.Namespace) || (owner != observed && owner != spec.TriggerUID) {
 		return NoChange, false
 	}
 	return t.applyTriggerLocked(spec, build), true
@@ -350,7 +397,7 @@ func (t *Table) DeleteTriggerByName(key types.NamespacedName) ApplyResult {
 func (t *Table) RejectTrigger(key types.NamespacedName, observed types.UID, fns, aliases []types.NamespacedName) (ApplyResult, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.byName[key] != observed {
+	if !t.AdmitsNamespace(key.Namespace) || t.byName[key] != observed {
 		return NoChange, false
 	}
 	res := t.dropTriggerLocked(key)
@@ -398,6 +445,9 @@ func (t *Table) ApplyFunction(key InternalKey, revision int64, build func() http
 func (t *Table) ApplyOwnedFunction(key InternalKey, uid types.UID, revision int64, build func() http.Handler) ApplyResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.AdmitsNamespace(key.Namespace) {
+		return NoChange
+	}
 	old, ok := t.internal[key]
 	if !ok {
 		t.internal[key] = &InternalSpec{Key: key, FunctionUID: uid, Revision: revision, Handler: NewHandlerRef(build())}
@@ -488,6 +538,9 @@ func (t *Table) InternalKeysBySuffix(namespace, suffix string) []InternalKey {
 func (t *Table) MarkUnresolved(trigger types.NamespacedName, fns []types.NamespacedName, aliases []types.NamespacedName) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.AdmitsNamespace(trigger.Namespace) {
+		return
+	}
 	t.unresolved.reindex(trigger, fns)
 	t.unresolvedAlias.reindex(trigger, aliases)
 }

@@ -40,6 +40,9 @@ type httpTriggerReconciler struct {
 }
 
 func (r *httpTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if !r.ts.routeTable.AdmitsNamespace(req.Namespace) {
+		return ctrl.Result{}, nil
+	}
 	trigger := &fv1.HTTPTrigger{}
 	if err := r.client.Get(ctx, req.NamespacedName, trigger); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -111,6 +114,9 @@ type functionReconciler struct {
 }
 
 func (r *functionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if !r.ts.routeTable.AdmitsNamespace(req.Namespace) {
+		return ctrl.Result{}, nil
+	}
 	fn := &fv1.Function{}
 	if err := r.client.Get(ctx, req.NamespacedName, fn); err != nil {
 		if apierrors.IsNotFound(err) {

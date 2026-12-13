@@ -40,7 +40,7 @@ func newReconcilerTS(t *testing.T, crObjs ...client.Object) (*HTTPTriggerSet, cl
 	// The reconcilers drive the incremental route path (RFC-0013); wire its
 	// route table so applyTriggerIncremental / applyFunctionIncremental have a
 	// table to mutate.
-	ts.initIncrementalRoutes()
+	ts.initIncrementalRoutes(nil)
 	return ts, cl, kc
 }
 

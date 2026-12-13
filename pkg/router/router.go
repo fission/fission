@@ -687,7 +687,11 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// Incremental route updates (RFC-0013) are the only production path:
 	// per-event route-table diffs + handler indirection; muxes rebuild only on
 	// shape changes.
-	triggers.initIncrementalRoutes()
+	var isTenant func(string) bool
+	if utils.CrdWatchClusterWide() {
+		isTenant = utils.DefaultNSResolver().IsTenant
+	}
+	triggers.initIncrementalRoutes(isTenant)
 
 	// resolverSyncHooks collects hooks for the tenant resolver-sync reconciler.
 	// The EndpointSlice block below may append one so per-namespace informers
@@ -696,6 +700,9 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// reconciler requeue (no FissionTenant event fires when the missing piece
 	// is a RoleBinding provisioned asynchronously by the tenant controller).
 	var resolverSyncHooks []func() (pending bool)
+	if isTenant != nil {
+		resolverSyncHooks = append(resolverSyncHooks, triggers.pruneInactiveRoutes)
+	}
 
 	if cfg.endpointSliceCacheMode != endpointSliceCacheOff {
 		index := endpointcache.NewIndex()
