@@ -96,7 +96,7 @@ func RegisterAliasReconciler(mgr ctrl.Manager, logger logr.Logger) error {
 
 	if utils.CrdWatchClusterWide() {
 		b = b.Watches(&fv1.FissionTenant{},
-			controller.TenantReenqueueHandler(mgr.GetAPIReader(), mgr.GetScheme(), &fv1.FunctionAlias{}),
+			controller.TenantReenqueueHandlerForManager(mgr, &fv1.FunctionAlias{}),
 			builder.WithPredicates(controller.TenantOnboardPredicate()))
 	}
 

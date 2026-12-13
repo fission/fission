@@ -5,13 +5,16 @@
 package controller
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -44,21 +47,21 @@ func TestMembershipPredicate(t *testing.T) {
 // CRs — so a Function whose event predated the tenant (dropped by the membership
 // predicate, never re-delivered) converges instead of 404-ing forever.
 func TestTenantReenqueueMapFunc(t *testing.T) {
+	t.Parallel()
 	scheme := runtime.NewScheme()
 	require.NoError(t, fv1.AddToScheme(scheme))
 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&fv1.FissionTenant{Name: "team-a", Spec: fv1.FissionTenantSpec{Namespace: "team-a"}},
 		&fv1.Function{Namespace: "team-a", Name: "fn1"},
 		&fv1.Function{Namespace: "team-a", Name: "fn2"},
 		&fv1.Function{Namespace: "team-b", Name: "other"},
 	).Build()
 
-	r := utils.DefaultNSResolver()
-	r.RemoveTenant("team-a")
-	t.Cleanup(func() { r.RemoveTenant("team-a") })
+	r := &utils.NamespaceResolver{}
 	require.False(t, r.IsTenant("team-a"), "precondition: team-a is not yet a tenant")
 
-	reqs := tenantReenqueueMapFunc(c, scheme, &fv1.Function{})(t.Context(),
+	reqs := tenantReenqueueMapFunc(c, c, scheme, &fv1.Function{}, r)(t.Context(),
 		&fv1.FissionTenant{
 			Name: "team-a",
 			Spec: fv1.FissionTenantSpec{Namespace: "team-a"},
@@ -75,7 +78,7 @@ func TestTenantReenqueueMapFunc(t *testing.T) {
 	}
 
 	// A FissionTenant with no namespace is a no-op (defensive).
-	assert.Nil(t, tenantReenqueueMapFunc(c, scheme, &fv1.Function{})(t.Context(), &fv1.FissionTenant{}))
+	assert.Nil(t, tenantReenqueueMapFunc(c, c, scheme, &fv1.Function{}, r)(t.Context(), &fv1.FissionTenant{}))
 }
 
 func TestTenantScopedPredicates(t *testing.T) {
@@ -128,4 +131,55 @@ func TestTenantOnboardPredicate(t *testing.T) {
 	assert.False(t, p.Update(update))
 	assert.False(t, p.Create(event.CreateEvent{Object: next}))
 	assert.False(t, p.Delete(event.DeleteEvent{Object: next}))
+}
+
+func TestDelayedTenantCreate(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	require.NoError(t, fv1.AddToScheme(scheme))
+	old := &fv1.FissionTenant{Name: "delayed", UID: "old", Spec: fv1.FissionTenantSpec{Namespace: "delayed-ns"}}
+	for _, name := range []string{"deleted", "replaced", "terminating"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := &utils.NamespaceResolver{}
+			live := old.DeepCopy()
+			b := fake.NewClientBuilder().WithScheme(scheme)
+			switch name {
+			case "replaced":
+				live.UID = "new"
+				b.WithObjects(live)
+			case "terminating":
+				now := metav1.Now()
+				live.DeletionTimestamp = &now
+				live.Finalizers = []string{"test.fission.io/pending"}
+				b.WithObjects(live)
+			}
+			reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&fv1.Function{Namespace: old.Spec.Namespace, Name: "staged"}).Build()
+			reqs := tenantReenqueueMapFunc(b.Build(), reader, scheme, &fv1.Function{}, r)(t.Context(), old)
+			assert.Empty(t, reqs)
+			assert.False(t, r.IsTenant(old.Spec.Namespace), "a delayed create must not restore a deleted tenant")
+		})
+	}
+}
+
+// An uncached list can finish after the resolver publishes removal.
+func TestTenantRemovalDuringList(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	require.NoError(t, fv1.AddToScheme(scheme))
+	ft := &fv1.FissionTenant{Name: "tenant", UID: "original", Spec: fv1.FissionTenantSpec{Namespace: "team"}}
+	cache := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ft).Build()
+	r := &utils.NamespaceResolver{}
+	listed := false
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&fv1.Function{Namespace: "team", Name: "staged"}).
+		WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			listed = true
+			assert.True(t, r.IsTenant("team"))
+			r.SetTenants(nil)
+			return c.List(ctx, list, opts...)
+		}}).Build()
+	reqs := tenantReenqueueMapFunc(cache, reader, scheme, &fv1.Function{}, r)(t.Context(), ft)
+	require.True(t, listed)
+	assert.Empty(t, reqs)
+	assert.False(t, r.IsTenant("team"))
 }

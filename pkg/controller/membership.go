@@ -89,7 +89,7 @@ func RegisterTenantScopedWithRawSources(mgr ctrl.Manager, obj client.Object, rec
 		Named(name)
 	if utils.CrdWatchClusterWide() {
 		b = b.Watches(&fv1.FissionTenant{},
-			TenantReenqueueHandler(mgr.GetAPIReader(), mgr.GetScheme(), obj),
+			TenantReenqueueHandlerForManager(mgr, obj),
 			builder.WithPredicates(TenantOnboardPredicate()))
 	}
 	for _, src := range srcs {
@@ -136,44 +136,47 @@ func TenantOnboardPredicate() predicate.Predicate {
 	}
 }
 
-// TenantReenqueueHandler maps a FissionTenant onboarding event to reconcile
-// requests for every `proto`-typed CR already in that tenant's namespace. It
-// closes the dynamic-onboarding gap the MembershipPredicate alone leaves: that
-// predicate drops a CR whose event arrives while the namespace is not yet a
-// tenant, and — because GenerationChangedPredicate also suppresses the informer's
-// periodic resync — the CR would never be reconciled again. On a FissionTenant
-// add it:
-//
-//  1. Adds the namespace to the live resolver set IMMEDIATELY (utils.AddTenant),
-//     so a CR created right after onboarding is admitted by its own event without
-//     waiting on the separate resolver-sync controller — eliminating the
-//     cross-controller race that otherwise drops it permanently.
-//  2. Re-enqueues the namespace's existing CRs, so any created before onboarding
-//     converge in one pass. The enqueued requests bypass the predicates, so a CR
-//     dropped earlier is reconciled now.
-//
-// reader MUST be uncached (mgr.GetAPIReader()): a CR staged moments before the
-// onboard may not be in the informer cache yet, and the cached client would then
-// return an empty list and silently re-enqueue nothing — the informer-lag race
-// that the apiserver read closes.
+// TenantReenqueueHandler maps a current FissionTenant to staged resources.
+// Supply an uncached reader for both reads. Manager-backed controllers
+// should use TenantReenqueueHandlerForManager to share the resolver cache.
 func TenantReenqueueHandler(reader client.Reader, scheme *runtime.Scheme, proto client.Object) handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(tenantReenqueueMapFunc(reader, scheme, proto))
+	return handler.EnqueueRequestsFromMapFunc(tenantReenqueueMapFunc(reader, reader, scheme, proto, utils.DefaultNSResolver()))
 }
 
-// tenantReenqueueMapFunc is the map function behind TenantReenqueueHandler,
-// extracted so it can be unit-tested without a workqueue.
-func tenantReenqueueMapFunc(reader client.Reader, scheme *runtime.Scheme, proto client.Object) handler.MapFunc {
+// TenantReenqueueHandlerForManager admits a current tenant before listing
+// its existing resources. This closes the gap between the membership
+// predicate dropping a staged resource and its next spec change.
+// Use the same informer as resolver-sync for the tenant check. Read the
+// staged resources directly from the API because their informer may lag.
+func TenantReenqueueHandlerForManager(mgr ctrl.Manager, proto client.Object) handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(tenantReenqueueMapFunc(mgr.GetCache(), mgr.GetAPIReader(), mgr.GetScheme(), proto, utils.DefaultNSResolver()))
+}
+
+func tenantReenqueueMapFunc(cache, reader client.Reader, scheme *runtime.Scheme, proto client.Object, resolver *utils.NamespaceResolver) handler.MapFunc {
 	return func(ctx context.Context, tenantObj client.Object) []reconcile.Request {
 		ft, ok := tenantObj.(*fv1.FissionTenant)
 		if !ok || ft.Spec.Namespace == "" || !ft.DeletionTimestamp.IsZero() {
 			return nil
 		}
 		ns := ft.Spec.Namespace
-		// (1) Make membership live now (idempotent), independent of the dedicated
-		// resolver-sync controller's timing.
-		utils.DefaultNSResolver().AddTenant(ns)
+		// An old add can be delivered after resolver-sync processed a delete
+		// or replacement. Only the current live object may admit the namespace.
+		current, err := resolver.AddTenantIfCurrent(ns, func() (bool, error) {
+			live := &fv1.FissionTenant{}
+			if err := cache.Get(ctx, client.ObjectKeyFromObject(ft), live); err != nil {
+				return false, client.IgnoreNotFound(err)
+			}
+			return live.UID == ft.UID && live.Spec.Namespace == ns && live.DeletionTimestamp.IsZero(), nil
+		})
+		if err != nil {
+			log.FromContext(ctx).Error(err, "checking tenant membership", "tenant", ft.Name)
+			return nil
+		}
+		if !current {
+			return nil
+		}
 
-		// (2) List the proto's CRs in ns and enqueue them. Build the List type for
+		// List the proto's CRs in ns and enqueue them. Build the List type for
 		// proto from the scheme (e.g. Function → FunctionList).
 		gvk, err := apiutil.GVKForObject(proto, scheme)
 		if err != nil {
@@ -189,6 +192,10 @@ func tenantReenqueueMapFunc(reader client.Reader, scheme *runtime.Scheme, proto 
 			return nil
 		}
 		if err := reader.List(ctx, list, client.InNamespace(ns)); err != nil {
+			log.FromContext(ctx).Error(err, "listing staged resources", "namespace", ns, "kind", gvk.Kind)
+			return nil
+		}
+		if !resolver.IsTenant(ns) {
 			return nil
 		}
 		var reqs []reconcile.Request

@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `tenantrefresh.tla` | Tenant cache reads and membership publication | Dynamic tenancy |
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
@@ -152,6 +153,18 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Tenant membership under delayed callbacks
+
+`tenantrefresh` follows one dynamic namespace through deletion or termination with a pending finalizer.
+A delayed onboarding callback and two full refreshes can overlap.
+Each writer reads the same informer cache and publishes its result before the next writer reads.
+An onboarding callback checks the current tenant before adding its namespace.
+Once all notifications finish, the resolver must exclude the removed tenant.
+The model assumes successful reads and excludes static seeds, duplicate declarations and re-enrollment.
+`TestDelayedTenantCreate` also checks UID replacement.
+`TestTenantRefreshOrder` checks overlapping writers and preservation of the last snapshot on error.
+`TestResolverSyncPredicate` and `TestResolverSkipsTerminatingTenant` check termination without a generation change.
 
 ## Route removal with a cluster-wide cache
 
@@ -642,6 +655,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `tenantrefresh-order.cfg` publishes an older cache read last and violates `Converged`.
+- `tenantrefresh-callback.cfg` trusts an old onboarding notification and violates `Converged`.
+- `tenantrefresh-termination.cfg` counts a terminating tenant and violates `Converged`.
+- `tenantrefresh-notify.cfg` misses the termination event and violates `Converged`.
 - `routetenant-late.cfg` publishes an old resolution after cleanup and violates `TableScoped`.
 - `routetenant-cache.cfg` restores a cached route during resync and violates `TableScoped`.
 - `routetenant-sweep.cfg` skips cleanup and violates `TableScoped`.

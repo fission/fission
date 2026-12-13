@@ -275,7 +275,7 @@ func RegisterRetentionGCReconciler(mgr ctrl.Manager, logger logr.Logger, clients
 
 	if utils.CrdWatchClusterWide() {
 		b = b.Watches(&fv1.FissionTenant{},
-			controller.TenantReenqueueHandler(mgr.GetAPIReader(), mgr.GetScheme(), &fv1.Function{}),
+			controller.TenantReenqueueHandlerForManager(mgr, &fv1.Function{}),
 			builder.WithPredicates(controller.TenantOnboardPredicate()))
 	}
 
