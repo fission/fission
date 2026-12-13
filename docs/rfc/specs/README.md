@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `cronowner.tla` | Timer registration and queued delivery | Tenant removal, replacement and shutdown |
 | `publisher.tla` | Webhook publisher worker handoff | Timer and Kubernetes watch triggers |
 | `tenantreplay.tla` | Staged resources after transient list errors | Dynamic tenancy |
 | `tenantrefresh.tla` | Tenant cache reads and membership publication | Dynamic tenancy |
@@ -155,6 +156,19 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Timer registration lifetime
+
+`cronowner` starts with one schedule, a pending update and one queued delivery.
+The timer must remove the schedule when the resolver withdraws the tenant or the manager stops.
+A late update must check membership under the same lock.
+Replacement and removal cancel the registration context so queued retries cannot use the old schedule.
+Cancellation cannot undo a request that the router has already received.
+
+`TestCronOwnership` checks cancellation and preserves an unrelated registration.
+The model excludes cache lag, requests in flight and tenant reactivation.
+`TestTimeTriggerDynamicTenant` checks reactivation in a cluster by deleting the trigger while the tenant is inactive,
+then creating its target and checking that only the replacement fires.
 
 ## Webhook publisher worker lifetime
 
@@ -682,6 +696,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `cronowner-prune.cfg` retains an inactive schedule and violates `LiveOnly`.
+- `cronowner-late.cfg` lets an update restore a removed schedule and violates `LiveOnly`.
+- `cronowner-cancel.cfg` permits stale delivery and violates `NoOldDelivery`.
+- `cronowner-stop.cfg` retains a schedule after shutdown and violates `LiveOnly`.
 - `publisher-park.cfg` leaves a worker waiting on an empty channel and violates `IdleExit`.
 - `publisher-split.cfg` splits decrement and release, which violates `Serialized`.
 - `publisher-lost.cfg` skips the wake while the last worker exits and violates `NoStranding`.
