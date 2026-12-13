@@ -39,6 +39,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
+| `addressowner.tla` | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
 | `toolstatus.tla` | MCP status retries after ownership changes | RFC-0011 |
 | `toolname.tla` | MCP tool name conflicts and owner withdrawal | RFC-0011 |
 | `triggerowner.tla` | HTTPTrigger replacement and stale reconciliation | RFC-0013 |
@@ -292,6 +293,18 @@ The model tracks positive exposure for this name only.
 It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
 `TestToolNameHandoff` covers deletion, rename and opt-out.
 `TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
+
+## Router address ownership
+
+`addressowner` models one namespace and name with two UIDs, two generations and a pinned version.
+A handler can hold generation one while a fresh read selects generation two.
+A pinned caller can arrive while the live lookup is in progress.
+A delayed invalidation can follow a replacement.
+The address must be stored under the identity actually sent to the executor.
+A replacement cannot reuse the previous address or lose its entry to the previous owner.
+A pinned follower must find its own result after successful publication.
+The model assumes successful RPCs and excludes cache expiry, pool admission and network errors.
+`TestAddressOwnerReplacement`, `TestAddressOwnerPinnedFlight` and `TestAddressOwnerRefresh` cover these cases in Go.
 
 ## MCP status conflicts
 
@@ -776,6 +789,10 @@ are **expected to fail** — each documents why a guard exists:
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
 - `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
+- `addressowner-reuse.cfg` omits UID and violates `NoReuse`.
+- `addressowner-evict.cfg` lets a late invalidation erase the replacement and violates `PreserveNew`.
+- `addressowner-join.cfg` combines live and pinned lookups and violates `PinnedResult`.
+- `addressowner-stale.cfg` refreshes after selecting the cache key and violates `PublishedUnderTarget`.
 - `toolstatus-drop.cfg` drops a conflicted write and violates `Converged`.
 - `toolstatus-stale.cfg` retries a stale exposure decision and violates `Converged`.
 - `toolname-conflict.cfg` forgets a rejected contender and violates `Winner`.
