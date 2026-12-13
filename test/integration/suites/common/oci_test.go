@@ -369,7 +369,7 @@ func TestOCIPackageGoCompiled(t *testing.T) {
 	ns.CreatePackage(t, ctx, framework.PackageOptions{
 		Name: srcPkg, Env: envName, Src: helloPath,
 	})
-	ns.WaitForPackageBuildSucceeded(t, ctx, srcPkg)
+	ns.WaitForPackageBuildStatus(t, ctx, srcPkg, fv1.BuildStatusSucceeded, coldGoBuildTimeout)
 
 	// Download the built deploy artifact. The image must hold what an
 	// EXTRACTED deploy archive holds, so a zip artifact (the Go builder

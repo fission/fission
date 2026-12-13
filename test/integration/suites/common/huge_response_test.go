@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/test/integration/framework"
 	"github.com/fission/fission/test/integration/testdata"
 )
@@ -54,7 +55,7 @@ func TestHugeResponse(t *testing.T) {
 		Entrypoint: "Handler",
 	})
 	pkgName := ns.FunctionPackageName(t, ctx, fnName)
-	ns.WaitForPackageBuildSucceeded(t, ctx, pkgName)
+	ns.WaitForPackageBuildStatus(t, ctx, pkgName, fv1.BuildStatusSucceeded, coldGoBuildTimeout)
 
 	ns.CreateRoute(t, ctx, framework.RouteOptions{
 		Function: fnName,
