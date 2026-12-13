@@ -19,8 +19,7 @@
 	<!-- Trimmed from environments/jvm-jersey/examples/java/pom.xml: test-scoped
 	     deps (junit, jersey test container) and the surefire plugin are dropped
 	     because this vendored copy omits src/test, so the in-cluster `mvn package`
-	     has no tests to compile or run. fission-jvm-jersey is provided by the
-	     jvm-jersey builder image. -->
+	     has no tests to compile or run. The runtime provides fission-jvm-jersey. -->
 	<dependencies>
 		<dependency>
 			<groupId>io.fission</groupId>

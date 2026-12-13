@@ -415,27 +415,30 @@ jobs:
             wait "$pid" || { echo "image preload failed (pid $pid)"; exit 1; }
           done
 
-          # Build the Java fat jars for the jar-deploy subtests (TestJavaEnv/deploy_jar,
-          # TestJVMJerseyEnv/deploy_jar). The example poms depend on fission-java-core /
-          # fission-jvm-jersey, which are not on Maven Central — they live in the builder
-          # images' local .m2. So run `mvn package` *inside* the (already-pulled) builder
-          # image, which resolves them exactly as an in-cluster build does. Output goes to
-          # a dir outside the repo tree so it doesn't pollute the testdata embed or leave
-          # root-owned files in the checkout. Export the jar paths for the go test below.
+          # The deploy tests need only HelloWorld and the runtime-provided APIs.
+          # Compile offline so Maven Central outages cannot block the entire suite.
+          # The source build tests still run Maven in both in-cluster builders.
           build_jar() {
-            local img="$1" src="$2" out="$3"
-            # Empty image (var blanked to skip) → leave the jar absent; the
-            # jar-deploy subtest then skips itself on the missing path.
-            [ -z "$img" ] && { echo "skip jar build for $src (image unset)"; return 0; }
-            docker run --rm --entrypoint /bin/bash \
+            local img="$1" src="$2" out="$3" layout="$4"
+            [ -z "$img" ] && return 0
+            docker run --rm --network none --entrypoint sh \
               -v "$PWD/$src":/src:ro -v "$(dirname "$out")":/out \
-              "$img" -c "mkdir -p /build && cp -a /src/. /build/ && cd /build \
-                && mvn -q -B clean package && cp target/*with-dependencies.jar /out/$(basename "$out")"
+              "$img" -ec '
+                mkdir /build
+                cd /build
+                cp=/app.jar
+                if [ "$1" = spring ]; then
+                  jar xf /app.jar BOOT-INF
+                  cp="BOOT-INF/classes:BOOT-INF/lib/*"
+                fi
+                javac -proc:none -cp "$cp" -d classes /src/src/main/java/io/fission/HelloWorld.java
+                jar cf "/out/$2" -C classes .
+              ' sh "$layout" "$(basename "$out")"
           }
           JAR_DIR="${RUNNER_TEMP:-/tmp}/java-jars"
           mkdir -p "$JAR_DIR"
-          build_jar "$JVM_BUILDER_IMAGE" test/integration/testdata/java/hello_world "$JAR_DIR/hello-world.jar"
-          build_jar "$JVM_JERSEY_BUILDER_IMAGE" test/integration/testdata/jvm_jersey/hello_world "$JAR_DIR/jersey-hello-world.jar"
+          build_jar "$JVM_RUNTIME_IMAGE" test/integration/testdata/java/hello_world "$JAR_DIR/hello-world.jar" spring
+          build_jar "$JVM_JERSEY_RUNTIME_IMAGE" test/integration/testdata/jvm_jersey/hello_world "$JAR_DIR/jersey-hello-world.jar" jersey
           export JAVA_HELLO_JAR_PATH="$JAR_DIR/hello-world.jar"
           export JVM_JERSEY_JAR_PATH="$JAR_DIR/jersey-hello-world.jar"
           echo "built jars: $(ls -l "$JAR_DIR")"
