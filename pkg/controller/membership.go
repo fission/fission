@@ -6,9 +6,11 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -71,7 +73,7 @@ func RegisterTenantScopedWithConcurrency(mgr ctrl.Manager, obj client.Object, re
 // RegisterTenantScopedWithPredicates is RegisterWithPredicates plus, when dynamic
 // namespaces are on, MembershipPredicate ANDed onto the supplied predicates AND a
 // FissionTenant watch that re-converges a namespace on onboarding (see
-// TenantReenqueueHandler). The supplied predicates REPLACE the default
+// CompleteTenantScoped). The supplied predicates REPLACE the default
 // GenerationChangedPredicate (pass it explicitly if wanted).
 func RegisterTenantScopedWithPredicates(mgr ctrl.Manager, obj client.Object, reconciler reconcile.Reconciler, name string, maxConcurrent int, predicates ...predicate.Predicate) error {
 	return RegisterTenantScopedWithRawSources(mgr, obj, reconciler, name, maxConcurrent, nil, predicates...)
@@ -87,18 +89,60 @@ func RegisterTenantScopedWithRawSources(mgr ctrl.Manager, obj client.Object, rec
 	b := builder.ControllerManagedBy(mgr).
 		For(obj, builder.WithPredicates(tenantScopedPredicates(predicates)...)).
 		Named(name)
-	if utils.CrdWatchClusterWide() {
-		b = b.Watches(&fv1.FissionTenant{},
-			TenantReenqueueHandlerForManager(mgr, obj),
-			builder.WithPredicates(TenantOnboardPredicate()))
-	}
 	for _, src := range srcs {
 		b = b.WatchesRawSource(src)
 	}
 	if maxConcurrent > 0 {
 		b = b.WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: maxConcurrent})
 	}
-	return b.Complete(reconciler)
+	return CompleteTenantScoped(mgr, b, obj, reconciler)
+}
+
+// CompleteTenantScoped adds retryable onboarding to a namespaced resource
+// controller. Tenant requests have a name and no namespace. An empty key
+// remains available to raw sources such as MCP's withdrawal notification.
+func CompleteTenantScoped(mgr ctrl.Manager, b *builder.Builder, proto client.Object, next reconcile.Reconciler) error {
+	if !utils.CrdWatchClusterWide() {
+		return b.Complete(next)
+	}
+	r := &tenantReplay{
+		cache: mgr.GetCache(), reader: mgr.GetAPIReader(), scheme: mgr.GetScheme(),
+		proto: proto, resolver: utils.DefaultNSResolver(), next: next,
+	}
+	return b.Watches(&fv1.FissionTenant{}, &handler.EnqueueRequestForObject{}, builder.WithPredicates(TenantOnboardPredicate())).
+		WatchesRawSource(source.Func(func(_ context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+			// Sources start before workers. Queue staged resources through the
+			// same deduplicating queue as their own watch events.
+			r.enqueue = q.Add
+			return nil
+		})).Complete(r)
+}
+
+type tenantReplay struct {
+	cache, reader client.Reader
+	scheme        *runtime.Scheme
+	proto         client.Object
+	resolver      *utils.NamespaceResolver
+	next          reconcile.Reconciler
+	enqueue       func(reconcile.Request)
+}
+
+func (r *tenantReplay) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	if req.Namespace != "" || req.Name == "" {
+		return r.next.Reconcile(ctx, req)
+	}
+	ft := &fv1.FissionTenant{}
+	if err := r.cache.Get(ctx, req.NamespacedName, ft); err != nil {
+		return reconcile.Result{}, client.IgnoreNotFound(err)
+	}
+	reqs, err := r.staged(ctx, ft)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	for _, key := range reqs {
+		r.enqueue(key)
+	}
+	return reconcile.Result{}, nil
 }
 
 // tenantScopedPredicates appends MembershipPredicate when the Fission-CRD cache is
@@ -138,14 +182,13 @@ func TenantOnboardPredicate() predicate.Predicate {
 
 // TenantReenqueueHandler maps a current FissionTenant to staged resources.
 // Supply an uncached reader for both reads. Manager-backed controllers
-// should use TenantReenqueueHandlerForManager to share the resolver cache.
+// should use CompleteTenantScoped so list failures are retried.
 func TenantReenqueueHandler(reader client.Reader, scheme *runtime.Scheme, proto client.Object) handler.EventHandler {
 	return handler.EnqueueRequestsFromMapFunc(tenantReenqueueMapFunc(reader, reader, scheme, proto, utils.DefaultNSResolver()))
 }
 
-// TenantReenqueueHandlerForManager admits a current tenant before listing
-// its existing resources. This closes the gap between the membership
-// predicate dropping a staged resource and its next spec change.
+// TenantReenqueueHandlerForManager maps a tenant once. Prefer
+// CompleteTenantScoped for controllers that need retries.
 // Use the same informer as resolver-sync for the tenant check. Read the
 // staged resources directly from the API because their informer may lag.
 func TenantReenqueueHandlerForManager(mgr ctrl.Manager, proto client.Object) handler.EventHandler {
@@ -153,60 +196,72 @@ func TenantReenqueueHandlerForManager(mgr ctrl.Manager, proto client.Object) han
 }
 
 func tenantReenqueueMapFunc(cache, reader client.Reader, scheme *runtime.Scheme, proto client.Object, resolver *utils.NamespaceResolver) handler.MapFunc {
+	r := tenantReplay{cache: cache, reader: reader, scheme: scheme, proto: proto, resolver: resolver}
 	return func(ctx context.Context, tenantObj client.Object) []reconcile.Request {
 		ft, ok := tenantObj.(*fv1.FissionTenant)
-		if !ok || ft.Spec.Namespace == "" || !ft.DeletionTimestamp.IsZero() {
-			return nil
-		}
-		ns := ft.Spec.Namespace
-		// An old add can be delivered after resolver-sync processed a delete
-		// or replacement. Only the current live object may admit the namespace.
-		current, err := resolver.AddTenantIfCurrent(ns, func() (bool, error) {
-			live := &fv1.FissionTenant{}
-			if err := cache.Get(ctx, client.ObjectKeyFromObject(ft), live); err != nil {
-				return false, client.IgnoreNotFound(err)
-			}
-			return live.UID == ft.UID && live.Spec.Namespace == ns && live.DeletionTimestamp.IsZero(), nil
-		})
-		if err != nil {
-			log.FromContext(ctx).Error(err, "checking tenant membership", "tenant", ft.Name)
-			return nil
-		}
-		if !current {
-			return nil
-		}
-
-		// List the proto's CRs in ns and enqueue them. Build the List type for
-		// proto from the scheme (e.g. Function → FunctionList).
-		gvk, err := apiutil.GVKForObject(proto, scheme)
-		if err != nil {
-			return nil
-		}
-		gvk.Kind += "List"
-		listObj, err := scheme.New(gvk)
-		if err != nil {
-			return nil
-		}
-		list, ok := listObj.(client.ObjectList)
 		if !ok {
 			return nil
 		}
-		if err := reader.List(ctx, list, client.InNamespace(ns)); err != nil {
-			log.FromContext(ctx).Error(err, "listing staged resources", "namespace", ns, "kind", gvk.Kind)
+		reqs, err := r.staged(ctx, ft)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "listing staged resources", "tenant", ft.Name)
 			return nil
 		}
-		if !resolver.IsTenant(ns) {
-			return nil
-		}
-		var reqs []reconcile.Request
-		_ = apimeta.EachListItem(list, func(o runtime.Object) error {
-			if m, err := apimeta.Accessor(o); err == nil {
-				reqs = append(reqs, reconcile.Request{Namespace: m.GetNamespace(), Name: m.GetName()})
-			}
-			return nil
-		})
-		log.FromContext(ctx).Info("tenant onboarded: re-enqueueing namespace CRs",
-			"namespace", ns, "kind", gvk.Kind, "count", len(reqs))
 		return reqs
 	}
+}
+
+// Revalidate under the resolver's publication lock. The tenant might
+// have been removed or replaced since the worker read its key.
+func (r *tenantReplay) staged(ctx context.Context, ft *fv1.FissionTenant) ([]reconcile.Request, error) {
+	if ft.Spec.Namespace == "" || !ft.DeletionTimestamp.IsZero() {
+		return nil, nil
+	}
+	ns := ft.Spec.Namespace
+	// An old add can be delivered after resolver-sync processed a delete
+	// or replacement. Only the current live object may admit the namespace.
+	current, err := r.resolver.AddTenantIfCurrent(ns, func() (bool, error) {
+		live := &fv1.FissionTenant{}
+		if err := r.cache.Get(ctx, client.ObjectKeyFromObject(ft), live); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		return live.UID == ft.UID && live.Spec.Namespace == ns && live.DeletionTimestamp.IsZero(), nil
+	})
+	if err != nil || !current {
+		return nil, err
+	}
+
+	gvk, err := apiutil.GVKForObject(r.proto, r.scheme)
+	if err != nil {
+		return nil, err
+	}
+	gvk.Kind += "List"
+	obj, err := r.scheme.New(gvk)
+	if err != nil {
+		return nil, err
+	}
+	list, ok := obj.(client.ObjectList)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a resource list", gvk)
+	}
+	if err := r.reader.List(ctx, list, client.InNamespace(ns)); err != nil {
+		return nil, fmt.Errorf("listing staged %s in %s: %w", gvk.Kind, ns, err)
+	}
+	if !r.resolver.IsTenant(ns) {
+		return nil, nil
+	}
+	var reqs []reconcile.Request
+	err = apimeta.EachListItem(list, func(o runtime.Object) error {
+		m, err := apimeta.Accessor(o)
+		if err != nil {
+			return err
+		}
+		reqs = append(reqs, reconcile.Request{Namespace: m.GetNamespace(), Name: m.GetName()})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	log.FromContext(ctx).Info("tenant onboarded: re-enqueueing namespace CRs", "namespace", ns, "kind", gvk.Kind, "count", len(reqs))
+	return reqs, nil
 }

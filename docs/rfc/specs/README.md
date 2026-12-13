@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `tenantreplay.tla` | Staged resources after transient list errors | Dynamic tenancy |
 | `tenantrefresh.tla` | Tenant cache reads and membership publication | Dynamic tenancy |
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
@@ -153,6 +154,19 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Retry staged resources on tenant onboarding
+
+`tenantreplay` starts with one staged resource whose original event arrived before onboarding.
+A single tenant key enters the resource controller queue.
+List errors must leave that key eligible for retry.
+Each attempt looks up the current tenant and checks membership again after listing.
+`NoLoss` checks delivery for a tenant that stays active.
+`NoStale` checks removal before retry and during a list.
+`Progress` requires the work to finish under fair scheduling and eventual API recovery.
+The model ends at queue insertion and excludes later resource processing and re-enrollment.
+`TestTenantReplayListError` runs a controller-runtime worker through a transient list failure.
+`TestTenantReplayRemovalBeforeRetry` and `TestTenantRemovalDuringList` cover the two removal windows.
 
 ## Tenant membership under delayed callbacks
 
@@ -655,6 +669,9 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `tenantreplay-drop.cfg` consumes the only notification on error and violates `NoLoss`.
+- `tenantreplay-lookup.cfg` retries a removed tenant without checking the cache and violates `NoStale`.
+- `tenantreplay-list.cfg` enqueues resources after removal during the list and violates `NoStale`.
 - `tenantrefresh-order.cfg` publishes an older cache read last and violates `Converged`.
 - `tenantrefresh-callback.cfg` trusts an old onboarding notification and violates `Converged`.
 - `tenantrefresh-termination.cfg` counts a terminating tenant and violates `Converged`.

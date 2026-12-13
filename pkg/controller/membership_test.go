@@ -7,16 +7,22 @@ package controller
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/utils"
@@ -182,4 +188,87 @@ func TestTenantRemovalDuringList(t *testing.T) {
 	require.True(t, listed)
 	assert.Empty(t, reqs)
 	assert.False(t, r.IsTenant("team"))
+}
+
+func TestTenantReplayListError(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	require.NoError(t, fv1.AddToScheme(scheme))
+	ft := &fv1.FissionTenant{Name: "tenant", UID: "one", Spec: fv1.FissionTenantSpec{Namespace: "team"}}
+	cache := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ft).Build()
+	calls := 0
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&fv1.Function{Namespace: "team", Name: "staged"}).
+		WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			calls++
+			if calls == 1 {
+				return assert.AnError
+			}
+			return c.List(ctx, list, opts...)
+		}}).Build()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		received := make(chan reconcile.Request, 1)
+		r := &tenantReplay{cache: cache, reader: reader, scheme: scheme, proto: &fv1.Function{}, resolver: &utils.NamespaceResolver{},
+			next: reconcile.Func(func(_ context.Context, key reconcile.Request) (reconcile.Result, error) {
+				received <- key
+				return reconcile.Result{}, nil
+			})}
+		worker, err := ctrlcontroller.NewUnmanaged("test-tenant-replay", ctrlcontroller.Options{Reconciler: r, SkipNameValidation: new(true)})
+		require.NoError(t, err)
+		require.NoError(t, worker.Watch(source.Func(func(_ context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+			r.enqueue = q.Add
+			q.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ft)})
+			return nil
+		})))
+		done := make(chan error, 1)
+		go func() { done <- worker.Start(ctx) }()
+		select {
+		case key := <-received:
+			assert.Equal(t, "team", key.Namespace)
+			assert.Equal(t, "staged", key.Name)
+		case <-ctx.Done():
+			t.Error("staged resource lost after transient list error")
+		}
+		cancel()
+		require.NoError(t, <-done)
+		assert.Equal(t, 2, calls)
+	})
+}
+
+func TestTenantReplayRemovalBeforeRetry(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	require.NoError(t, fv1.AddToScheme(scheme))
+	ft := &fv1.FissionTenant{Name: "tenant", UID: "one", Spec: fv1.FissionTenantSpec{Namespace: "team"}}
+	cache := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ft).Build()
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+		return assert.AnError
+	}}).Build()
+	r := &tenantReplay{cache: cache, reader: reader, scheme: scheme, proto: &fv1.Function{}, resolver: &utils.NamespaceResolver{}}
+	key := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ft)}
+	_, err := r.Reconcile(t.Context(), key)
+	require.ErrorIs(t, err, assert.AnError)
+	require.NoError(t, cache.Delete(t.Context(), ft))
+	r.resolver.RemoveTenant("team")
+	_, err = r.Reconcile(t.Context(), key)
+	require.NoError(t, err)
+	assert.False(t, r.resolver.IsTenant("team"))
+}
+
+// MCP uses the empty key to withdraw inactive tools. It must still reach
+// the resource reconciler, as must a Function named after its tenant.
+func TestTenantReplayDispatch(t *testing.T) {
+	t.Parallel()
+	var seen []reconcile.Request
+	r := tenantReplay{next: reconcile.Func(func(_ context.Context, req reconcile.Request) (reconcile.Result, error) {
+		seen = append(seen, req)
+		return reconcile.Result{}, assert.AnError
+	})}
+	requests := []reconcile.Request{{}, {NamespacedName: client.ObjectKey{Name: "team", Namespace: "team"}}}
+	for _, req := range requests {
+		_, err := r.Reconcile(t.Context(), req)
+		assert.ErrorIs(t, err, assert.AnError)
+	}
+	assert.Equal(t, requests, seen)
 }

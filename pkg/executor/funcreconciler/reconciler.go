@@ -322,14 +322,5 @@ func RegisterReconciler(mgr ctrl.Manager, logger logr.Logger, executorTypes map[
 			builder.WithPredicates(deleteOnlyPredicate)).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(ownedObjectToFunction),
 			builder.WithPredicates(deleteOnlyPredicate))
-	if utils.CrdWatchClusterWide() {
-		// Re-converge a namespace's Functions when it is onboarded at runtime: the
-		// membership predicate above otherwise permanently drops a Function whose
-		// event predated the tenant. Mirrors controller.RegisterTenantScoped (this
-		// reconciler builds its own controller, so it wires the watch directly).
-		b = b.Watches(&fv1.FissionTenant{},
-			controller.TenantReenqueueHandlerForManager(mgr, &fv1.Function{}),
-			builder.WithPredicates(controller.TenantOnboardPredicate()))
-	}
-	return b.Complete(r)
+	return controller.CompleteTenantScoped(mgr, b, &fv1.Function{}, r)
 }

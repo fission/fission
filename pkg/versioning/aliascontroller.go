@@ -94,13 +94,7 @@ func RegisterAliasReconciler(mgr ctrl.Manager, logger logr.Logger) error {
 		Watches(&fv1.Environment{}, handler.EnqueueRequestsFromMapFunc(r.mapEnvToAliases),
 			builder.WithPredicates(envPredicates...))
 
-	if utils.CrdWatchClusterWide() {
-		b = b.Watches(&fv1.FissionTenant{},
-			controller.TenantReenqueueHandlerForManager(mgr, &fv1.FunctionAlias{}),
-			builder.WithPredicates(controller.TenantOnboardPredicate()))
-	}
-
-	return b.Complete(r)
+	return controller.CompleteTenantScoped(mgr, b, &fv1.FunctionAlias{}, r)
 }
 
 // A Function can be replaced without any version or alias changing.

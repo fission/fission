@@ -273,13 +273,7 @@ func RegisterRetentionGCReconciler(mgr ctrl.Manager, logger logr.Logger, clients
 		Watches(&fv1.FunctionAlias{}, handler.EnqueueRequestsFromMapFunc(r.mapAliasToFunction),
 			builder.WithPredicates(aliasPredicates...))
 
-	if utils.CrdWatchClusterWide() {
-		b = b.Watches(&fv1.FissionTenant{},
-			controller.TenantReenqueueHandlerForManager(mgr, &fv1.Function{}),
-			builder.WithPredicates(controller.TenantOnboardPredicate()))
-	}
-
-	return b.Complete(r)
+	return controller.CompleteTenantScoped(mgr, b, &fv1.Function{}, r)
 }
 
 // versionCreatePredicate admits only FunctionVersion Create events -- see
