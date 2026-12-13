@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	ferror "github.com/fission/fission/pkg/error"
@@ -105,16 +107,44 @@ func TestCacheConcurrentAccess(t *testing.T) {
 }
 
 func TestCacheExpiryService(t *testing.T) {
-	// expiry 200ms. interval should be 200ms (clamped to 100ms min).
-	c := MakeCache[string, string](200*time.Millisecond, 0)
-	_, err := c.Set("key", "val")
-	require.NoError(t, err)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := MakeCache[string, string](200*time.Millisecond, 0)
+		for range 2 {
+			_, err := c.Set("key", "val")
+			require.NoError(t, err)
+			time.Sleep(500 * time.Millisecond)
+			synctest.Wait()
+			// Copy filters expired keys. Inspect storage to verify physical removal.
+			assert.Empty(t, c.cache)
+			assert.False(t, c.sweepPending)
+		}
+	})
+}
 
-	// Sleep enough for expiry service to run.
-	// Interval is 200ms. Sleep 500ms.
-	time.Sleep(500 * time.Millisecond)
-
-	// Use Copy to check if item is still there without triggering lazy expiry
-	m := c.Copy()
-	require.Len(t, m, 0)
+func TestCacheExpiryBeforeSweep(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		created, accessed time.Duration
+	}{
+		{name: "creation", created: 10 * time.Millisecond},
+		{name: "access", accessed: 10 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				// Expiry is shorter than the 100 ms minimum sweep interval.
+				c := MakeCache[string, string](tc.created, tc.accessed)
+				c.Upsert("fn", "old")
+				time.Sleep(11 * time.Millisecond)
+				assert.Empty(t, c.Copy())
+				prev, err := c.Set("fn", "new")
+				assert.NoError(t, err)
+				assert.Empty(t, prev)
+				got, err := c.Get("fn")
+				assert.NoError(t, err)
+				assert.Equal(t, "new", got)
+			})
+		})
+	}
 }

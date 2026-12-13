@@ -24,19 +24,17 @@ type (
 		ctimeExpiry         time.Duration
 		atimeExpiry         time.Duration
 		expiryCheckInterval time.Duration
+		sweepPending        bool
 	}
 )
 
 func (c *Cache[K, V]) IsOld(v *Value[V]) bool {
-	if (c.ctimeExpiry != time.Duration(0)) && (time.Since(v.ctime) > c.ctimeExpiry) {
-		return true
-	}
+	return c.expiredAt(v, time.Now())
+}
 
-	if (c.atimeExpiry != time.Duration(0)) && (time.Since(v.atime) > c.atimeExpiry) {
-		return true
-	}
-
-	return false
+func (c *Cache[K, V]) expiredAt(v *Value[V], now time.Time) bool {
+	return (c.ctimeExpiry != 0 && now.Sub(v.ctime) > c.ctimeExpiry) ||
+		(c.atimeExpiry != 0 && now.Sub(v.atime) > c.atimeExpiry)
 }
 
 func MakeCache[K comparable, V any](ctimeExpiry, atimeExpiry time.Duration) *Cache[K, V] {
@@ -52,16 +50,12 @@ func MakeCache[K comparable, V any](ctimeExpiry, atimeExpiry time.Duration) *Cac
 		interval = 100 * time.Millisecond
 	}
 
-	c := &Cache[K, V]{
+	return &Cache[K, V]{
 		cache:               make(map[K]*Value[V]),
 		ctimeExpiry:         ctimeExpiry,
 		atimeExpiry:         atimeExpiry,
 		expiryCheckInterval: interval,
 	}
-	if ctimeExpiry != time.Duration(0) || atimeExpiry != time.Duration(0) {
-		go c.expiryService()
-	}
-	return c
 }
 
 func (c *Cache[K, V]) Get(key K) (V, error) {
@@ -74,27 +68,28 @@ func (c *Cache[K, V]) Get(key K) (V, error) {
 		return zero, ferror.MakeError(ferror.ErrorNotFound,
 			fmt.Sprintf("key '%v' not found", key))
 	}
-	if c.IsOld(val) {
+	now := time.Now()
+	if c.expiredAt(val, now) {
 		delete(c.cache, key)
 		return zero, ferror.MakeError(ferror.ErrorNotFound,
 			fmt.Sprintf("key '%v' expired (atime %v)", key, val.atime))
 	}
 	// update atime
-	val.atime = time.Now()
+	val.atime = now
 	return val.value, nil
 }
 
-// if key exists in the cache, the new value is NOT set; instead an
-// error and the old value are returned
+// Set inserts a missing or expired key. A live key returns its value and an error.
 func (c *Cache[K, V]) Set(key K, value V) (V, error) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	now := time.Now()
-	if val, ok := c.cache[key]; ok {
+	if val, ok := c.cache[key]; ok && !c.expiredAt(val, now) {
 		val.atime = now
 		return val.value, ferror.MakeError(ferror.ErrorNameExists, "key already exists")
 	}
+	c.scheduleSweep()
 	c.cache[key] = &Value[V]{
 		value: value,
 		ctime: now,
@@ -109,6 +104,7 @@ func (c *Cache[K, V]) Upsert(key K, value V) {
 	defer c.lock.Unlock()
 
 	now := time.Now()
+	c.scheduleSweep()
 	c.cache[key] = &Value[V]{
 		value: value,
 		ctime: now,
@@ -127,23 +123,37 @@ func (c *Cache[K, V]) Copy() map[K]V {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
+	now := time.Now()
 	mapCopy := make(map[K]V, len(c.cache))
 	for k, v := range c.cache {
-		mapCopy[k] = v.value
+		if !c.expiredAt(v, now) {
+			mapCopy[k] = v.value
+		}
 	}
 	return mapCopy
 }
 
-func (c *Cache[K, V]) expiryService() {
-	ticker := time.NewTicker(c.expiryCheckInterval)
-	defer ticker.Stop()
-	for range ticker.C {
-		c.lock.Lock()
-		for k, v := range c.cache {
-			if c.IsOld(v) {
-				delete(c.cache, k)
-			}
+// scheduleSweep runs under the write lock. Keep at most one timer pending
+// and release the cache after its last entry expires.
+func (c *Cache[K, V]) scheduleSweep() {
+	if c.sweepPending || (c.ctimeExpiry == 0 && c.atimeExpiry == 0) {
+		return
+	}
+	c.sweepPending = true
+	time.AfterFunc(c.expiryCheckInterval, c.sweep)
+}
+
+func (c *Cache[K, V]) sweep() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.sweepPending = false
+	now := time.Now()
+	for k, v := range c.cache {
+		if c.expiredAt(v, now) {
+			delete(c.cache, k)
 		}
-		c.lock.Unlock()
+	}
+	if len(c.cache) != 0 {
+		c.scheduleSweep()
 	}
 }
