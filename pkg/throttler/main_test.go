@@ -11,8 +11,5 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m,
-		// expiryService runs for the lifetime of a Throttler with no shutdown hook.
-		goleak.IgnoreTopFunction("github.com/fission/fission/pkg/throttler.(*Throttler).expiryService"),
-	)
+	goleak.VerifyTestMain(m)
 }
