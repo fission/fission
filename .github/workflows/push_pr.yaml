@@ -367,14 +367,12 @@ jobs:
           # (TestRustEnv); no code-only path.
           RUST_RUNTIME_IMAGE: ghcr.io/fission/rust-env
           RUST_BUILDER_IMAGE: ghcr.io/fission/rust-builder
-          # JVM (Spring Boot) via the builder path (TestJavaBuilder); the
-          # jar-deploy test (TestJavaEnv) stays skipped without JAVA_HELLO_JAR_PATH.
-          JVM_RUNTIME_IMAGE: ghcr.io/fission/jvm-env
-          JVM_BUILDER_IMAGE: ghcr.io/fission/jvm-builder
-          # JVM Jersey via the builder path (TestJVMJerseyBuilder); the
-          # jar-deploy test (TestJVMJerseyEnv) stays skipped without JVM_JERSEY_JAR_PATH.
-          JVM_JERSEY_RUNTIME_IMAGE: ghcr.io/fission/jvm-jersey-env-25
-          JVM_JERSEY_BUILDER_IMAGE: ghcr.io/fission/jvm-jersey-builder-25
+          # Keep the paired runtimes and builders on the release that fixes
+          # multi-release JAR loading in both Java environments.
+          JVM_RUNTIME_IMAGE: ghcr.io/fission/jvm-env:1.32.1
+          JVM_BUILDER_IMAGE: ghcr.io/fission/jvm-builder:1.32.1
+          JVM_JERSEY_RUNTIME_IMAGE: ghcr.io/fission/jvm-jersey-env-25:1.32.1
+          JVM_JERSEY_BUILDER_IMAGE: ghcr.io/fission/jvm-jersey-builder-25:1.32.1
           # TensorFlow Serving runtime (TestTensorflowServingEnv): deploys the
           # vendored half_plus_two SavedModel (deploy archive, no builder). The
           # image is large (~1GB) so it dominates the preload, but the test is
