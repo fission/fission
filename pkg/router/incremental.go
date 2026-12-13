@@ -271,7 +271,11 @@ func (ts *HTTPTriggerSet) deleteTriggerIncremental(key types.NamespacedName) rou
 const aliasFunctionIndex = "spec.functionName"
 
 func aliasFunctionNames(obj client.Object) []string {
-	return []string{obj.(*fv1.FunctionAlias).Spec.FunctionName}
+	alias, ok := obj.(*fv1.FunctionAlias)
+	if !ok {
+		return nil
+	}
+	return []string{alias.Spec.FunctionName}
 }
 
 // Internal alias handlers read sticky settings from the live Function.

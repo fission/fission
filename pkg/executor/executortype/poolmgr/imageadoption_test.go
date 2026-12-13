@@ -96,6 +96,7 @@ func TestImageDeploymentAdoption(t *testing.T) {
 			attempts := 0
 			kube.PrependReactor("delete", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				attempts++
+				// SAFETY: client-go dispatches only delete actions for deployments to this reactor.
 				opts := a.(k8stesting.DeleteAction).GetDeleteOptions()
 				require.NotNil(t, opts.Preconditions)
 				assert.Equal(t, &d.UID, opts.Preconditions.UID)

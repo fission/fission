@@ -103,6 +103,7 @@ func TestServiceCreateConflict(t *testing.T) {
 	gpm, kube := gpmForServiceTest(t)
 	fn := fnForService("hello", 2)
 	kube.PrependReactor("create", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		// SAFETY: the typed services client sends a create action carrying a *corev1.Service.
 		older := action.(k8stesting.CreateAction).GetObject().(*corev1.Service).DeepCopy()
 		older.Spec.Selector[fv1.FUNCTION_GENERATION] = "1"
 		resource := action.GetResource()

@@ -354,6 +354,7 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 			var scale *autoscalingv1.Scale
 			kc.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				require.Equal(t, "scale", action.GetSubresource())
+				// SAFETY: the update reactor checks the scale subresource above, so the payload is a *Scale.
 				scale = action.(k8stesting.UpdateAction).GetObject().(*autoscalingv1.Scale)
 				attempts++
 				if name == "scale conflict" {
@@ -536,6 +537,7 @@ func TestDrainPodIdentity(t *testing.T) {
 				// The fake accepts UID changes. Check the API preconditions
 				// here and simulate a conflict when a replacement is live.
 				kc.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					// SAFETY: client-go dispatches only patch actions for pods to this reactor.
 					assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"original","annotations":{"%s":null},"labels":{"%s":null}}}`, fv1.SERVE_PENDING_ANNOTATION, fv1.SERVED_LABEL), string(a.(k8stesting.PatchAction).GetPatch()))
 					if phase == "before patch" {
 						return true, nil, k8sErrs.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)
@@ -544,6 +546,7 @@ func TestDrainPodIdentity(t *testing.T) {
 				})
 				failNext := phase == "retry"
 				kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					// SAFETY: client-go dispatches only delete actions for pods to this reactor.
 					pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
 					assert.Equal(t, &metav1.Preconditions{UID: &ref.UID}, pre)
 					if failNext {

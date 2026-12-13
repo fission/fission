@@ -151,6 +151,7 @@ func TestFailedClaimCleanup(t *testing.T) {
 				res := apiv1.SchemeGroupVersion.WithResource("pods")
 				first := true
 				kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					// SAFETY: client-go dispatches only delete actions for pods to this reactor.
 					pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
 					assert.Equal(t, &metav1.Preconditions{UID: &pod.UID}, pre)
 					if first {
@@ -198,6 +199,7 @@ func TestIstioClaimCleanupConflict(t *testing.T) {
 	gp := &GenericPool{kubernetesClient: kc, logger: logr.Discard(), fnNamespace: pod.Namespace, env: newTestEnv(), useIstio: true}
 	conflict := apierrors.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)
 	kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		// SAFETY: client-go dispatches only delete actions for pods to this reactor.
 		assert.Equal(t, &metav1.Preconditions{UID: &pod.UID}, a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions)
 		return true, nil, conflict
 	})

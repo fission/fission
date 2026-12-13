@@ -55,6 +55,7 @@ func TestPoolPodControllerPodCleanup(t *testing.T) {
 			// The fake client does not enforce UID preconditions.
 			failOnce := tc.transient
 			kube.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				// SAFETY: client-go dispatches only delete actions for pods to this reactor.
 				opts := a.(k8stesting.DeleteAction).GetDeleteOptions()
 				require.NotNil(t, opts.Preconditions)
 				require.Equal(t, new(types.UID("A")), opts.Preconditions.UID)

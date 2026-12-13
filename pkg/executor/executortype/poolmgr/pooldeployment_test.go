@@ -63,6 +63,7 @@ func TestPoolDeploymentUpdate(t *testing.T) {
 			attempts := 0
 			kc.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				attempts++
+				// SAFETY: the typed deployments client sends an update action carrying a *appsv1.Deployment.
 				got := action.(k8stesting.UpdateAction).GetObject().(*appsv1.Deployment)
 				assert.Equal(t, cached.UID, got.UID)
 				assert.Equal(t, cached.Finalizers, got.Finalizers)
@@ -111,7 +112,9 @@ func TestPoolDeploymentDeletePrecondition(t *testing.T) {
 	require.NoError(t, gp.destroy(t.Context()))
 	actions := kc.Actions()
 	require.Len(t, actions, 1)
-	opts := actions[0].(k8stesting.DeleteAction).GetDeleteOptions()
+	action, ok := actions[0].(k8stesting.DeleteAction)
+	require.True(t, ok, "destroy should delete the deployment")
+	opts := action.GetDeleteOptions()
 	require.NotNil(t, opts.Preconditions)
 	require.NotNil(t, opts.Preconditions.UID)
 	assert.Equal(t, gp.deployment.UID, *opts.Preconditions.UID)

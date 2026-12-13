@@ -97,8 +97,8 @@ func TestPoolServiceDeletion(t *testing.T) {
 			require.NoError(t, err)
 			var deletes []metav1.DeleteOptions
 			for _, a := range kube.Actions() {
-				if a.GetVerb() == "delete" {
-					deletes = append(deletes, a.(k8stesting.DeleteAction).GetDeleteOptions())
+				if deletion, ok := a.(k8stesting.DeleteAction); ok && a.GetVerb() == "delete" {
+					deletes = append(deletes, deletion.GetDeleteOptions())
 				}
 			}
 			if kind == "replacement" {

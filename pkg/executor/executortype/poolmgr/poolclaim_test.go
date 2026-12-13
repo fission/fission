@@ -71,6 +71,7 @@ func TestPoolClaim(t *testing.T) {
 			client := k8sfake.NewSimpleClientset(current, fallback)
 			// The fake patch tracker lacks the API server's version check.
 			client.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				// SAFETY: client-go dispatches only patch actions for pods to this reactor.
 				patch := a.(k8stesting.PatchAction)
 				var obj metav1.PartialObjectMetadata
 				if err := json.Unmarshal(patch.GetPatch(), &obj); err != nil {

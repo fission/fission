@@ -396,14 +396,14 @@ func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) (str
 // PendingError/failRegion — NEVER a fold error, which would livelock the
 // run with no terminal path (decide would never run again).
 // Return a caught seed failure's target to advance so it can detect cycles.
-func (s *RunState) enterRegion(name string, st fv1.WorkflowState, doc any, deref derefFn) (string, error) {
+func (s *RunState) enterRegion(name string, st fv1.WorkflowState, doc flowDocument, deref derefFn) (string, error) {
 	failEntry := func(cause string) {
 		s.Current = ""
 		s.PendingError = fv1.WorkflowErrPermanentError
 		s.Cause, _ = json.Marshal(cause, docEncOpts)
 	}
 
-	regionInput, err := applyInputPath(st, doc)
+	regionInput, err := applyInputPath(st, doc.value)
 	if err != nil {
 		failEntry(fmt.Sprintf("applying inputPath to region input: %v", err))
 		return "", nil
@@ -418,13 +418,19 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, doc any, deref
 
 	type branchSeed struct {
 		branch fv1.WorkflowBranch
-		input  any
+		input  jsontext.Value
 	}
 	var seeds []branchSeed
 	switch st.Type {
 	case fv1.WorkflowStateParallel:
+		// Parallel branches share the same immutable encoded input.
+		raw, err := json.Marshal(regionInput, docEncOpts)
+		if err != nil {
+			failEntry(fmt.Sprintf("encoding branch 0 input: %v", err))
+			return "", nil
+		}
 		for _, b := range st.Branches {
-			seeds = append(seeds, branchSeed{branch: b, input: regionInput})
+			seeds = append(seeds, branchSeed{branch: b, input: raw})
 		}
 	case fv1.WorkflowStateMap:
 		itemsPath, err := expr.Parse(st.ItemsPath)
@@ -442,8 +448,13 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, doc any, deref
 			failEntry(fmt.Sprintf("map has %d items; at most %d in v1", len(arr), maxMapItems))
 			return "", nil
 		}
-		for _, item := range arr {
-			seeds = append(seeds, branchSeed{branch: st.Branches[0], input: item})
+		for i, item := range arr {
+			raw, err := json.Marshal(item, docEncOpts)
+			if err != nil {
+				failEntry(fmt.Sprintf("encoding branch %d input: %v", i, err))
+				return "", nil
+			}
+			seeds = append(seeds, branchSeed{branch: st.Branches[0], input: raw})
 		}
 	}
 
@@ -461,12 +472,7 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, doc any, deref
 			// (retryPolicy falls back to Spec.DefaultRetry).
 			DefaultRetry: s.Spec.DefaultRetry,
 		}
-		raw, err := json.Marshal(seed.input, docEncOpts)
-		if err != nil {
-			failEntry(fmt.Sprintf("encoding branch %d input: %v", i, err))
-			return "", nil
-		}
-		mini.Doc = raw
+		mini.Doc = seed.input
 		if err := mini.advance(seed.branch.StartAt, deref); err != nil {
 			return "", fmt.Errorf("branch %d: %w", i, err)
 		}
@@ -600,7 +606,7 @@ func (s *RunState) advance(to string, deref derefFn) error {
 		switch st.Type {
 		case fv1.WorkflowStateChoice, fv1.WorkflowStateParallel, fv1.WorkflowStateMap:
 			if len(seen) == 0 {
-				input = sha256.Sum256(raw)
+				input = sha256.Sum256(doc.raw)
 			}
 			key := visit{state: to, input: input}
 			if _, repeated := seen[key]; repeated {
@@ -625,7 +631,7 @@ func (s *RunState) advance(to string, deref derefFn) error {
 			if err != nil {
 				return err
 			}
-			input = sha256.Sum256(s.Doc)
+			input = sha256.Sum256(doc.raw)
 			to = next
 		case fv1.WorkflowStateSucceed:
 			s.Current = ""
@@ -636,7 +642,7 @@ func (s *RunState) advance(to string, deref derefFn) error {
 			s.PendingError = fv1.WorkflowErrFailed
 			return nil
 		case fv1.WorkflowStateChoice:
-			next, matched := evalChoice(st, doc)
+			next, matched := evalChoice(st, doc.value)
 			if !matched {
 				s.Current = ""
 				s.PendingError = fv1.WorkflowErrNoChoiceMatched
@@ -655,7 +661,8 @@ func (s *RunState) currentDoc(deref derefFn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return decodeDocument(raw)
+	doc, err := decodeDocument(raw)
+	return doc.value, err
 }
 
 func (s *RunState) documentBytes(deref derefFn) (jsontext.Value, error) {
@@ -672,15 +679,22 @@ func (s *RunState) documentBytes(deref derefFn) (jsontext.Value, error) {
 	return raw, nil
 }
 
-func decodeDocument(raw jsontext.Value) (any, error) {
+// Keep the encoded bytes used for cycle detection with the JSON tree
+// used for path evaluation. A Catch transition replaces both together.
+type flowDocument struct {
+	raw   jsontext.Value
+	value any
+}
+
+func decodeDocument(raw jsontext.Value) (flowDocument, error) {
 	if len(raw) == 0 {
-		return nil, nil
+		return flowDocument{}, nil
 	}
 	var doc any
 	if err := json.Unmarshal(raw, &doc, docDecOpts); err != nil {
-		return nil, fmt.Errorf("decoding flowing document: %w", err)
+		return flowDocument{}, fmt.Errorf("decoding flowing document: %w", err)
 	}
-	return doc, nil
+	return flowDocument{raw: raw, value: doc}, nil
 }
 
 // retryPolicy resolves the effective policy for a state (state override,

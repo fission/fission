@@ -107,6 +107,7 @@ func TestWatchReconnect(t *testing.T) {
 				first, second := watch.NewRaceFreeFake(), watch.NewRaceFreeFake()
 				var versions []string
 				kc.PrependWatchReactor("pods", func(a clienttesting.Action) (bool, watch.Interface, error) {
+					// SAFETY: PrependWatchReactor receives only client-go WatchAction values.
 					versions = append(versions, a.(clienttesting.WatchAction).GetWatchRestrictions().ResourceVersion)
 					switch len(versions) {
 					case 1:

@@ -398,6 +398,7 @@ func TestAdoptPodReplacement(t *testing.T) {
 	kc.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		// The fake does not enforce UID immutability. Verify the patch
 		// and simulate the API rejecting a write to the replacement.
+		// SAFETY: client-go dispatches only patch actions for pods to this reactor.
 		assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"listed","annotations":{"%s":"new"}}}`,
 			fv1.EXECUTOR_INSTANCEID_LABEL), string(a.(k8stesting.PatchAction).GetPatch()))
 		return true, nil, apierrors.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)

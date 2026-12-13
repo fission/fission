@@ -25,6 +25,7 @@ func TestWatchLabelSelector(t *testing.T) {
 			kc := fake.NewClientset()
 			var selectors []labels.Selector
 			kc.PrependWatchReactor("*", func(a clienttesting.Action) (bool, watch.Interface, error) {
+				// SAFETY: PrependWatchReactor receives only client-go WatchAction values.
 				selectors = append(selectors, a.(clienttesting.WatchAction).GetWatchRestrictions().Labels)
 				return true, watch.NewRaceFreeFake(), nil
 			})

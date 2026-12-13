@@ -204,6 +204,7 @@ func TestCleanupOrphanedConcurrentChange(t *testing.T) {
 					current.UID = "replacement"
 				}
 				require.NoError(t, client.Tracker().Update(resource, current, reaperNS))
+				// SAFETY: client-go dispatches only delete actions for services to this reactor.
 				pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
 				assert.Equal(t, &metav1.Preconditions{UID: &svc.UID, ResourceVersion: &svc.ResourceVersion}, pre)
 				if pre != nil && ((pre.UID != nil && *pre.UID != current.UID) ||

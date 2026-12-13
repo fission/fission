@@ -38,7 +38,7 @@ func (a *aliasFixture) processNext(t *testing.T, tool *FunctionToolReconciler) {
 	require.NoError(t, err)
 }
 
-func newAliasReconciler(t *testing.T, objs ...client.Object) (*aliasFixture, *FunctionToolReconciler, *Registry, client.Client) {
+func newAliasReconciler(t *testing.T, objs ...client.Object) (*aliasFixture, *FunctionToolReconciler, *Registry, client.WithWatch) {
 	t.Helper()
 	c := fake.NewClientBuilder().
 		WithScheme(scheme.Scheme).
@@ -199,7 +199,7 @@ func TestAliasRepointDuringFunctionRead(t *testing.T) {
 	read, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
 	defer resume()
-	tool.client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+	tool.client = interceptor.NewClient(c, interceptor.Funcs{
 		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			err := cl.Get(ctx, key, obj, opts...)
 			if key.Name == "v1" {

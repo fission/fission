@@ -571,6 +571,7 @@ func TestAdoptFunctionServices(t *testing.T) {
 				v.Spec.FunctionGeneration = 2
 			case "stamp conflict":
 				kube.PrependReactor("update", "services", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					// SAFETY: the typed services client sends an update action carrying a *apiv1.Service.
 					obj := a.(k8stesting.UpdateAction).GetObject().(*apiv1.Service)
 					assert.Equal(t, svc.UID, obj.UID)
 					assert.Equal(t, svc.ResourceVersion, obj.ResourceVersion)
