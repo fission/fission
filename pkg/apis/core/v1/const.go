@@ -413,9 +413,10 @@ const (
 	// controller binds them to the *TenantWorkloadClusterRole below per namespace.
 	// FissionRouterSA is the router's data-plane SA, bound to
 	// RouterDataplaneTenantClusterRole for EndpointSlice + Service reads.
-	FissionExecutorSA   = "fission-executor"
-	FissionBuildermgrSA = "fission-buildermgr"
-	FissionRouterSA     = "fission-router"
+	FissionExecutorSA    = "fission-executor"
+	FissionBuildermgrSA  = "fission-buildermgr"
+	FissionKubeWatcherSA = "fission-kubewatcher"
+	FissionRouterSA      = "fission-router"
 
 	// The *TenantWorkloadClusterRole names are the fixed-name ClusterRoles
 	// (chart-rendered only in dynamic mode) holding the per-namespace rules a
@@ -432,6 +433,7 @@ const (
 	FetcherTenantWorkloadClusterRole          = "fission-fetcher-tenant-workload"
 	BuilderTenantWorkloadClusterRole          = "fission-builder-tenant-workload"
 	FetcherWebsocketTenantWorkloadClusterRole = "fission-fetcher-websocket-tenant-workload"
+	KubeWatcherTenantClusterRole              = "fission-kubewatcher-tenant"
 	RouterDataplaneTenantClusterRole          = "fission-router-dataplane-tenant"
 )
 

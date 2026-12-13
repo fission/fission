@@ -124,7 +124,7 @@ func namespaceRBACObjects(ns, releaseNamespace string, owner metav1.OwnerReferen
 		clusterRoleBinding(fetcherWebsocketRoleName, fv1.FissionFetcherSA, ns, fv1.FetcherWebsocketTenantWorkloadClusterRole),
 	}
 
-	// Bind the executor, buildermgr, and router (release-namespace SAs) to their
+	// Bind the executor, buildermgr, kubewatcher, and router (release-namespace SAs) to their
 	// workload ClusterRoles so they can create/manage workloads (executor,
 	// buildermgr) or read EndpointSlices + Services (router) in this tenant
 	// namespace — the dynamic equivalent of the chart's per-namespace kubernetes
@@ -137,6 +137,7 @@ func namespaceRBACObjects(ns, releaseNamespace string, owner metav1.OwnerReferen
 		objs = append(objs,
 			clusterRoleBinding("fission-executor-workload", fv1.FissionExecutorSA, releaseNamespace, fv1.ExecutorTenantWorkloadClusterRole),
 			clusterRoleBinding("fission-buildermgr-workload", fv1.FissionBuildermgrSA, releaseNamespace, fv1.BuildermgrTenantWorkloadClusterRole),
+			clusterRoleBinding("fission-kubewatcher-watch", fv1.FissionKubeWatcherSA, releaseNamespace, fv1.KubeWatcherTenantClusterRole),
 			clusterRoleBinding("fission-router-dataplane", fv1.FissionRouterSA, releaseNamespace, fv1.RouterDataplaneTenantClusterRole),
 		)
 	}

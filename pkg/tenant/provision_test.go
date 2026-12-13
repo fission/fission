@@ -62,7 +62,7 @@ func TestEnsureNamespaceRBACCreatesObjects(t *testing.T) {
 	assert.Empty(t, roles.Items, "controller must not author any Role")
 }
 
-// TestEnsureNamespaceRBACBindsWorkloadClusterRoles pins that the executor and
+// TestEnsureNamespaceRBACBindsWorkloadClusterRoles pins that the executor, kubewatcher and
 // buildermgr (release-namespace SAs) get a RoleBinding to their workload
 // ClusterRole in each tenant namespace, so they can manage workloads there under
 // dynamic tenancy. The binding is scoped to the namespace (RoleBinding, not
@@ -77,6 +77,7 @@ func TestEnsureNamespaceRBACBindsWorkloadClusterRoles(t *testing.T) {
 		sa          string
 		clusterRole string
 	}{
+		{"fission-kubewatcher-watch", fv1.FissionKubeWatcherSA, fv1.KubeWatcherTenantClusterRole},
 		{"fission-executor-workload", fv1.FissionExecutorSA, fv1.ExecutorTenantWorkloadClusterRole},
 		{"fission-buildermgr-workload", fv1.FissionBuildermgrSA, fv1.BuildermgrTenantWorkloadClusterRole},
 	}
@@ -127,6 +128,7 @@ func TestEnsureNamespaceRBACSkipsWorkloadBindingsWithoutReleaseNS(t *testing.T) 
 	rb := &rbacv1.RoleBinding{}
 	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: "fission-executor-workload"}, rb)),
 		"workload binding must be skipped when the release namespace is unknown")
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: "fission-kubewatcher-watch"}, &rbacv1.RoleBinding{})))
 	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: "fission-router-dataplane"}, &rbacv1.RoleBinding{})),
 		"router dataplane binding must be skipped when the release namespace is unknown")
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: fetcherRoleName}, &rbacv1.RoleBinding{}),
@@ -156,6 +158,7 @@ func TestDeleteNamespaceRBACRemovesManaged(t *testing.T) {
 	rb := &rbacv1.RoleBinding{}
 	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: fetcherRoleName}, rb)), "fetcher RoleBinding must be deleted")
 	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: builderRoleName}, rb)), "builder RoleBinding must be deleted")
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: "fission-kubewatcher-watch"}, &rbacv1.RoleBinding{})))
 	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: "fission-router-dataplane"}, &rbacv1.RoleBinding{})),
 		"router dataplane RoleBinding must be deleted")
 	keys := &corev1.Secret{}
