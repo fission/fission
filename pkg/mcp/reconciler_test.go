@@ -13,19 +13,21 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 )
 
-func newReconciler(t *testing.T, objs ...client.Object) (*FunctionToolReconciler, *Registry, client.Client) {
+func newReconciler(t *testing.T, objs ...client.Object) (*FunctionToolReconciler, *Registry, client.WithWatch) {
 	t.Helper()
 	c := fake.NewClientBuilder().
 		WithScheme(scheme.Scheme).
@@ -645,4 +647,45 @@ func TestToolTenantWithdrawal(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, active.Namespace, current.Namespace)
 	assert.True(t, reg.HasFunction(client.ObjectKeyFromObject(other)))
+}
+
+func TestToolStatusConflict(t *testing.T) {
+	t.Parallel()
+	for _, displace := range []bool{false, true} {
+		t.Run(map[bool]string{false: "retry", true: "displace"}[displace], func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			a := exposedFn("a", &fv1.ToolConfig{ToolName: "shared", Description: "a"})
+			b := exposedFn("b", &fv1.ToolConfig{ToolName: "shared", Description: "b"})
+			r, reg, c := newReconciler(t, a, b)
+			r.enqueue = func(ctrl.Request) {}
+			fail := true
+			r.client = interceptor.NewClient(c, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if fail && sub == "status" {
+						fail = false
+						return apierrors.NewConflict(fv1.Resource("functions"), obj.GetName(), assert.AnError)
+					}
+					return cl.SubResource(sub).Update(ctx, obj, opts...)
+				},
+			})
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)}
+			_, err := r.Reconcile(ctx, req)
+			require.True(t, apierrors.IsConflict(err), "lost status update must requeue the function")
+			entry, ok := reg.Lookup("shared")
+			require.True(t, ok)
+			assert.Equal(t, "b", entry.Description)
+			if displace {
+				_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+				require.NoError(t, err)
+			}
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, c.Get(ctx, req.NamespacedName, b))
+			assert.Equal(t, !displace, conditions.IsTrue(b.Status.Conditions, fv1.FunctionConditionToolExposed))
+			if displace {
+				conflictStatus(t, c, ctx, b.Name)
+			}
+		})
+	}
 }

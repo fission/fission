@@ -39,6 +39,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
+| `toolstatus.tla` | MCP status retries after ownership changes | RFC-0011 |
 | `toolname.tla` | MCP tool name conflicts and owner withdrawal | RFC-0011 |
 | `triggerowner.tla` | HTTPTrigger replacement and stale reconciliation | RFC-0013 |
 | `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
@@ -291,6 +292,15 @@ The model tracks positive exposure for this name only.
 It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
 `TestToolNameHandoff` covers deletion, rename and opt-out.
 `TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
+
+## MCP status conflicts
+
+`toolstatus` models publication after a name handoff.
+A second contender can displace the winner before its status write succeeds.
+Each Function can encounter one write conflict.
+Once the queue drains, only the current winner may report exposure.
+The model assumes one registry and eventual processing of queued work.
+`TestToolStatusConflict` injects a conflict and retries with and without a change of ownership.
 
 ## Replacing an HTTPTrigger
 
@@ -766,6 +776,8 @@ are **expected to fail** — each documents why a guard exists:
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
 - `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
+- `toolstatus-drop.cfg` drops a conflicted write and violates `Converged`.
+- `toolstatus-stale.cfg` retries a stale exposure decision and violates `Converged`.
 - `toolname-conflict.cfg` forgets a rejected contender and violates `Winner`.
 - `toolname-eviction.cfg` forgets an evicted contender and violates `Winner`.
 - `toolname-wake.cfg` omits the retry on release and violates `Winner`.

@@ -37,8 +37,9 @@ var errAliasToolUnavailable = errors.New("alias target does not expose this func
 
 // FunctionToolReconciler keeps the in-memory tool registry and the shared MCP
 // server's tool set in sync with the Function CRDs. It mirrors the timer's
-// reconciler: cache-backed client.Get, IsNotFound → remove, and a best-effort
-// ToolExposed status condition. The UID and generation filter drops the status-only updates this reconciler writes.
+// reconciler: cache-backed client.Get, IsNotFound → remove, and ToolExposed status.
+// The UID and generation filter drops status updates, so a failed write
+// must retry even if no new spec event arrives.
 //
 // It runs on every replica (no leader election): each replica serves tools/list
 // from its own registry, so each must reconcile. The work is idempotent registry
@@ -102,13 +103,12 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		fallback = true
 	} else if errors.Is(err, errAliasToolUnavailable) {
 		r.removeTool(req.NamespacedName)
-		controller.SetConditions(ctx, r.logger, r.client, fn, metav1.Condition{
+		return ctrl.Result{}, controller.UpdateConditions(ctx, r.client, fn, metav1.Condition{
 			Type:    fv1.FunctionConditionToolExposed,
 			Status:  metav1.ConditionFalse,
 			Reason:  fv1.FunctionReasonToolAliasUnavailable,
 			Message: err.Error(),
 		})
-		return ctrl.Result{}, nil
 	} else if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -125,13 +125,12 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		r.logger.Info("refusing to advertise tool: SDK rejects it",
 			"function", req.NamespacedName, "tool", entry.ToolName, "reason", err.Error())
 		r.removeTool(req.NamespacedName)
-		controller.SetConditions(ctx, r.logger, r.client, fn, metav1.Condition{
+		return ctrl.Result{}, controller.UpdateConditions(ctx, r.client, fn, metav1.Condition{
 			Type:    fv1.FunctionConditionToolExposed,
 			Status:  metav1.ConditionFalse,
 			Reason:  fv1.FunctionReasonToolInvalidSchema,
 			Message: "MCP tool input schema is not registrable: " + err.Error(),
 		})
-		return ctrl.Result{}, nil
 	}
 
 	res, oldName, evicted := r.reg.Upsert(entry)
@@ -142,16 +141,16 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// function and surface the conflict so it's visible via kubectl.
 		r.removeTool(req.NamespacedName)
 		r.waitForName(req.NamespacedName, entry.ToolName)
-		r.setConflict(ctx, fn, entry.ToolName)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.setConflict(ctx, fn, entry.ToolName)
 	}
 
 	if evicted != nil {
-		// This function won a contested name from a prior owner. Mark the loser
-		// not-exposed so its condition doesn't lag at True until it next reconciles
-		// (best-effort; its own reconcile will reach the same result).
+		// This function won a contested name from a prior owner.
 		r.waitForName(*evicted, entry.ToolName)
-		r.markEvicted(ctx, *evicted, entry.ToolName)
+		if err := r.markEvicted(ctx, *evicted, entry.ToolName); err != nil {
+			// The winner will no longer see this eviction on a retry.
+			r.enqueue(ctrl.Request{NamespacedName: *evicted})
+		}
 	}
 
 	if oldName != "" && oldName != entry.ToolName {
@@ -162,12 +161,8 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		r.server.ApplyToolDelta([]ToolEntry{entry}, nil)
 	}
 
-	// Best-effort condition; never gates exposure. SetConditions skips the
-	// write when nothing changed -- which is also what makes the reason flip
-	// back to FunctionReasonToolExposed a normal, observable write: the
-	// reconcile right after the alias first resolves takes the non-fallback
-	// branch above, so this call's Reason differs from what's currently on
-	// Status and the update actually lands.
+	// Publish before writing status. A conflict requeues the key so the
+	// next attempt recomputes ownership from the current Function.
 	reason := fv1.FunctionReasonToolExposed
 	message := "exposed as MCP tool " + entry.ToolName
 	if fallback {
@@ -175,13 +170,12 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		message = fmt.Sprintf("exposed as MCP tool %s: alias %q has not resolved a target yet; serving this function's live Tool config directly instead of the alias's snapshot",
 			entry.ToolName, fn.Spec.Tool.Alias)
 	}
-	controller.SetConditions(ctx, r.logger, r.client, fn, metav1.Condition{
+	return ctrl.Result{}, controller.UpdateConditions(ctx, r.client, fn, metav1.Condition{
 		Type:    fv1.FunctionConditionToolExposed,
 		Status:  metav1.ConditionTrue,
 		Reason:  reason,
 		Message: message,
 	})
-	return ctrl.Result{}, nil
 }
 
 // resolveEntry builds the ToolEntry to advertise for fn (which must carry a
@@ -291,8 +285,8 @@ func (r *FunctionToolReconciler) removeTool(nn types.NamespacedName) {
 }
 
 // setConflict marks a function not-exposed because its tool name is taken.
-func (r *FunctionToolReconciler) setConflict(ctx context.Context, fn *fv1.Function, toolName string) {
-	controller.SetConditions(ctx, r.logger, r.client, fn, metav1.Condition{
+func (r *FunctionToolReconciler) setConflict(ctx context.Context, fn *fv1.Function, toolName string) error {
+	return controller.UpdateConditions(ctx, r.client, fn, metav1.Condition{
 		Type:    fv1.FunctionConditionToolExposed,
 		Status:  metav1.ConditionFalse,
 		Reason:  fv1.FunctionReasonToolNameConflict,
@@ -300,14 +294,15 @@ func (r *FunctionToolReconciler) setConflict(ctx context.Context, fn *fv1.Functi
 	})
 }
 
-// markEvicted best-effort marks the function that just lost a contested tool
-// name not-exposed. It re-fetches the object (it may have changed or been
-// deleted); failures are non-gating since the loser's own reconcile reaches the
-// same conclusion.
-func (r *FunctionToolReconciler) markEvicted(ctx context.Context, nn types.NamespacedName, toolName string) {
+// markEvicted records the loss immediately when the previous owner still
+// exposes a tool. A failed write must be retried on the loser's key.
+func (r *FunctionToolReconciler) markEvicted(ctx context.Context, nn types.NamespacedName, toolName string) error {
 	fn := &fv1.Function{}
 	if err := r.client.Get(ctx, nn, fn); err != nil {
-		return
+		return client.IgnoreNotFound(err)
 	}
-	r.setConflict(ctx, fn, toolName)
+	if fn.Spec.Tool == nil {
+		return nil
+	}
+	return r.setConflict(ctx, fn, toolName)
 }
