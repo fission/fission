@@ -7,6 +7,7 @@ package tracker
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -126,4 +127,38 @@ func mockHTTPServer(status int, body string) *httptest.Server {
 		}
 	}
 	return httptest.NewServer(http.HandlerFunc(f))
+}
+
+func TestSendEventMalformedURL(t *testing.T) {
+	t.Parallel()
+	tr := &Tracker{gaAPIURL: "http://[invalid"}
+	err := tr.SendEvent(t.Context(), Event{Category: "cli", Action: "create"})
+	require.Error(t, err)
+}
+
+type failedResponse struct {
+	closed bool
+}
+
+func (r *failedResponse) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (r *failedResponse) Close() error {
+	r.closed = true
+	return nil
+}
+
+func (r *failedResponse) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: r}, nil
+}
+
+func TestSendEventClosesFailedResponse(t *testing.T) {
+	// This test replaces the process-wide client and must run serially.
+	body := &failedResponse{}
+	original := http.DefaultClient
+	t.Cleanup(func() { http.DefaultClient = original })
+	http.DefaultClient = &http.Client{Transport: body}
+	tr := &Tracker{gaAPIURL: "http://tracker.invalid"}
+	err := tr.SendEvent(t.Context(), Event{Category: "cli", Action: "create"})
+	require.ErrorContains(t, err, "response status not ok")
+	require.True(t, body.closed)
 }
