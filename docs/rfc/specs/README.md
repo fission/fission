@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `watchlife.tla` | Kubernetes watch cancellation and reconnect | KubernetesWatchTrigger |
 | `cronowner.tla` | Timer registration and queued delivery | Tenant removal, replacement and shutdown |
 | `publisher.tla` | Webhook publisher worker handoff | Timer and Kubernetes watch triggers |
 | `tenantreplay.tla` | Staged resources after transient list errors | Dynamic tenancy |
@@ -156,6 +157,24 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Kubernetes watch lifetime
+
+`watchlife` models a single subscription with a pending API call, an open stream or a retry delay.
+The controller reserves the subscription before opening a stream so tenant removal can cancel a pending call.
+Only the dispatch loop closes stream handles, including a handle returned after cancellation.
+It closes the failed stream before retrying and keeps outages local to that subscription.
+
+`Owned` counts open handles.
+`Scoped` checks that a withdrawn tenant cannot start or retain an uncancelled subscription.
+`Isolated` rules out process exit on a reconnect failure.
+`Quiescence` requires cancellation to eventually release all handles.
+It assumes an API call eventually returns and the dispatch loop can run.
+The model excludes resolver lag, resource versions and delivery of events already in flight.
+
+`TestStopDuringRestart` and `TestOffboardDuringOpen` hold the API call open across cancellation.
+`TestWatchReconnect` checks cursor handling and retry cancellation.
+`TestKubernetesWatchTriggerDynamicTenant` tests removal and replacement in a cluster.
 
 ## Timer registration lifetime
 
@@ -696,6 +715,11 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `watchlife-late.cfg` leaks the result of a cancelled open and violates `Owned`.
+- `watchlife-error.cfg` retains a failed stream during retry and violates `Owned`.
+- `watchlife-prune.cfg` skips cancellation on withdrawal and violates `Scoped`.
+- `watchlife-admit.cfg` admits a queued start after withdrawal and violates `Scoped`.
+- `watchlife-exit.cfg` terminates the process on a reconnect failure and violates `Isolated`.
 - `cronowner-prune.cfg` retains an inactive schedule and violates `LiveOnly`.
 - `cronowner-late.cfg` lets an update restore a removed schedule and violates `LiveOnly`.
 - `cronowner-cancel.cfg` permits stale delivery and violates `NoOldDelivery`.

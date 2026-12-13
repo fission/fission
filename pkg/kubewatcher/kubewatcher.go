@@ -11,10 +11,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"reflect"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -34,6 +33,9 @@ import (
 
 type (
 	KubeWatcher struct {
+		ctx              context.Context
+		mu               sync.Mutex // serializes registration with resolver cleanup
+		isTenant         func(string) bool
 		logger           logr.Logger
 		watches          map[types.NamespacedName]*watchSubscription
 		kubernetesClient kubernetes.Interface
@@ -43,16 +45,15 @@ type (
 	watchSubscription struct {
 		logger              logr.Logger
 		watch               fv1.KubernetesWatchTrigger
-		kubeWatch           watch.Interface
+		cancel              context.CancelFunc
 		lastResourceVersion string
-		stopped             atomic.Int32
 		kubernetesClient    kubernetes.Interface
 		publisher           publisher.Publisher
 	}
 )
 
 func MakeKubeWatcher(ctx context.Context, logger logr.Logger, kubernetesClient kubernetes.Interface, publisher publisher.Publisher) *KubeWatcher {
-	kw := &KubeWatcher{
+	kw := &KubeWatcher{ctx: ctx,
 		logger:           logger.WithName("kube_watcher"),
 		watches:          make(map[types.NamespacedName]*watchSubscription),
 		kubernetesClient: kubernetesClient,
@@ -134,95 +135,87 @@ func createKubernetesWatch(ctx context.Context, kubeClient kubernetes.Interface,
 	return wi, err
 }
 
-// addWatch (re)starts the watch subscription for a trigger. An existing
-// subscription for the same trigger is stopped before being replaced so a
-// re-reconcile (e.g. a spec change or a retried failure) can't leak the old
-// watch goroutine. Keyed by namespaced name so the reconciler can tear it down
-// on a delete, when only the name is known. Status conditions are written by
-// the reconciler via the shared helper, not here.
-func (kw *KubeWatcher) addWatch(ctx context.Context, w *fv1.KubernetesWatchTrigger) error {
-	kw.logger.Info("adding watch", "name", w.Name, "function", w.Spec.FunctionReference)
+// Reserve the slot before opening the stream. A resolver refresh can
+// cancel even an in-flight open without waiting for the API server.
+func (kw *KubeWatcher) addWatch(w *fv1.KubernetesWatchTrigger) (bool, error) {
 	key := types.NamespacedName{Namespace: w.Namespace, Name: w.Name}
+	kw.mu.Lock()
+	kw.removeLocked(key)
+	if !kw.active(w.Namespace) {
+		kw.mu.Unlock()
+		return false, nil
+	}
+	ctx, ws := newSubscription(kw.ctx, kw.logger, w, kw.kubernetesClient, kw.publisher)
+	kw.watches[key] = ws
+	kw.mu.Unlock()
 
-	// Stop and drop any existing subscription before starting the replacement.
-	// Doing this first means a failed (re)start — e.g. a spec change to an
-	// invalid watch type — leaves no stale watch firing for the superseded
-	// config; the trigger is simply marked not-Ready and the reconcile is
-	// retried. (A transient start failure on an unchanged spec re-creates the
-	// watch on the next requeue.)
-	if old, ok := kw.watches[key]; ok {
-		old.stop()
+	err := ws.start(ctx)
+	kw.mu.Lock()
+	defer kw.mu.Unlock()
+	if kw.watches[key] != ws {
+		return false, nil
+	}
+	if err != nil || !kw.active(w.Namespace) {
+		kw.removeLocked(key)
+		return false, err
+	}
+	return true, nil
+}
+
+func (kw *KubeWatcher) active(namespace string) bool {
+	return kw.isTenant == nil || kw.isTenant(namespace)
+}
+
+func (kw *KubeWatcher) removeWatch(key types.NamespacedName) {
+	kw.mu.Lock()
+	defer kw.mu.Unlock()
+	kw.removeLocked(key)
+}
+
+func (kw *KubeWatcher) removeLocked(key types.NamespacedName) {
+	if ws := kw.watches[key]; ws != nil {
+		ws.stop()
 		delete(kw.watches, key)
 	}
-
-	ws, err := MakeWatchSubscription(ctx, kw.logger.WithName("watchsubscription"), w, kw.kubernetesClient, kw.publisher)
-	if err != nil {
-		return err
-	}
-	kw.watches[key] = ws
-	return nil
 }
 
-// removeWatch stops and drops the watch subscription for a deleted trigger.
-// No-op if the trigger was never watched (e.g. a delete observed before any
-// add).
-func (kw *KubeWatcher) removeWatch(key types.NamespacedName) {
-	ws, ok := kw.watches[key]
-	if !ok {
-		return
+// The tenant predicate filters subsequent delete events for removed tenants.
+func (kw *KubeWatcher) pruneInactive() bool {
+	kw.mu.Lock()
+	defer kw.mu.Unlock()
+	for key := range kw.watches {
+		if !kw.active(key.Namespace) {
+			kw.removeLocked(key)
+		}
 	}
-	kw.logger.Info("removing watch", "name", key.Name, "namespace", key.Namespace)
-	delete(kw.watches, key)
-	ws.stop()
+	return false
 }
 
-func MakeWatchSubscription(ctx context.Context, logger logr.Logger, w *fv1.KubernetesWatchTrigger, kubeClient kubernetes.Interface, publisher publisher.Publisher) (*watchSubscription, error) {
+func newSubscription(parent context.Context, logger logr.Logger, w *fv1.KubernetesWatchTrigger, kubeClient kubernetes.Interface, p publisher.Publisher) (context.Context, *watchSubscription) {
+	ctx, cancel := context.WithCancel(parent)
+	return ctx, &watchSubscription{cancel: cancel, logger: logger.WithName("watch_subscription"), watch: *w, kubernetesClient: kubeClient, publisher: p}
+}
 
-	ws := &watchSubscription{
-		logger:              logger.WithName("watch_subscription"),
-		watch:               *w,
-		kubeWatch:           nil,
-		kubernetesClient:    kubeClient,
-		publisher:           publisher,
-		lastResourceVersion: "",
-	}
-
-	err := ws.restartWatch(ctx)
-	if err != nil {
+func MakeWatchSubscription(ctx context.Context, logger logr.Logger, w *fv1.KubernetesWatchTrigger, kubeClient kubernetes.Interface, p publisher.Publisher) (*watchSubscription, error) {
+	ctx, ws := newSubscription(ctx, logger, w, kubeClient, p)
+	if err := ws.start(ctx); err != nil {
+		ws.stop()
 		return nil, err
 	}
-
-	go ws.eventDispatchLoop(ctx)
 	return ws, nil
 }
 
-// watchStartRetries bounds how many times restartWatch retries establishing
-// the watch before giving up. Overridable in tests to avoid the multi-second
-// retry loop on a deliberately-failing start.
-var watchStartRetries = 60
-
-func (ws *watchSubscription) restartWatch(ctx context.Context) error {
-	retries := watchStartRetries
-	for {
-		ws.logger.Info("(re)starting watch",
-			"watch", ws.watch.ObjectMeta,
-			"namespace", ws.watch.Spec.Namespace,
-			"type", ws.watch.Spec.Type,
-			"last_resource_version", ws.lastResourceVersion)
-		wi, err := createKubernetesWatch(ctx, ws.kubernetesClient, &ws.watch, ws.lastResourceVersion)
-		if err != nil {
-			retries--
-			if retries > 0 {
-				time.Sleep(500 * time.Millisecond)
-				continue
-			} else {
-				return err
-			}
-		}
-		ws.kubeWatch = wi
-		return nil
+// The controller workqueue backs off on initial failures.
+func (ws *watchSubscription) start(ctx context.Context) error {
+	stream, err := createKubernetesWatch(ctx, ws.kubernetesClient, &ws.watch, "")
+	if err != nil {
+		return err
 	}
+	go ws.eventDispatchLoop(ctx, stream)
+	return nil
 }
+
+func (ws *watchSubscription) stop() { ws.cancel() }
 
 func getResourceVersion(obj runtime.Object) (string, error) {
 	m, err := meta.Accessor(obj)
@@ -232,43 +225,62 @@ func getResourceVersion(obj runtime.Object) (string, error) {
 	return m.GetResourceVersion(), nil
 }
 
-func (ws *watchSubscription) eventDispatchLoop(ctx context.Context) {
-	ws.logger.Info("listening to watch", "name", ws.watch.Name)
-	// check watchSubscription is stopped or not before waiting for event
-	// comes from the kubeWatch.ResultChan(). This fix the edge case that
-	// new kubewatch is created in the restartWatch() while the old kubewatch
-	// is being used in watchSubscription.stop().
-	for !ws.isStopped() {
-		ev, more := <-ws.kubeWatch.ResultChan()
-		if !more {
-			if ws.isStopped() {
-				// watch is removed by user.
-				ws.logger.Info("watch stopped", "watch_name", ws.watch.Name)
+// Only this goroutine owns stream handles. Cancellation can race a
+// successful Watch call, including one that ignores context cancellation.
+func (ws *watchSubscription) eventDispatchLoop(ctx context.Context, stream watch.Interface) {
+	defer ws.stop()
+	for {
+		delay := ws.consume(ctx, stream)
+		stream.Stop()
+		for {
+			if ctx.Err() != nil {
 				return
-			} else {
-				// watch closed due to timeout, restart it.
-				ws.logger.Info("watch timed out - restarting", "watch_name", ws.watch.Name)
-				err := ws.restartWatch(ctx)
-				if err != nil {
-					ws.logger.Error(err, "failed to restart watch", "watch_name", ws.watch.Name)
-					os.Exit(1)
+			}
+			if delay > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
 				}
-				continue
+			}
+			var err error
+			stream, err = createKubernetesWatch(ctx, ws.kubernetesClient, &ws.watch, ws.lastResourceVersion)
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			ws.logger.Error(err, "failed to reopen watch", "watch_name", ws.watch.Name)
+			if errors.IsResourceExpired(err) || errors.IsGone(err) {
+				ws.lastResourceVersion = ""
+			}
+			delay = min(30*time.Second, max(500*time.Millisecond, delay*2))
+		}
+	}
+}
+
+// A normal timeout resumes at the last resource version. A watch error
+// delays the next attempt and an expired cursor requires a fresh watch.
+func (ws *watchSubscription) consume(ctx context.Context, stream watch.Interface) time.Duration {
+	for ctx.Err() == nil {
+		var ev watch.Event
+		var more bool
+		select {
+		case <-ctx.Done():
+			return 0
+		case ev, more = <-stream.ResultChan():
+			if !more {
+				return 0
 			}
 		}
-
 		if ev.Type == watch.Error {
 			e := errors.FromObject(ev.Object)
-			ws.logger.Error(e, "watch error - retrying after one second", "watch_name", ws.watch.Name)
-			// Start from the beginning to get around "too old resource version"
-			ws.lastResourceVersion = ""
-			time.Sleep(time.Second)
-			err := ws.restartWatch(ctx)
-			if err != nil {
-				ws.logger.Error(err, "failed to restart watch", "watch_name", ws.watch.Name)
-				os.Exit(1)
+			ws.logger.Error(e, "watch error", "watch_name", ws.watch.Name)
+			if errors.IsResourceExpired(e) || errors.IsGone(e) {
+				ws.lastResourceVersion = ""
 			}
-			continue
+			return time.Second
 		}
 		rv, err := getResourceVersion(ev.Object)
 		if err != nil {
@@ -307,13 +319,5 @@ func (ws *watchSubscription) eventDispatchLoop(ctx context.Context) {
 		url := utils.UrlForFunctionReference(ws.watch.Spec.FunctionReference, ws.watch.Namespace)
 		ws.publisher.Publish(ctx, buf.String(), headers, http.MethodPost, url)
 	}
-}
-
-func (ws *watchSubscription) stop() {
-	ws.stopped.Store(1)
-	ws.kubeWatch.Stop()
-}
-
-func (ws *watchSubscription) isStopped() bool {
-	return ws.stopped.Load() == 1
+	return 0
 }

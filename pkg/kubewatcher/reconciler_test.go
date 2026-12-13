@@ -80,11 +80,6 @@ func TestKubernetesWatchTriggerReconciler(t *testing.T) {
 // replacement is attempted, so a failed (re)start leaves no stale watch firing
 // for the superseded config.
 func TestKubernetesWatchTriggerReconciler_FailedRestartStopsStaleWatch(t *testing.T) {
-	// Fail fast instead of running the 60×500ms production retry loop.
-	orig := watchStartRetries
-	watchStartRetries = 1
-	t.Cleanup(func() { watchStartRetries = orig })
-
 	w := &fv1.KubernetesWatchTrigger{
 		Name: "kwt1", Namespace: "default", Generation: 1,
 		Spec: fv1.KubernetesWatchTriggerSpec{

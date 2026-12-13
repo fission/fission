@@ -22,7 +22,7 @@ import (
 // subscriptions in sync with the KubernetesWatchTrigger CRDs. It replaces the
 // previous informer + event-handler (WatchSync): controller-runtime delivers
 // add/update/delete through a rate-limited workqueue, the
-// GenerationChangedPredicate (in controller.Register) drops status-only
+// generation and UID predicate drops status-only
 // updates, and a failed watch start is retried via the returned error instead
 // of being swallowed.
 //
@@ -44,7 +44,8 @@ func (r *KubernetesWatchTriggerReconciler) Reconcile(ctx context.Context, req ct
 		return ctrl.Result{}, err
 	}
 
-	if addErr := r.kubeWatcher.addWatch(ctx, w); addErr != nil {
+	subscribed, addErr := r.kubeWatcher.addWatch(w)
+	if addErr != nil {
 		// err.Error() can be unbounded, so truncate before it reaches a condition.
 		msg := conditions.TruncateMessage(addErr.Error())
 		controller.SetConditions(ctx, r.logger, r.client, w,
@@ -60,6 +61,9 @@ func (r *KubernetesWatchTriggerReconciler) Reconcile(ctx context.Context, req ct
 		return ctrl.Result{}, addErr
 	}
 
+	if !subscribed {
+		return ctrl.Result{}, nil
+	}
 	controller.SetConditions(ctx, r.logger, r.client, w,
 		metav1.Condition{
 			Type: fv1.KubernetesWatchTriggerConditionSubscribed, Status: metav1.ConditionTrue,
