@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `publisher.tla` | Webhook publisher worker handoff | Timer and Kubernetes watch triggers |
 | `tenantreplay.tla` | Staged resources after transient list errors | Dynamic tenancy |
 | `tenantrefresh.tla` | Tenant cache reads and membership publication | Dynamic tenancy |
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
@@ -154,6 +155,18 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Webhook publisher worker lifetime
+
+`publisher` models two concurrent sends and a worker that stops after draining its channel.
+A sender can pause between channel insertion and incrementing the counter.
+The counter tracks outstanding work, while the channel preserves send order.
+The last decrement releases ownership in the same step so a new send can start a worker.
+`Accounting` includes sends that have entered the channel but have yet to increment the counter.
+`IdleExit`, `NoStranding`, `Ordered` and `Serialized` check worker ownership and FIFO processing.
+The model excludes transport failures, cancellation and queue capacity.
+`TestPublisherIdleExit` and `TestPublisherConcurrentDrain` check worker lifetime and concurrent sends.
+`TestPublisherFullQueueCancellation` and `TestPublisherRetryAfterIdle` cover blocked sends and delayed retries.
 
 ## Retry staged resources on tenant onboarding
 
@@ -669,6 +682,9 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `publisher-park.cfg` leaves a worker waiting on an empty channel and violates `IdleExit`.
+- `publisher-split.cfg` splits decrement and release, which violates `Serialized`.
+- `publisher-lost.cfg` skips the wake while the last worker exits and violates `NoStranding`.
 - `tenantreplay-drop.cfg` consumes the only notification on error and violates `NoLoss`.
 - `tenantreplay-lookup.cfg` retries a removed tenant without checking the cache and violates `NoStale`.
 - `tenantreplay-list.cfg` enqueues resources after removal during the list and violates `NoStale`.
