@@ -76,21 +76,40 @@ func TestKubernetesWatchTriggerDynamicTenant(t *testing.T) {
 	path := framework.WriteTestData(t, "nodejs/log/log.js")
 	ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: fnName, Env: envName, Code: path})
 	ns.CreateService(t, ctx, "before-"+ns.ID)
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	for range 15 {
-		<-tick.C
-		logs, err := ns.FunctionLogsE(t, ctx, fnName)
-		require.NoError(t, err)
-		require.NotContains(t, logs, "log test", "deleted watch fired after tenant was re-enabled")
+	assertSilent := func(seconds int, message string) {
+		t.Helper()
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for range seconds {
+			<-tick.C
+			logs, err := ns.FunctionLogsE(t, ctx, fnName)
+			require.NoError(t, err)
+			require.NotContains(t, logs, "log test", message)
+		}
 	}
-	// A new watch with the same name must still work.
-	ns.CreateKubernetesWatchTrigger(t, ctx, framework.KubernetesWatchTriggerOptions{Name: watchName, Function: fnName, ObjType: "service", WatchNamespace: ns.Name})
+	assertSilent(15, "deleted watch fired after tenant was re-enabled")
+
+	// The replacement should fire only when the Service enters the selected set.
+	w.Spec.LabelSelector = map[string]string{"app": "selected"}
+	_, err = triggers.Create(ctx, w, metav1.CreateOptions{})
+	require.NoError(t, err)
 	waitSubscribed()
-	ns.CreateService(t, ctx, "after-"+ns.ID)
+	name := "after-" + ns.ID
+	ns.CreateService(t, ctx, name)
+	assertSilent(10, "unlabelled service triggered a watch")
+	services := f.KubeClient().CoreV1().Services(ns.Name)
+	svc, err := services.Get(ctx, name, metav1.GetOptions{})
+	require.NoError(t, err)
+	if svc.Labels == nil {
+		svc.Labels = map[string]string{}
+	}
+	svc.Labels["app"] = "selected"
+	_, err = services.Update(ctx, svc, metav1.UpdateOptions{})
+	require.NoError(t, err)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		logs, err := ns.FunctionLogsE(t, ctx, fnName)
 		require.NoError(c, err)
 		assert.Contains(c, logs, "log test", "replacement watch must fire")
 	}, time.Minute, time.Second)
+	require.NoError(t, triggers.Delete(ctx, watchName, metav1.DeleteOptions{}))
 }

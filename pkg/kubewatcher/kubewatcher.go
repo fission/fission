@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
@@ -113,8 +114,13 @@ func createKubernetesWatch(ctx context.Context, kubeClient kubernetes.Interface,
 		target = w.Namespace
 	}
 
-	// TODO populate labelselector and fieldselector
+	// Apply the same selector on the initial request and each reconnect.
+	selector, err := labels.ValidatedSelectorFromSet(w.Spec.LabelSelector)
+	if err != nil {
+		return nil, fmt.Errorf("invalid watch label selector: %w", err)
+	}
 	listOptions := metav1.ListOptions{
+		LabelSelector:   selector.String(),
 		ResourceVersion: resourceVersion,
 		TimeoutSeconds:  &watchTimeoutSec,
 	}

@@ -126,12 +126,12 @@ func ValidateKubeLabel(field string, labels map[string]string) error {
 	var errs error
 
 	for k, v := range labels {
-		// Example: XXX -> YYY
-		// KubernetesWatchTriggerSpec.LabelSelector.Key: Invalid value: XXX
-		// KubernetesWatchTriggerSpec.LabelSelector.Value: Invalid value: YYY
-		errs = errors.Join(errs,
-			MakeValidationErr(ErrorInvalidValue, fmt.Sprintf("%v.Key", field), k, validation.IsQualifiedName(k)...),
-			MakeValidationErr(ErrorInvalidValue, fmt.Sprintf("%v.Value", field), v, validation.IsValidLabelValue(v)...))
+		if problems := validation.IsQualifiedName(k); len(problems) > 0 {
+			errs = errors.Join(errs, MakeValidationErr(ErrorInvalidValue, field+".Key", k, problems...))
+		}
+		if problems := validation.IsValidLabelValue(v); len(problems) > 0 {
+			errs = errors.Join(errs, MakeValidationErr(ErrorInvalidValue, field+".Value", v, problems...))
+		}
 	}
 
 	return errs
