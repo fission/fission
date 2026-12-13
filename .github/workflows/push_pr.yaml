@@ -91,6 +91,20 @@ jobs:
           cluster_name: ${{ env.KIND_CLUSTER_NAME }}
           config: kind.yaml
 
+      # Alpine builders can stop on an empty DNS answer for a package host
+      # with an inherited runner suffix. Keep the node nameservers and options.
+      # Kubelet adds the cluster search domains when it creates each pod.
+      - name: Exclude runner DNS search domains from Kind pods
+        run: |
+          docker exec "${{ env.KIND_CLUSTER_NAME }}-control-plane" sh -ec '
+            if grep -Eq "^[[:space:]]*(search|domain)[[:space:]]" /etc/resolv.conf; then
+              grep -Ev "^[[:space:]]*(search|domain)[[:space:]]" /etc/resolv.conf > /tmp/cluster-resolv.conf
+              grep -Eq "^[[:space:]]*nameserver[[:space:]]" /tmp/cluster-resolv.conf
+              cat /tmp/cluster-resolv.conf > /etc/resolv.conf
+              echo "Removed inherited DNS search domains from the Kind node"
+            fi
+          '
+
       - name: Configuring and testing the Installation
         run: |
           kubectl cluster-info --context kind-${{ env.KIND_CLUSTER_NAME }}
