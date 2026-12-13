@@ -32,13 +32,7 @@ func init() {
 	validator.Register(fv1.MessageQueueTypeKafka, IsTopicValid)
 }
 
-var (
-	// Need to use raw string to support escape sequence for - & . chars
-	validKafkaTopicName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9\-\._]*[a-zA-Z0-9]$`)
-
-	// Map for ErrorTopic messages to maintain recycle counter
-	errorMessageMap = make(map[string]int)
-)
+var validKafkaTopicName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9\-\._]*[a-zA-Z0-9]$`)
 
 type (
 	Kafka struct {

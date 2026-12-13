@@ -30,6 +30,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| `kafkaack.tla` | Kafka offset marking after output publication | Classic Kafka trigger |
 | `watchlife.tla` | Kubernetes watch cancellation and reconnect | KubernetesWatchTrigger |
 | `cronowner.tla` | Timer registration and queued delivery | Tenant removal, replacement and shutdown |
 | `publisher.tla` | Webhook publisher worker handoff | Timer and Kubernetes watch triggers |
@@ -157,6 +158,20 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `TestCleanupFunctionVersion` covers shared workload namespaces, name reuse and delete retries.
 `TestVersionGCCacheMiss` checks the API confirmation.
 `TestVersionedSpecialize` deletes one version in Kubernetes and checks that the other Service survives.
+
+## Kafka offset marking
+
+`kafkaack` models two ordered records in one partition.
+A successful invocation settles a record once its configured response topic acknowledges the output.
+An exhausted invocation settles after publishing to the error topic, or after the existing terminal drop when no error topic is configured.
+A failed publication ends the claim because a later mark would also cover the failed record.
+`TestDeliveryPrefix` exercises both output topics.
+
+`Prefix` checks that every marked offset covers only settled records.
+`SafeClose` and `NoLateMark` cover channel closure and cancellation observed before marking.
+The final context check and mark form one model step.
+Sarama can cancel between them in Go.
+The model permits replay after a lost commit and does not guarantee exactly-once invocation.
 
 ## Kubernetes watch lifetime
 
@@ -715,6 +730,10 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `kafkaack-ack.cfg` marks a failed output and violates `Prefix`.
+- `kafkaack-skip.cfg` marks past an earlier failed output and violates `Prefix`.
+- `kafkaack-cancel.cfg` ignores observed cancellation and violates `NoLateMark`.
+- `kafkaack-closed.cfg` dereferences a closed channel result and violates `SafeClose`.
 - `watchlife-late.cfg` leaks the result of a cancelled open and violates `Owned`.
 - `watchlife-error.cfg` retains a failed stream during retry and violates `Owned`.
 - `watchlife-prune.cfg` skips cancellation on withdrawal and violates `Scoped`.
