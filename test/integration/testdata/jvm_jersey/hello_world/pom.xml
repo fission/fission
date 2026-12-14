@@ -10,6 +10,21 @@
 	<name>hello-world</name>
 	<url>http://maven.apache.org</url>
 
+	<!-- Use the Google-hosted Central mirror first on shared CI runners.
+	     Maven retains Central as a fallback for plugins and dependencies. -->
+	<repositories>
+		<repository>
+			<id>google-maven-central</id>
+			<url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+		</repository>
+	</repositories>
+	<pluginRepositories>
+		<pluginRepository>
+			<id>google-maven-central</id>
+			<url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+		</pluginRepository>
+	</pluginRepositories>
+
 	<properties>
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 		<maven.compiler.source>25</maven.compiler.source>
