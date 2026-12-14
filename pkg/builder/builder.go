@@ -5,7 +5,7 @@
 package builder
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -72,11 +72,7 @@ func MakeBuilder(logger logr.Logger, sharedVolumePath string) *Builder {
 	}
 }
 
-// sanitizeBuildLogLine neutralises embedded CR/LF in build-script stdout
-// before echoing it to the builder pod's stdout, so a hostile build script
-// cannot inject fake log lines (CWE-117). bufio.Scanner's default split
-// function strips trailing newlines; this replacer handles embedded CR/LF
-// that survive a single Scan() call.
+// Escape embedded control characters before echoing a build line to the pod.
 var buildLogReplacer = strings.NewReplacer("\r", "\\r", "\n", "\\n")
 
 func sanitizeBuildLogLine(s string) string {
@@ -254,7 +250,11 @@ func (builder *Builder) reply(ctx context.Context, w http.ResponseWriter, pkgFil
 func (builder *Builder) build(ctx context.Context, command string, args []string, srcPkgPath string, deployPkgPath string) (string, error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, builder.logger)
 
-	cmd := exec.Command(command, args...)
+	cmd := exec.CommandContext(ctx, command, args...)
+	configureBuildProcess(cmd)
+	// A detached descendant can inherit the output pipe after the command
+	// exits. Bound the time Wait spends waiting for that pipe to close.
+	cmd.WaitDelay = 2 * time.Second
 
 	fi, err := utils.RootStat(builder.sharedVolumePath, srcPkgPath)
 	if err != nil {
@@ -272,47 +272,54 @@ func (builder *Builder) build(ctx context.Context, command string, args []string
 		fmt.Sprintf("%s=%s", envDeployPkg, deployPkgPath),
 	)
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", fmt.Errorf("error creating stdout pipe for cmd: %w", err)
-	}
-
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return "", fmt.Errorf("error creating stderr pipe for cmd: %w", err)
-	}
-
-	// Init logs
-	logger.Info("building source package", "command", command, "args", args, "env", cmd.Env)
-
-	out := io.MultiReader(stdout, stderr)
-	scanner := bufio.NewScanner(out)
-
-	err = cmd.Start()
-	if err != nil {
+	// Giving both streams the same comparable writer makes os/exec use
+	// one pipe and one copying goroutine. Reading the streams sequentially
+	// can deadlock if stderr fills while stdout is still open.
+	var output buildOutput
+	cmd.Stdout, cmd.Stderr = &output, &output
+	logger.Info("building source package", "command", command)
+	fmt.Println("========= START =========")
+	defer fmt.Println("========= END ===========")
+	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("error starting cmd: %w", err)
 	}
-	fmt.Printf("========= START =========\n")
-	defer fmt.Printf("========= END ===========\n")
-	var buildLogs strings.Builder
-	// Runtime logs
-	for scanner.Scan() {
-		output := sanitizeBuildLogLine(scanner.Text())
-		fmt.Println(output)
-		fmt.Fprintf(&buildLogs, "%s\n", output)
-	}
-
-	if err := scanner.Err(); err != nil {
-		scanErr := fmt.Errorf("error reading cmd output: %w", err)
-		fmt.Println(scanErr)
-		return buildLogs.String(), scanErr
-	}
-
 	err = cmd.Wait()
-	if err != nil {
-		cmdErr := fmt.Errorf("error waiting for cmd %q: %w", command, err)
-		fmt.Println(cmdErr)
-		return buildLogs.String(), cmdErr
+	if output.line.Len() > 0 {
+		output.emit()
 	}
-	return buildLogs.String(), nil
+	if err != nil {
+		if ctx.Err() != nil {
+			return output.logs.String(), ctx.Err()
+		}
+		return output.logs.String(), fmt.Errorf("error waiting for cmd %q: %w", command, err)
+	}
+	return output.logs.String(), nil
+}
+
+// buildOutput streams complete lines to the pod and retains the same text
+// for the Package. A compiler diagnostic may span many pipe reads.
+type buildOutput struct {
+	line bytes.Buffer
+	logs strings.Builder
+}
+
+func (o *buildOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		line, rest, complete := bytes.Cut(p, []byte{'\n'})
+		o.line.Write(line)
+		if complete {
+			o.emit()
+		}
+		p = rest
+	}
+	return n, nil
+}
+
+func (o *buildOutput) emit() {
+	text := sanitizeBuildLogLine(strings.TrimSuffix(o.line.String(), "\r"))
+	fmt.Println(text)
+	o.logs.WriteString(text)
+	o.logs.WriteByte('\n')
+	o.line.Reset()
 }

@@ -39,6 +39,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
+| `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
 | `canarystep.tla` | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
@@ -296,6 +297,18 @@ The model tracks positive exposure for this name only.
 It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
 `TestToolNameHandoff` covers deletion, rename and opt-out.
 `TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
+
+## Build command output
+
+`buildpipe` models a command that writes two stderr chunks before its final stdout chunk.
+One chunk fills the pipe.
+The parent drains a shared pipe and waits for the command before returning.
+`CanFinish` checks that the command can make progress without external cancellation.
+`Joined` checks that the parent has waited and drained all written chunks on return.
+`Stopped` checks cancellation, which the model treats as an immediate process exit.
+The model excludes descendants that leave the process group, I/O errors and a blocked pod log sink.
+`TestBuildOutput` exercises the real pipes.
+`TestCancelBuildProcessGroup` checks that cancellation also closes the child's output.
 
 ## CLI package updates
 
@@ -831,6 +844,10 @@ are **expected to fail** — each documents why a guard exists:
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
 - `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
+- `buildpipe-serial.cfg` waits for stdout before reading stderr and violates `CanFinish`.
+- `buildpipe-line.cfg` abandons a long line and violates `Joined`.
+- `buildpipe-cancel.cfg` leaves the command running and violates `Stopped`.
+- `buildpipe-wait.cfg` returns without waiting and violates `Joined`.
 - `pkgcommand-owner.cfg` accepts a replacement UID and violates `CurrentTarget`.
 - `pkgcommand-generation.cfg` overwrites a changed spec and violates `CurrentTarget`.
 - `pkgcommand-failed.cfg` restarts a completed build and violates `CurrentTarget`.
