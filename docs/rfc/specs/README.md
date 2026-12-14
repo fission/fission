@@ -39,6 +39,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
+| `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
@@ -297,6 +298,19 @@ The model tracks positive exposure for this name only.
 It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
 `TestToolNameHandoff` covers deletion, rename and opt-out.
 `TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
+
+## Build log retention
+
+`buildlog` models a builder reply and a Package status update with a budget of three symbols.
+A legacy builder sends all output.
+The manager can append one symbol before it saves the status.
+The model checks both size limits and preservation of short logs and the last builder diagnostic.
+The diagnostic guarantee assumes that the extra message fits alongside the diagnostic and truncation notice.
+The model excludes JSON encoding and the size of other Package fields.
+
+The implementation retains up to 128 KiB including a notice when earlier output is omitted.
+`TestBuildLogTail` checks UTF-8 boundaries and the full pod stream.
+`TestPackageStatusBoundsLegacyBuildLog` exercises the status write with an oversized reply.
 
 ## Build command output
 
@@ -844,6 +858,9 @@ are **expected to fail** — each documents why a guard exists:
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
 - `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
+- `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
+- `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
+- `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.
 - `buildpipe-serial.cfg` waits for stdout before reading stderr and violates `CanFinish`.
 - `buildpipe-line.cfg` abandons a long line and violates `Joined`.
 - `buildpipe-cancel.cfg` leaves the command running and violates `Stopped`.

@@ -5,7 +5,6 @@
 package builder
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -228,7 +227,7 @@ func (builder *Builder) reply(ctx context.Context, w http.ResponseWriter, pkgFil
 	logger := otelUtils.LoggerWithTraceID(ctx, builder.logger)
 	resp := PackageBuildResponse{
 		ArtifactFilename: pkgFilename,
-		BuildLogs:        buildLogs,
+		BuildLogs:        LimitBuildLog(buildLogs),
 	}
 
 	// WriteJSON marshals before it commits the status line, so an ErrEncode
@@ -275,7 +274,7 @@ func (builder *Builder) build(ctx context.Context, command string, args []string
 	// Giving both streams the same comparable writer makes os/exec use
 	// one pipe and one copying goroutine. Reading the streams sequentially
 	// can deadlock if stderr fills while stdout is still open.
-	var output buildOutput
+	output := buildOutput{pod: os.Stdout}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	logger.Info("building source package", "command", command)
 	fmt.Println("========= START =========")
@@ -285,41 +284,13 @@ func (builder *Builder) build(ctx context.Context, command string, args []string
 	}
 	err = cmd.Wait()
 	if output.line.Len() > 0 {
-		output.emit()
+		output.emit(true)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return output.logs.String(), ctx.Err()
+			return output.tail(), ctx.Err()
 		}
-		return output.logs.String(), fmt.Errorf("error waiting for cmd %q: %w", command, err)
+		return output.tail(), fmt.Errorf("error waiting for cmd %q: %w", command, err)
 	}
-	return output.logs.String(), nil
-}
-
-// buildOutput streams complete lines to the pod and retains the same text
-// for the Package. A compiler diagnostic may span many pipe reads.
-type buildOutput struct {
-	line bytes.Buffer
-	logs strings.Builder
-}
-
-func (o *buildOutput) Write(p []byte) (int, error) {
-	n := len(p)
-	for len(p) > 0 {
-		line, rest, complete := bytes.Cut(p, []byte{'\n'})
-		o.line.Write(line)
-		if complete {
-			o.emit()
-		}
-		p = rest
-	}
-	return n, nil
-}
-
-func (o *buildOutput) emit() {
-	text := sanitizeBuildLogLine(strings.TrimSuffix(o.line.String(), "\r"))
-	fmt.Println(text)
-	o.logs.WriteString(text)
-	o.logs.WriteByte('\n')
-	o.line.Reset()
+	return output.tail(), nil
 }

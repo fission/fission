@@ -5,11 +5,13 @@
 package builder
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -30,7 +32,12 @@ func TestBuildOutput(t *testing.T) {
 			defer cancel()
 			got, err := MakeBuilder(logr.Discard(), dir).build(ctx, "/bin/sh", []string{"-c", tc.script}, dir, filepath.Join(dir, "out"))
 			require.NoError(t, err)
-			require.Len(t, got, len(tc.expected))
+			if len(tc.expected) > maxBuildLogBytes {
+				require.Len(t, got, maxBuildLogBytes)
+				require.True(t, strings.HasPrefix(got, truncatedLog))
+				assert.True(t, strings.HasSuffix(tc.expected, got[len(truncatedLog):]))
+				return
+			}
 			assert.Equal(t, tc.expected, got)
 		})
 	}
@@ -43,4 +50,28 @@ func TestCancelledBuild(t *testing.T) {
 	cancel()
 	_, err := MakeBuilder(logr.Discard(), dir).build(ctx, "/bin/echo", []string{"unexpected"}, dir, filepath.Join(dir, "out"))
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestBuildLogTail(t *testing.T) {
+	t.Parallel()
+	var pod bytes.Buffer
+	output := buildOutput{pod: &pod}
+	text := strings.Repeat("文", maxBuildLogBytes) + "done"
+	for _, part := range []string{text[:19], text[19:], "\r", "\n"} {
+		n, err := output.Write([]byte(part))
+		require.NoError(t, err)
+		require.Equal(t, len(part), n)
+		assert.LessOrEqual(t, output.line.Len(), maxLineChunk)
+		assert.LessOrEqual(t, output.logs.Len(), maxBuildLogBytes+1)
+	}
+	require.True(t, pod.String() == text+"\n")
+	got := output.tail()
+	assert.LessOrEqual(t, len(got), maxBuildLogBytes)
+	assert.True(t, utf8.ValidString(got))
+	assert.True(t, strings.HasPrefix(got, truncatedLog))
+	assert.True(t, strings.HasSuffix(got, "文done\n"))
+	assert.NotContains(t, got, "?")
+	exact := strings.Repeat("x", maxBuildLogBytes)
+	assert.Equal(t, exact, LimitBuildLog(exact))
+	assert.Equal(t, "a?b", LimitBuildLog("a\xffb"))
 }

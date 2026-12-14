@@ -262,6 +262,9 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 	uploadResp *fetcher.ArchiveUploadResponse) (*fv1.Package, error) {
 
 	packages := fissionClient.CoreV1().Packages(pkg.Namespace)
+	// Released builders may return unbounded output. The manager can also
+	// append upload errors after the builder applies its own limit.
+	buildLogs = builder.LimitBuildLog(buildLogs)
 	builtHash := PackageContentHash(pkg.Spec)
 	var updated *fv1.Package
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -392,7 +395,7 @@ func setPackageBuildCondition(s *fv1.PackageStatus, status fv1.BuildStatus, buil
 	}
 	// Both conditions get the short, fixed-per-status `readyMessage`
 	// instead of the raw build log. The full builder output already
-	// lives in Status.BuildLog (untruncated); duplicating a 32 KB blob
+	// lives in the builder pod logs. Duplicating Status.BuildLog
 	// into Condition.Message would just inflate every Package payload
 	// without giving users new information.
 	conditions.Set(&s.Conditions, metav1.Condition{

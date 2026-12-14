@@ -5,6 +5,7 @@
 package buildermgr
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -562,4 +563,25 @@ func TestBuildConditionAfterFunctionChange(t *testing.T) {
 	got, err := fc.CoreV1().Functions("default").Get(t.Context(), "f", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, got.Status.Conditions)
+}
+
+func TestPackageStatusBoundsLegacyBuildLog(t *testing.T) {
+	t.Parallel()
+	for _, status := range []fv1.BuildStatus{fv1.BuildStatusSucceeded, fv1.BuildStatusFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
+			pkg := sourcePkg("large", fv1.BuildStatusRunning)
+			fc := newFissionFake(pkg)
+			// Older builder images return the entire log. The manager may also
+			// append a final diagnostic after the builder response.
+			log := strings.Repeat("x", 2<<20) + "final diagnostic\n"
+			got, err := updatePackage(t.Context(), loggerfactory.GetLogger(), fc, pkg, status, log, nil)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, status, got.Status.BuildStatus)
+			assert.LessOrEqual(t, len(got.Status.BuildLog), 128<<10)
+			assert.True(t, strings.HasSuffix(got.Status.BuildLog, "final diagnostic\n"))
+			assert.Contains(t, got.Status.BuildLog, "Earlier output omitted")
+		})
+	}
 }
