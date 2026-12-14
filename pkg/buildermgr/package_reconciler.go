@@ -31,14 +31,8 @@ import (
 // is requeue-based (not a blocking sleep), so it never holds a reconcile worker.
 const builderPodPollInterval = 5 * time.Second
 
-// convergeRequeueInterval paces the self-requeue taken when a package's content
-// changed while its build was in flight. It replaces a `Requeue: true`
-// (deprecated in controller-runtime v0.24) that rode the workqueue's
-// exponential rate limiter, so unlike that one it does NOT back off: each pass
-// that still sees a hash mismatch starts another build. 5s rather than a
-// sub-second value because every iteration can spawn a builder pod, and a spec
-// being rewritten continuously by an external GitOps controller would otherwise
-// turn this into a per-second rebuild loop.
+// Source edits during a build do not enqueue another build. Delay the
+// retry to limit churn when a writer continuously changes the source.
 const convergeRequeueInterval = 5 * time.Second
 
 // PackageReconciler builds source-archive packages into deployment archives. It
@@ -88,6 +82,9 @@ func (r *PackageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 
+	if pkg.DeletionTimestamp != nil {
+		return ctrl.Result{}, nil
+	}
 	switch pkg.Status.BuildStatus {
 	case "":
 		// Freshly applied, or status stripped by the /status subresource on
@@ -105,6 +102,21 @@ func (r *PackageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{}, nil
 	case fv1.BuildStatusPending, fv1.BuildStatusRunning:
+		// A user may have switched to a deployment archive during a build.
+		if pkg.Spec.Source.IsEmpty() && !pkg.Spec.Deployment.IsEmpty() {
+			fns, err := r.fissionClient.CoreV1().Functions(pkg.Namespace).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if _, err := r.restampReferencingFunctions(ctx, pkg, fns.Items, true); err != nil {
+				return ctrl.Result{}, err
+			}
+			updated, err := updatePackage(ctx, r.logger, r.fissionClient, pkg, fv1.BuildStatusNone, "", nil)
+			if err == nil && updated == nil {
+				return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
+			}
+			return ctrl.Result{}, err
+		}
 		// pending: a build is requested. running: a previous build was
 		// interrupted (e.g. a buildermgr restart re-lists this Package as a
 		// Create) — re-drive it, the build is idempotent.
@@ -158,8 +170,12 @@ func (r *PackageReconciler) reconcileContentChange(ctx context.Context, pkg *fv1
 		// re-queued in a loop; the user's next source edit is what re-triggers
 		// it.
 		logger.Info("package source content changed, re-queuing build")
-		if _, err := updatePackage(ctx, logger, r.fissionClient, pkg, fv1.BuildStatusPending, "", nil); err != nil {
+		updated, err := updatePackage(ctx, logger, r.fissionClient, pkg, fv1.BuildStatusPending, "", nil)
+		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("error re-queuing build after content change: %w", err)
+		}
+		if updated == nil {
+			return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
 		}
 		return ctrl.Result{}, nil
 	}
@@ -207,7 +223,7 @@ func (r *PackageReconciler) recordContentHash(ctx context.Context, pkg *fv1.Pack
 		if gerr != nil {
 			return gerr
 		}
-		if latest.Status.ContentHash == hash {
+		if latest.UID != pkg.UID || latest.DeletionTimestamp != nil || latest.Status.ContentHash == hash {
 			return nil
 		}
 		latest.Status.ContentHash = hash
@@ -273,6 +289,10 @@ func (r *PackageReconciler) build(ctx context.Context, pkg *fv1.Package) (ctrl.R
 		return ctrl.Result{}, fmt.Errorf("error setting package running state: %w", err)
 	}
 
+	if pkg == nil {
+		return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
+	}
+
 	// Version-aware signing: sign this builder pod's sidecar calls with the key
 	// it actually verifies with (its per-namespace key if it was stamped under
 	// dynamic tenancy, else master-derived).
@@ -280,9 +300,15 @@ func (r *PackageReconciler) build(ctx context.Context, pkg *fv1.Package) (ctrl.R
 	uploadResp, buildLogs, err := buildPackage(ctx, logger, r.fissionClient, builderNs, signNamespace, r.storageSvcUrl, r.registryCfg, pkg)
 	if err != nil {
 		logger.Error(err, "error building package")
-		r.markBuildFailed(ctx, logger, pkg, buildLogs)
-		r.propagateFunctionFailure(ctx, logger, pkg)
-		return ctrl.Result{}, nil
+		return r.failBuild(ctx, logger, pkg, buildLogs)
+	}
+
+	published, err := publishDeployment(ctx, r.fissionClient, pkg, uploadResp)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("publishing deployment archive: %w", err)
+	}
+	if published == nil {
+		return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
 	}
 
 	logger.Info("starting package info update")
@@ -291,67 +317,42 @@ func (r *PackageReconciler) build(ctx context.Context, pkg *fv1.Package) (ctrl.R
 		e := "error getting function list"
 		logger.Error(err, e)
 		buildLogs += fmt.Sprintf("%s: %v\n", e, err)
-		r.markBuildFailed(ctx, logger, pkg, buildLogs)
-		r.propagateFunctionFailure(ctx, logger, pkg)
-		return ctrl.Result{}, nil
+		return r.failBuild(ctx, logger, pkg, buildLogs)
 	}
 
 	// A package may be used by multiple functions. Point functions that still
 	// reference the old package resource version at the freshly built one.
-	if _, err := r.restampReferencingFunctions(ctx, pkg, fnList.Items, false); err != nil {
+	if _, err := r.restampReferencingFunctions(ctx, published, fnList.Items, false); err != nil {
 		e := "error updating function package resource version"
 		logger.Error(err, e)
 		buildLogs += fmt.Sprintf("%s: %v\n", e, err)
-		r.markBuildFailed(ctx, logger, pkg, buildLogs)
-		markFunctionsForPackage(ctx, logger, r.fissionClient, fnList.Items, pkg, false)
-		return ctrl.Result{}, nil
+		return r.failBuild(ctx, logger, pkg, buildLogs)
 	}
 
-	// updated is the live object after the status write, so its Spec reflects
-	// any edit that landed WHILE this build ran. Its status carries the hash of
-	// what was actually built.
 	updated, err := updatePackage(ctx, logger, r.fissionClient, pkg, fv1.BuildStatusSucceeded, buildLogs, uploadResp)
 	if err != nil {
-		logger.Error(err, "error updating package info")
-		r.markBuildFailed(ctx, logger, pkg, buildLogs)
-		markFunctionsForPackage(ctx, logger, r.fissionClient, fnList.Items, pkg, false)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, fmt.Errorf("publishing package build: %w", err)
 	}
-
-	// Surface the build outcome on every Function that references this package
-	// so its Ready/PackageReady conditions track package readiness.
-	markFunctionsForPackage(ctx, logger, r.fissionClient, fnList.Items, pkg, true)
-	logger.Info("completed package build request")
-
-	// A content edit that landed mid-build was dropped by the trigger predicate
-	// (nothing may enqueue a second build while one is in flight), and the
-	// status-only write we just made does not enqueue either — the spec is
-	// identical on both sides of it. Nothing else would ever notice, so the
-	// package would sit correct-but-stale: hash says A, spec says B, no event
-	// coming. Requeue ourselves instead of loosening the predicate, which would
-	// re-admit the double-build this suppression exists to prevent.
-	if updated != nil && PackageContentHash(updated.Spec) != updated.Status.ContentHash {
-		logger.Info("package content changed while the build was in flight, requeuing to converge")
+	if updated == nil {
 		return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
 	}
+	markFunctionsForPackage(ctx, logger, r.fissionClient, fnList.Items, updated, true)
+	logger.Info("completed package build request")
 	return ctrl.Result{}, nil
 }
 
-// failBuild records a terminal build failure on the package and propagates it to
-// dependent functions. It returns (empty result, nil) so the reconcile stops
-// without requeuing — the failure is terminal until the package is re-triggered.
+// A failure is terminal only for the input that failed. Retry the reconcile
+// if an edit superseded the build or the API could not persist the failure.
 func (r *PackageReconciler) failBuild(ctx context.Context, logger logr.Logger, pkg *fv1.Package, msg string) (ctrl.Result, error) {
-	r.markBuildFailed(ctx, logger, pkg, msg)
-	r.propagateFunctionFailure(ctx, logger, pkg)
-	return ctrl.Result{}, nil
-}
-
-// markBuildFailed writes BuildStatusFailed with the given log, logging (but not
-// returning) a status-write error since the caller is already on a failure path.
-func (r *PackageReconciler) markBuildFailed(ctx context.Context, logger logr.Logger, pkg *fv1.Package, buildLogs string) {
-	if _, err := updatePackage(ctx, logger, r.fissionClient, pkg, fv1.BuildStatusFailed, buildLogs, nil); err != nil {
-		logger.Error(err, "error updating package to failed state")
+	updated, err := updatePackage(ctx, logger, r.fissionClient, pkg, fv1.BuildStatusFailed, msg, nil)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("recording package build failure: %w", err)
 	}
+	if updated == nil {
+		return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
+	}
+	r.propagateFunctionFailure(ctx, logger, updated)
+	return ctrl.Result{}, nil
 }
 
 // readyBuilderPod returns the environment's ready builder pod (matched by the env
@@ -473,6 +474,9 @@ func setInitialBuildStatus(ctx context.Context, fissionClient versioned.Interfac
 		fresh, gerr := packages.Get(ctx, name, metav1.GetOptions{})
 		if gerr != nil {
 			return gerr
+		}
+		if fresh.UID != pkg.UID || fresh.DeletionTimestamp != nil || fresh.Status.BuildStatus != pkg.Status.BuildStatus {
+			return nil
 		}
 		// Preserve any Conditions a previous reconcile may have written.
 		// ContentHash is seeded here too: a Git-applied package lands on this

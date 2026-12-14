@@ -10,15 +10,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/fetcher"
 	versioned "github.com/fission/fission/pkg/generated/clientset/versioned"
 	fClient "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
@@ -30,7 +33,7 @@ import (
 // our CRDs. NewClientset's field-managed tracker can't apply a status update to
 // the Package type — no structured-merge schema is registered for fission types
 // in unit tests — so these tests use the simple object tracker instead.
-func newFissionFake(objs ...runtime.Object) versioned.Interface {
+func newFissionFake(objs ...runtime.Object) *fClient.Clientset {
 	return fClient.NewSimpleClientset(objs...) //nolint:staticcheck // see doc comment above
 }
 
@@ -193,6 +196,24 @@ func TestPackageReconcileGate(t *testing.T) {
 		assert.Contains(t, got.Status.BuildLog, "environment does not exist")
 	})
 
+	t.Run("deployment replaces running source build", func(t *testing.T) {
+		t.Parallel()
+		pkg := ociPkg("p", digestA, "")
+		pkg.Status.BuildStatus = fv1.BuildStatusRunning
+		fc := newFissionFake(pkg, fnForPkg("f", "p", "1", nil))
+		r := newTestPackageReconciler(t, fc, pkg.DeepCopy())
+		result, err := r.Reconcile(t.Context(), req("p"))
+		require.NoError(t, err)
+		assert.Empty(t, result)
+		got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, fv1.BuildStatusNone, got.Status.BuildStatus)
+		assert.Equal(t, PackageContentHash(pkg.Spec), got.Status.ContentHash)
+		fn, err := fc.CoreV1().Functions("default").Get(t.Context(), "f", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, pkg.ResourceVersion, fn.Spec.Package.PackageRef.ResourceVersion)
+	})
+
 	t.Run("deleted package is a noop", func(t *testing.T) {
 		fc := newFissionFake()
 		r := newTestPackageReconciler(t, fc)
@@ -249,6 +270,9 @@ func TestBuilderPodReady(t *testing.T) {
 	}
 }
 
+const digestA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const digestB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
 // ociPkg builds a deploy-only OCI package — the shape that never builds, and
 // so had no propagation at all before content-keyed re-stamping.
 func ociPkg(name, digest, contentHash string) *fv1.Package {
@@ -281,9 +305,6 @@ func fnForPkg(name, pkgName, pkgRV string, annotations map[string]string) *fv1.F
 // that protects the upgrade: an absent hash must never read as "changed".
 func TestReconcileContentChange(t *testing.T) {
 	t.Parallel()
-
-	const digestA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	const digestB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 	t.Run("unchanged content is a no-op", func(t *testing.T) {
 		t.Parallel()
@@ -438,64 +459,6 @@ func TestReconcileContentChange(t *testing.T) {
 		assert.Equal(t, pkg.ResourceVersion, got.Spec.Package.PackageRef.ResourceVersion)
 	})
 
-	// A spec change landing WHILE a build is in flight is dropped by the
-	// trigger predicate, so the build's own completion write is the last thing
-	// to touch status. If that write recomputed the hash from the live spec it
-	// would record content the build never saw — the package would read as
-	// converged on the new content while serving the old, and nothing would
-	// re-enqueue it. The user's change would be silently swallowed.
-	t.Run("a build completing after a mid-flight spec change records what it BUILT", func(t *testing.T) {
-		t.Parallel()
-		built := ociPkg("p", digestA, "") // the content the build ran against
-		moved := ociPkg("p", digestB, "") // what the spec looks like now
-		moved.ResourceVersion = built.ResourceVersion
-		fc := newFissionFake(moved)
-
-		// updatePackage is handed the pkg the build was about, while the
-		// stored object has already moved on to digestB.
-		_, err := updatePackage(t.Context(), loggerfactory.GetLogger(), fc, built, fv1.BuildStatusSucceeded, "", nil)
-		require.NoError(t, err)
-
-		got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
-		require.NoError(t, err)
-		assert.Equal(t, PackageContentHash(built.Spec), got.Status.ContentHash,
-			"the completion write must record the content that was built")
-		assert.NotEqual(t, PackageContentHash(moved.Spec), got.Status.ContentHash,
-			"recording the moved-on spec would mark the package converged on content it never built")
-	})
-
-	// Recording what was built (above) keeps the package from reading as
-	// converged, but nothing would ever look again: the mid-build spec event
-	// was dropped by the predicate, and the completion status write carries an
-	// identical spec on both sides so it does not enqueue either. The build
-	// path has to requeue itself, or the package sits correct-but-stale.
-	t.Run("a mid-flight content change leaves the package requeued, not stranded", func(t *testing.T) {
-		t.Parallel()
-		built := ociPkg("p", digestA, "")
-		moved := ociPkg("p", digestB, "")
-		moved.ResourceVersion = built.ResourceVersion
-		fc := newFissionFake(moved)
-
-		updated, err := updatePackage(t.Context(), loggerfactory.GetLogger(), fc, built, fv1.BuildStatusSucceeded, "", nil)
-		require.NoError(t, err)
-		require.NotNil(t, updated)
-
-		// This is the condition build() requeues on. It must be true here:
-		// the recorded hash is the built content, the spec has moved past it.
-		assert.NotEqual(t, PackageContentHash(updated.Spec), updated.Status.ContentHash,
-			"a package whose spec moved during the build must remain detectably unconverged")
-
-		// And it must be FALSE in the ordinary case, or every successful build
-		// would requeue forever.
-		quiet := ociPkg("q", digestA, "")
-		fcq := newFissionFake(quiet)
-		updatedQ, err := updatePackage(t.Context(), loggerfactory.GetLogger(), fcq, quiet, fv1.BuildStatusSucceeded, "", nil)
-		require.NoError(t, err)
-		require.NotNil(t, updatedQ)
-		assert.Equal(t, PackageContentHash(updatedQ.Spec), updatedQ.Status.ContentHash,
-			"an undisturbed build must converge, not requeue")
-	})
-
 	t.Run("source content change re-queues a build", func(t *testing.T) {
 		t.Parallel()
 		pkg := sourcePkg("s", fv1.BuildStatusSucceeded)
@@ -511,4 +474,92 @@ func TestReconcileContentChange(t *testing.T) {
 		assert.EqualValues(t, fv1.BuildStatusPending, got.Status.BuildStatus,
 			"a source package whose content changed must re-enter the build queue")
 	})
+}
+
+func TestBuildResult(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		change func(*fv1.Package)
+	}{
+		{"source edit", func(p *fv1.Package) { p.Spec.Source.URL += ".new" }},
+		{"replacement", func(p *fv1.Package) { p.UID = "next" }},
+		{"new request", func(p *fv1.Package) { p.Status.BuildStatus = fv1.BuildStatusPending }},
+		{"deployment only", func(p *fv1.Package) {
+			p.Spec.Source = fv1.Archive{}
+			p.Spec.Deployment = fv1.Archive{Type: fv1.ArchiveTypeUrl, URL: "http://example/user.zip"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			built := sourcePkg("p", fv1.BuildStatusRunning)
+			live := built.DeepCopy()
+			tc.change(live)
+			fc := newFissionFake(live)
+			r := newTestPackageReconciler(t, fc)
+			ctx := t.Context()
+			updated, err := publishDeployment(ctx, fc, built, &fetcher.ArchiveUploadResponse{ArchiveDownloadUrl: "http://example/output.zip"})
+			require.NoError(t, err)
+			assert.Nil(t, updated)
+			result, err := r.failBuild(ctx, r.logger, built, "failed")
+			require.NoError(t, err)
+			assert.Equal(t, convergeRequeueInterval, result.RequeueAfter)
+			got, err := fc.CoreV1().Packages("default").Get(ctx, "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, live, got)
+		})
+	}
+}
+
+func TestBuildStatusConflict(t *testing.T) {
+	t.Parallel()
+	built := sourcePkg("p", fv1.BuildStatusRunning)
+	fc := newFissionFake(built)
+	conflicts := 0
+	fc.PrependReactor("update", "packages", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.GetSubresource() != "status" || conflicts > 0 {
+			return false, nil, nil
+		}
+		conflicts++
+		return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), "p", nil)
+	})
+	upload := &fetcher.ArchiveUploadResponse{ArchiveDownloadUrl: "http://example/output.zip"}
+	published, err := publishDeployment(t.Context(), fc, built, upload)
+	require.NoError(t, err)
+	require.NotNil(t, published)
+	updated, err := updatePackage(t.Context(), loggerfactory.GetLogger(), fc, built, fv1.BuildStatusSucceeded, "", upload)
+	require.NoError(t, err)
+	require.NotNil(t, updated)
+	assert.Equal(t, 1, conflicts)
+	assert.Equal(t, PackageContentHash(built.Spec), updated.Status.ContentHash)
+	assert.Equal(t, "http://example/output.zip", updated.Spec.Deployment.URL)
+}
+
+func TestFailedBuildConflictWithEdit(t *testing.T) {
+	t.Parallel()
+	built := sourcePkg("p", fv1.BuildStatusRunning)
+	fc := newFissionFake(built)
+	r := newTestPackageReconciler(t, fc)
+	fc.PrependReactor("update", "packages", func(a ktesting.Action) (bool, runtime.Object, error) {
+		live := built.DeepCopy()
+		live.Spec.Source.URL += ".new"
+		require.NoError(t, fc.Tracker().Update(a.GetResource(), live, live.Namespace))
+		return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), "p", nil)
+	})
+	result, err := r.failBuild(t.Context(), r.logger, built, "failed")
+	require.NoError(t, err)
+	assert.Equal(t, convergeRequeueInterval, result.RequeueAfter)
+}
+
+func TestBuildConditionAfterFunctionChange(t *testing.T) {
+	t.Parallel()
+	pkg := sourcePkg("p", fv1.BuildStatusRunning)
+	fn := fnForPkg("f", "p", "1", nil)
+	live := fn.DeepCopy()
+	live.Spec.Package.PackageRef.Name = "other"
+	fc := newFissionFake(live)
+	markFunctionsForPackage(t.Context(), loggerfactory.GetLogger(), fc, []fv1.Function{*fn}, pkg, false)
+	got, err := fc.CoreV1().Functions("default").Get(t.Context(), "f", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, got.Status.Conditions)
 }

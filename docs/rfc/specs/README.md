@@ -39,6 +39,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
+| `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
 | `canarystep.tla` | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
 | `addressowner.tla` | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
 | `toolstatus.tla` | MCP status retries after ownership changes | RFC-0011 |
@@ -294,6 +295,18 @@ The model tracks positive exposure for this name only.
 It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
 `TestToolNameHandoff` covers deletion, rename and opt-out.
 `TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
+
+## Package build results
+
+`buildresult` follows one build from completion to its final Package write.
+Success writes the archive and then the status.
+Failure writes only the status.
+A source edit, replacement UID or new build request can occur before either read or commit.
+A resource version conflict forces a fresh read.
+`CurrentBuild` checks each write separately.
+`ChangedInputRetried` and `NoSpuriousRetry` check the choice to requeue.
+The model assumes one concurrent change and excludes function updates and external storage.
+It does not prove that the next build succeeds.
 
 ## Canary rollout decisions
 
@@ -806,6 +819,10 @@ are **expected to fail** — each documents why a guard exists:
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
 - `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
+- `buildresult-input.cfg` accepts a changed source and violates `CurrentBuild`.
+- `buildresult-owner.cfg` accepts a replacement or a new build request and violates `CurrentBuild`.
+- `buildresult-conflict.cfg` commits a stale read and violates `CurrentBuild`.
+- `buildresult-failed.cfg` drops a retry after failure and violates `ChangedInputRetried`.
 - `canarystep-reuse.cfg` accepts a replacement UID and violates `CurrentDecision`.
 - `canarystep-edit.cfg` accepts a new generation and violates `CurrentDecision`.
 - `canarystep-policy.cfg` ignores a change in eligibility and violates `CurrentDecision`.

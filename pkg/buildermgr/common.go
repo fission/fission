@@ -206,84 +206,87 @@ func cleanPackage(ctx context.Context, builderClient builderClient.ClientInterfa
 	return nil
 }
 
+// Both writes re-read the package on every conflict. A nil result means
+// the build was superseded and the caller must reconcile the live package.
+func currentBuild(ctx context.Context, fissionClient versioned.Interface, pkg *fv1.Package) (*fv1.Package, error) {
+	packages := fissionClient.CoreV1().Packages(pkg.Namespace)
+	fresh, err := packages.Get(ctx, pkg.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if fresh.UID != pkg.UID || fresh.DeletionTimestamp != nil ||
+		fresh.Status.BuildStatus != pkg.Status.BuildStatus ||
+		fresh.Spec.Environment != pkg.Spec.Environment || fresh.Spec.BuildCommand != pkg.Spec.BuildCommand ||
+		PackageContentHash(fresh.Spec) != PackageContentHash(pkg.Spec) {
+		return nil, nil
+	}
+	return fresh, nil
+}
+
+// Publish the archive before updating function references. The status
+// subresource is written separately with the post-update generation.
+func publishDeployment(ctx context.Context, fissionClient versioned.Interface, pkg *fv1.Package, uploadResp *fetcher.ArchiveUploadResponse) (*fv1.Package, error) {
+	packages := fissionClient.CoreV1().Packages(pkg.Namespace)
+	deployment := fv1.Archive{
+		Type:     fv1.ArchiveTypeUrl,
+		URL:      uploadResp.ArchiveDownloadUrl,
+		Checksum: uploadResp.Checksum,
+	}
+	if uploadResp.OCI != nil {
+		// RFC-0012 producer: the build was published as a digest-pinned
+		// OCI image; the Package's deployment archive references it
+		// instead of a storagesvc URL.
+		deployment = fv1.Archive{
+			Type: fv1.ArchiveTypeOCI,
+			OCI:  uploadResp.OCI,
+		}
+	}
+	var published *fv1.Package
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		fresh, err := currentBuild(ctx, fissionClient, pkg)
+		if err != nil || fresh == nil {
+			return err
+		}
+		fresh.Spec.Deployment = deployment
+		result, err := packages.Update(ctx, fresh, metav1.UpdateOptions{})
+		if err == nil {
+			published = result
+		}
+		return err
+	})
+	return published, err
+}
+
 func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versioned.Interface,
 	pkg *fv1.Package, status fv1.BuildStatus, buildLogs string,
 	uploadResp *fetcher.ArchiveUploadResponse) (*fv1.Package, error) {
 
 	packages := fissionClient.CoreV1().Packages(pkg.Namespace)
-	name := pkg.Name
-
-	// A successful build also writes the deployment archive onto the spec. With
-	// the /status subresource enabled, the apiserver ignores status on a
-	// main-resource Update, so persist the spec first (it may bump
-	// metadata.generation) and build the status afterwards, so the conditions'
-	// ObservedGeneration is stamped from the post-update generation. Both writes
-	// re-get on conflict, since other actors (a concurrent reconcile, a CLI
-	// rebuild) may update the package between our read and write.
-	if uploadResp != nil {
-		deployment := fv1.Archive{
-			Type:     fv1.ArchiveTypeUrl,
-			URL:      uploadResp.ArchiveDownloadUrl,
-			Checksum: uploadResp.Checksum,
-		}
-		if uploadResp.OCI != nil {
-			// RFC-0012 producer: the build was published as a digest-pinned
-			// OCI image; the Package's deployment archive references it
-			// instead of a storagesvc URL.
-			deployment = fv1.Archive{
-				Type: fv1.ArchiveTypeOCI,
-				OCI:  uploadResp.OCI,
-			}
-		}
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			fresh, gerr := packages.Get(ctx, name, metav1.GetOptions{})
-			if gerr != nil {
-				return gerr
-			}
-			fresh.Spec.Deployment = deployment
-			var uerr error
-			pkg, uerr = packages.Update(ctx, fresh, metav1.UpdateOptions{})
-			return uerr
-		}); err != nil {
-			e := "error updating package spec"
-			logger.Error(err, e)
-			return nil, fmt.Errorf("%s: %w", e, err)
-		}
-	}
-
+	builtHash := PackageContentHash(pkg.Spec)
+	var updated *fv1.Package
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		fresh, gerr := packages.Get(ctx, name, metav1.GetOptions{})
-		if gerr != nil {
+		fresh, gerr := currentBuild(ctx, fissionClient, pkg)
+		if gerr != nil || fresh == nil {
 			return gerr
 		}
 		// Preserve existing Conditions across the status replacement so
 		// transitions aren't accidentally wiped when build outcome changes.
 		existingConds := fresh.Status.Conditions
-		// The status is replaced wholesale, so the content hash must be
-		// re-established here or the build path would leave it empty — and an
-		// empty hash reads as "not yet recorded", making the next edit look
-		// like a seed rather than a change. After a FAILED build that means
-		// the user's fix is swallowed and the package stays failed.
-		//
-		// The hash comes from the CALLER'S pkg — the content this operation is
-		// actually about — and deliberately NOT from fresh.Spec. A spec change
-		// landing mid-build is dropped by the trigger predicate (no second
-		// build while one is in flight), so re-reading the spec here would
-		// record the hash of content this build never saw: the package would
-		// look converged on the new content while serving the old, and nothing
-		// would re-enqueue it. Recording what was actually built instead leaves
-		// the hashes unequal, which is what makes the next reconcile converge.
+		// Keep the input snapshot across retries. A failed UpdateStatus
+		// may return an empty object.
 		fresh.Status = fv1.PackageStatus{
 			BuildStatus:         status,
 			BuildLog:            buildLogs,
 			LastUpdateTimestamp: metav1.Time{Time: time.Now().UTC()},
 			Conditions:          existingConds,
-			ContentHash:         PackageContentHash(pkg.Spec),
+			ContentHash:         builtHash,
 		}
 		setPackageBuildCondition(&fresh.Status, status, buildLogs, fresh.Generation)
 		setPackageOCIPublishCondition(&fresh.Status, uploadResp, fresh.Generation)
-		var uerr error
-		pkg, uerr = packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
+		result, uerr := packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
+		if uerr == nil {
+			updated = result
+		}
 		return uerr
 	}); err != nil {
 		e := "error updating package status"
@@ -292,7 +295,7 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 	}
 
 	// return resource version for function to update function package ref
-	return pkg, nil
+	return updated, nil
 }
 
 // markFunctionsForPackage writes PackageReady + Ready conditions on every
@@ -330,6 +333,10 @@ func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionCli
 		cur, err := fissionClient.CoreV1().Functions(fn.Namespace).Get(ctx, fn.Name, metav1.GetOptions{})
 		if err != nil {
 			logger.V(1).Info("function status: get failed", "name", fn.Name, "namespace", fn.Namespace, "error", err)
+			continue
+		}
+		ref := cur.Spec.Package.PackageRef
+		if cur.UID != fn.UID || cur.DeletionTimestamp != nil || ref.Name != pkg.Name || ref.Namespace != pkg.Namespace {
 			continue
 		}
 		wantPkg.ObservedGeneration = cur.Generation
