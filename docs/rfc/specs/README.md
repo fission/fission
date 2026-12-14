@@ -39,6 +39,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
+| `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
 | `canarystep.tla` | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
 | `addressowner.tla` | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
@@ -295,6 +296,17 @@ The model tracks positive exposure for this name only.
 It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
 `TestToolNameHandoff` covers deletion, rename and opt-out.
 `TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
+
+## CLI package updates
+
+`pkgcommand` starts with a CLI snapshot and permits up to two competing writes.
+A package update saves the spec and uses the returned generation for the status write.
+A rebuild requires a failed package.
+A function update checks the original package reference including its resource version.
+The model treats these as separate operations.
+`CurrentTarget` compares the decision at commit with the current object.
+It also checks that unrelated changes can still succeed.
+The model excludes deletion, retries after exhaustion and atomicity across resources.
 
 ## Package build results
 
@@ -819,6 +831,11 @@ are **expected to fail** — each documents why a guard exists:
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
 - `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
+- `pkgcommand-owner.cfg` accepts a replacement UID and violates `CurrentTarget`.
+- `pkgcommand-generation.cfg` overwrites a changed spec and violates `CurrentTarget`.
+- `pkgcommand-failed.cfg` restarts a completed build and violates `CurrentTarget`.
+- `pkgcommand-ref.cfg` overwrites a changed function reference and violates `CurrentTarget`.
+- `pkgcommand-conflict.cfg` commits a stale read and violates `CurrentTarget`.
 - `buildresult-input.cfg` accepts a changed source and violates `CurrentBuild`.
 - `buildresult-owner.cfg` accepts a replacement or a new build request and violates `CurrentBuild`.
 - `buildresult-conflict.cfg` commits a stale read and violates `CurrentBuild`.
