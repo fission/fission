@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -118,22 +119,20 @@ func (r *CanaryConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 // on the Pending fast path that runs every WeightIncrementDuration. The
 // caller decides whether a write failure should requeue.
 //
-// It uses a status Patch computed from a pre-mutation DeepCopy
-// (client.MergeFrom) rather than Update: the merge patch carries no
-// ResourceVersion precondition, so a status write never fails with a
-// conflict against the cache-read object. That matters on the terminal path —
-// a conflict there would requeue with the rollout still Pending, and step()
-// would run again and could shift the HTTPTrigger weights a second time after
-// a rollback.
+// Retry conflicts here so a metadata update does not repeat a traffic shift.
+// Check the rollout again before each attempt and preserve other conditions.
 func (r *CanaryConfigReconciler) writeStatus(ctx context.Context, cfg *fv1.CanaryConfig, status string, message string) error {
-	original := cfg.DeepCopy()
-	changed := cfg.Status.Status != status
-	cfg.Status.Status = status
-	if setCanaryConfigConditions(&cfg.Status, status, cfg.Generation, message) {
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	return r.client.Status().Patch(ctx, cfg, client.MergeFrom(original))
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		live, err := r.mgr.activeRollout(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		original := live.DeepCopy()
+		changed := setCanaryConfigConditions(&live.Status, status, live.Generation, message)
+		if !changed && live.Status.Status == status {
+			return nil
+		}
+		live.Status.Status = status
+		return r.client.Status().Patch(ctx, live, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+	})
 }
