@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"slices"
@@ -241,13 +242,13 @@ func (m *canaryConfigMgr) step(ctx context.Context, cfg *fv1.CanaryConfig) (step
 			return stepOutcome{requeue: true}, nil
 		}
 
-		if failurePercent == -1 {
-			// No requests reached the url in this window — nothing to evaluate.
-			log.Info("no requests observed for url in window", "url", urlPath)
+		if math.IsNaN(failurePercent) || failurePercent < 0 || failurePercent > 100 {
+			// No traffic or invalid counter deltas cannot establish a healthy window.
+			log.Info("no usable failure rate for window", "url", urlPath, "percentage", failurePercent)
 			return stepOutcome{requeue: true}, nil
 		}
 
-		if int(failurePercent) > cfg.Spec.FailureThreshold {
+		if failurePercent > float64(cfg.Spec.FailureThreshold) {
 			log.Info("failure percentage crossed threshold; rolling back",
 				"failure_percent", failurePercent, "threshold", cfg.Spec.FailureThreshold)
 			if err := m.rollbackWeights(ctx, cfg, trigger); err != nil {
@@ -354,12 +355,12 @@ func (m *canaryConfigMgr) stepAlias(ctx context.Context, cfg *fv1.CanaryConfig, 
 			return stepOutcome{requeue: true}, nil
 		}
 
-		if failurePercent == -1 {
-			log.Info("no requests observed for url in window", "url", urlPath)
+		if math.IsNaN(failurePercent) || failurePercent < 0 || failurePercent > 100 {
+			log.Info("no usable failure rate for window", "url", urlPath, "percentage", failurePercent)
 			return stepOutcome{requeue: true}, nil
 		}
 
-		if int(failurePercent) > cfg.Spec.FailureThreshold {
+		if failurePercent > float64(cfg.Spec.FailureThreshold) {
 			log.Info("failure percentage crossed threshold; rolling back alias",
 				"failure_percent", failurePercent, "threshold", cfg.Spec.FailureThreshold)
 			if err := m.rollbackAlias(ctx, cfg, alias); err != nil {
@@ -545,7 +546,7 @@ func (m *canaryConfigMgr) updateFunctionAliasWithRetries(ctx context.Context, na
 func (m *canaryConfigMgr) rollForward(ctx context.Context, cfg *fv1.CanaryConfig, trigger *fv1.HTTPTrigger) (bool, error) {
 	weights := trigger.Spec.FunctionReference.FunctionWeights
 	done := false
-	if weights[cfg.Spec.NewFunction]+cfg.Spec.WeightIncrement >= 100 {
+	if cfg.Spec.WeightIncrement >= 100-weights[cfg.Spec.NewFunction] {
 		done = weights[cfg.Spec.NewFunction] > 0
 		weights[cfg.Spec.NewFunction] = 100
 		weights[cfg.Spec.OldFunction] = 0
