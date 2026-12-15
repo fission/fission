@@ -58,7 +58,7 @@ type versionRefresher interface {
 
 // A live pool refresh already covers all its generations. For references
 // unique to a snapshot, recycle only the matching generation.
-func refreshVersions(ctx context.Context, logger logr.Logger, reader client.Reader, backend executortype.ExecutorType, ns, key string, live []fv1.Function) error {
+func refreshVersions(ctx context.Context, logger logr.Logger, reader client.Reader, backend executortype.ExecutorType, ns, key string, live []fv1.Function, done map[refreshTarget]bool) error {
 	pool, ok := backend.(versionRefresher)
 	if !ok {
 		return nil
@@ -79,7 +79,8 @@ func refreshVersions(ctx context.Context, logger logr.Logger, reader client.Read
 	var errs []error
 	for i := range versions.Items {
 		v := &versions.Items[i]
-		if covered[v.Spec.FunctionUID] {
+		target := refreshTarget{uid: v.Spec.FunctionUID, generation: v.Spec.FunctionGeneration, snapshot: true}
+		if covered[v.Spec.FunctionUID] || done[target] {
 			continue
 		}
 		var fn fv1.Function
@@ -94,6 +95,8 @@ func refreshVersions(ctx context.Context, logger logr.Logger, reader client.Read
 		}
 		if err := pool.RefreshVersionPods(ctx, logger, v); err != nil {
 			errs = append(errs, fmt.Errorf("refreshing version %s/%s: %w", ns, v.Name, err))
+		} else {
+			done[target] = true
 		}
 	}
 	return errors.Join(errs...)

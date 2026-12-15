@@ -43,6 +43,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `snapshotrefs.tla` | Configuration references unique to a snapshot | Executor |
 | `deployrefresh.tla` | Configuration rollout target and concurrent edits | Container and newdeploy executors |
 | `configwatch.tla` | Secret and ConfigMap changes during leader election | Executor |
+| `refreshretry.tla` | Partial failures during a configuration refresh | Executor |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
@@ -337,6 +338,15 @@ The model abstracts the marker calculation and excludes retries after unrelated 
 The watcher ignores the initial list and records changed keys before election.
 Only the leader processes the queue and reads the latest revision.
 The model excludes changes before the initial list, deletes and reconciliation errors.
+
+## Partial configuration refresh
+
+`refreshretry` models a live Function and a separate snapshot across two configuration revisions.
+Either target can fail on the first attempt.
+A retry must finish failed work without recycling successful targets again.
+A newer revision during backoff must reach both targets.
+The model assumes one leader, stable target identities and a successful retry.
+It excludes crashes, duplicate queue deliveries after completion and partial work inside one executor call.
 
 ## Configuration refresh across environments
 
@@ -950,6 +960,9 @@ are **expected to fail** — each documents why a guard exists:
 - `configwatch-drain.cfg` drops pending keys at election and violates `NoLostChange`.
 - `configwatch-leaderonly.cfg` lets a standby refresh pods and violates `SingleWriter`.
 - `configwatch-ignoreinitial.cfg` queues the initial list and violates `NoStartupRoll`.
+- `refreshretry-retryfailure.cfg` drops failed work and violates `Fresh`.
+- `refreshretry-remembersuccess.cfg` repeats a successful refresh and violates `Once`.
+- `refreshretry-checkrevision.cfg` skips a newer revision and violates `Fresh`.
 - `poolrotate-matchenvironment.cfg` leaves a pinned pod on the old configuration and violates `Fresh`.
 - `poolrotate-matchuid.cfg` recycles a different Function with the same name and violates `Isolated`.
 - `poolrotate-checkpoduid.cfg` deletes a replacement pod and violates `Preserved`.

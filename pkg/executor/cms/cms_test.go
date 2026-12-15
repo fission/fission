@@ -92,20 +92,23 @@ func TestRefreshPods(t *testing.T) {
 	t.Run("invokes the executor for a known type", func(t *testing.T) {
 		exec := &fakeExecutor{}
 		types := map[fv1.ExecutorType]executortype.ExecutorType{fv1.ExecutorTypePoolmgr: exec}
-		refreshPods(t.Context(), logr.Discard(), []fv1.Function{functionRefingConfigMap("fn", "cfg")}, types)
+		err := refreshPods(t.Context(), logr.Discard(), []fv1.Function{functionRefingConfigMap("fn", "cfg")}, types, make(map[refreshTarget]bool))
+		require.NoError(t, err)
 		assert.Equal(t, 1, exec.refreshCount)
 	})
 
-	t.Run("logs but does not panic when the executor errors", func(t *testing.T) {
+	t.Run("returns executor failures", func(t *testing.T) {
 		exec := &fakeExecutor{refreshErr: errors.New("boom")}
 		types := map[fv1.ExecutorType]executortype.ExecutorType{fv1.ExecutorTypePoolmgr: exec}
-		refreshPods(t.Context(), logr.Discard(), []fv1.Function{functionRefingConfigMap("fn", "cfg")}, types)
+		err := refreshPods(t.Context(), logr.Discard(), []fv1.Function{functionRefingConfigMap("fn", "cfg")}, types, make(map[refreshTarget]bool))
+		require.ErrorIs(t, err, exec.refreshErr)
 		assert.Equal(t, 1, exec.refreshCount)
 	})
 
 	t.Run("unknown executor type is handled", func(t *testing.T) {
-		refreshPods(t.Context(), logr.Discard(), []fv1.Function{functionRefingConfigMap("fn", "cfg")},
-			map[fv1.ExecutorType]executortype.ExecutorType{})
+		err := refreshPods(t.Context(), logr.Discard(), []fv1.Function{functionRefingConfigMap("fn", "cfg")},
+			map[fv1.ExecutorType]executortype.ExecutorType{}, make(map[refreshTarget]bool))
+		require.NoError(t, err)
 	})
 }
 
@@ -306,4 +309,60 @@ func TestVersionObjectKeys(t *testing.T) {
 	assert.ElementsMatch(t, []string{"secret/credentials", "configmap/options"}, versionObjectKeys(v))
 	spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypeNewdeploy
 	assert.Empty(t, versionObjectKeys(v))
+}
+
+func TestPartialRefresh(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"secret", "configmap"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			a := functionRefingSecret("a", "cfg")
+			a.UID = "healthy"
+			a.Spec.ConfigMaps = functionRefingConfigMap("a", "cfg").Spec.ConfigMaps
+			b := a.DeepCopy()
+			b.Name, b.UID = "b", "failed"
+			b.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypeContainer
+			failure := errors.New("temporary API failure")
+			healthy, failed := &snapshotExecutor{}, &fakeExecutor{refreshErr: failure}
+			owner := &fv1.Function{Name: "owner", Namespace: cmsNamespace, UID: "owner"}
+			v := &fv1.FunctionVersion{Name: "owner-v1", Namespace: cmsNamespace}
+			v.Spec.FunctionName, v.Spec.FunctionUID, v.Spec.FunctionGeneration = owner.Name, owner.UID, 1
+			v.Spec.Snapshot = a.Spec
+			sc := runtime.NewScheme()
+			require.NoError(t, scheme.AddToScheme(sc))
+			require.NoError(t, apiv1.AddToScheme(sc))
+			backends := map[fv1.ExecutorType]executortype.ExecutorType{
+				fv1.ExecutorTypePoolmgr: healthy, fv1.ExecutorTypeContainer: failed,
+			}
+			fc := fClient.NewClientset(&a, b)
+			c := crfake.NewClientBuilder().WithScheme(sc).
+				WithIndex(&fv1.FunctionVersion{}, versionObjectIndex, versionObjectKeys).
+				WithObjects(owner, v, secret("cfg", "2"), configMap("cfg", "2")).Build()
+			reconcile := (&SecretReconciler{logger: logr.Discard(), client: c, fissionClient: fc, types: backends}).Reconcile
+			update := func() error { return c.Update(t.Context(), secret("cfg", "2")) }
+			if kind == "configmap" {
+				reconcile = (&ConfigMapReconciler{logger: logr.Discard(), client: c, fissionClient: fc, types: backends}).Reconcile
+				update = func() error { return c.Update(t.Context(), configMap("cfg", "2")) }
+			}
+			_, err := reconcile(t.Context(), req("cfg"))
+			require.ErrorIs(t, err, failure)
+			assert.Equal(t, 1, healthy.refreshCount)
+			failed.refreshErr = nil
+			_, err = reconcile(t.Context(), req("cfg"))
+			require.NoError(t, err)
+			assert.Equal(t, 1, healthy.refreshCount)
+			assert.Equal(t, 2, failed.refreshCount)
+			assert.Equal(t, []int64{1}, healthy.generations)
+			failed.refreshErr = failure
+			_, err = reconcile(t.Context(), req("cfg"))
+			require.ErrorIs(t, err, failure)
+			require.NoError(t, update())
+			failed.refreshErr = nil
+			_, err = reconcile(t.Context(), req("cfg"))
+			require.NoError(t, err)
+			assert.Equal(t, 3, healthy.refreshCount)
+			assert.Equal(t, 4, failed.refreshCount)
+			assert.Equal(t, []int64{1, 1, 1}, healthy.generations)
+		})
+	}
 }
