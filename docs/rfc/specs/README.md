@@ -54,6 +54,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `archiveput.tla` | Atomic local archive publication | Storage service and package CLI |
 | `uploadretry.tla` | Upload retries and checksum identity | Fetcher and package CLI |
 | `specfiles.tla` | Archive selection and cleanup | CLI spec apply |
+| `zippublish.tla` | ZIP source selection and replacement | Fetcher and CLI |
 | `archivereuse.tla` | Shared object selection | CLI spec apply |
 | `archivedownload.tla` | Download integrity and competing writers | Storage service and client |
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
@@ -458,6 +459,14 @@ An excluded directory must leave its similarly named sibling intact.
 The CLI must reject an empty selection and remove temporary archives when apply returns.
 The model assumes a stable directory tree and successful file removal.
 It excludes glob parsing, symbolic links and process crashes.
+
+## ZIP publication
+
+`zippublish` models one literal source, a similarly named sibling and a previous ZIP.
+The writer stages the replacement and checks both ZIP finalization and file close.
+A read, write, close or rename failure must preserve the previous ZIP.
+The model assumes atomic rename in one directory and successful cleanup.
+It excludes process crashes, competing writers and cancellation after the final check.
 
 ## Archive reuse
 
@@ -1136,6 +1145,11 @@ are **expected to fail** — each documents why a guard exists:
 - `specfiles-honordirs.cfg` keeps a child of an excluded directory and violates `Trees`.
 - `specfiles-requireinput.cfg` packs an empty selection and violates `Input`.
 - `specfiles-cleanup.cfg` leaves a temporary archive after apply and violates `Clean`.
+- `zippublish-literal.cfg` selects a similarly named file and violates `Exact`.
+- `zippublish-stage.cfg` overwrites the existing ZIP before the write completes and violates `Preserved`.
+- `zippublish-checkzip.cfg` ignores the final ZIP write error and violates `Finalized`.
+- `zippublish-checkfile.cfg` ignores the file close error and violates `Closed`.
+- `zippublish-checkcancel.cfg` publishes after observing cancellation and violates `Active`.
 - `archivereuse-checkscope.cfg` uses a private object for a shared upload and violates `Shared`.
 - `archivereuse-checkorigin.cfg` accepts a URL outside the configured storage service and violates `Storage`.
 - `archivereuse-checkdigest.cfg` reuses a different digest and violates `Matching`.

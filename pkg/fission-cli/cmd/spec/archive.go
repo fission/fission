@@ -104,7 +104,7 @@ func (temps *archiveTemps) pack(ctx context.Context, roots []string, excluded ma
 		return "", err
 	}
 	*temps = append(*temps, out.Name())
-	err = errors.Join(archives.Zip{}.Archive(ctx, out, files), out.Close())
+	err = errors.Join(utils.WriteZip(ctx, out, files), out.Close())
 	return out.Name(), err
 }
 
