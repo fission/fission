@@ -54,6 +54,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `archiveput.tla` | Atomic local archive publication | Storage service and package CLI |
 | `uploadretry.tla` | Upload retries and checksum identity | Fetcher and package CLI |
 | `specfiles.tla` | Archive selection and cleanup | CLI spec apply |
+| `archivereuse.tla` | Shared object selection | CLI spec apply |
 | `archivedownload.tla` | Download integrity and competing writers | Storage service and client |
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
 | `prunescope.tla` | Archive references across tenant namespaces | Storage service |
@@ -457,6 +458,13 @@ An excluded directory must leave its similarly named sibling intact.
 The CLI must reject an empty selection and remove temporary archives when apply returns.
 The model assumes a stable directory tree and successful file removal.
 It excludes glob parsing, symbolic links and process crashes.
+
+## Archive reuse
+
+`archivereuse` checks a local file against one live Package reference.
+The object must exist in the configured storage backend, permit shared access and have a matching declared digest.
+The model assumes that the storage response is accurate and that the object remains unchanged after lookup.
+It does not verify the stored bytes or model failures during upload.
 
 ## Archive downloads
 
@@ -1128,6 +1136,10 @@ are **expected to fail** — each documents why a guard exists:
 - `specfiles-honordirs.cfg` keeps a child of an excluded directory and violates `Trees`.
 - `specfiles-requireinput.cfg` packs an empty selection and violates `Input`.
 - `specfiles-cleanup.cfg` leaves a temporary archive after apply and violates `Clean`.
+- `archivereuse-checkscope.cfg` uses a private object for a shared upload and violates `Shared`.
+- `archivereuse-checkorigin.cfg` accepts a URL outside the configured storage service and violates `Storage`.
+- `archivereuse-checkdigest.cfg` reuses a different digest and violates `Matching`.
+- `archivereuse-checkexists.cfg` selects an object that no longer exists and violates `Present`.
 - `archivedownload-abortstream.cfg` accepts a truncated HTTP response and violates `Intact`.
 - `archivedownload-checkclose.cfg` publishes after a failed file close and violates `Closed`.
 - `archivedownload-noreplace.cfg` overwrites a competing writer and violates `Preserved`.

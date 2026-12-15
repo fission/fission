@@ -71,7 +71,7 @@ func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespa
 			return nil, fmt.Errorf("error uploading to fission storage service: %w", err)
 		}
 
-		archiveURL, err := getArchiveURL(ctx, client, id, storagesvcURL)
+		archiveURL, err := GetArchiveURL(ctx, client, id, storagesvcURL)
 		if err != nil {
 			return nil, fmt.Errorf("could not get URL of archive: %w", err)
 		}
@@ -85,7 +85,8 @@ func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespa
 	return &archive, nil
 }
 
-func getArchiveURL(ctx context.Context, client cmd.Client, archiveID string, serverURL *url.URL) (archiveURL string, err error) {
+// GetArchiveURL checks that an archive exists and returns the URL for the configured backend.
+func GetArchiveURL(ctx context.Context, client cmd.Client, archiveID string, serverURL *url.URL) (archiveURL string, err error) {
 	hmacSecret, err := storageSvcClient.HMACSecretFromCluster(ctx, client.KubernetesClient, util.GetFissionNamespace())
 	if err != nil {
 		return "", err

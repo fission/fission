@@ -402,15 +402,9 @@ func applyArchives(input cli.Input, fclient cmd.Client, specDir string, fr *Fiss
 		archiveFiles[archiveUrl] = *ar
 	}
 
-	// make content-indexed map of available archives from the caller's snapshot
-	availableArchives := make(map[string]string) // (sha256 -> url)
-	for _, pkg := range livePkgs {
-		for _, ar := range []fv1.Archive{pkg.Spec.Source, pkg.Spec.Deployment} {
-			if ar.Type == fv1.ArchiveTypeUrl && len(ar.URL) > 0 {
-				availableArchives[ar.Checksum.Sum] = ar.URL
-			}
-		}
-	}
+	// A checksum from another Package is only a candidate. Confirm ownership
+	// and existence with the configured storage service before sharing its URL.
+	lookup := newArchiveLookup(input.Context(), fclient, livePkgs)
 
 	// upload archives that we need to, updating the map
 	for name, ar := range archiveFiles {
@@ -418,7 +412,7 @@ func applyArchives(input cli.Input, fclient cmd.Client, specDir string, fr *Fiss
 			continue
 		}
 		// does the archive exist already?
-		if url, ok := availableArchives[ar.Checksum.Sum]; ok {
+		if url := lookup(ar.Checksum); url != "" {
 			fmt.Printf("archive %v exists, not uploading\n", name)
 			ar.URL = url
 			archiveFiles[name] = ar
