@@ -51,7 +51,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
-| `archiveput.tla` | Atomic local archive publication | Storage service |
+| `archiveput.tla` | Atomic local archive publication | Storage service and package CLI |
 | `archivedownload.tla` | Download integrity and competing writers | Storage service and client |
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
 | `prunescope.tla` | Archive references across tenant namespaces | Storage service |
@@ -430,7 +430,9 @@ It excludes failures while writing the HTTP response.
 
 ## Local archive publication
 
-`archiveput` models two writes, a size check, close, cancellation and rename.
+`archiveput` models writing a temporary file, validation, close, cancellation and rename.
+The storage service checks the upload size.
+The package CLI checks a declared digest before replacing a file.
 The destination may already contain a completed archive.
 Until publication, readers must see the previous state and temporary files must stay private.
 Failures must remove the temporary file without replacing the destination.
@@ -1096,6 +1098,7 @@ are **expected to fail** — each documents why a guard exists:
 - `archiveput-hidestaging.cfg` exposes an internal filename and violates `Private`.
 - `archiveput-checksize.cfg` publishes an incomplete upload and violates `Complete`.
 - `archiveput-checkcancel.cfg` publishes a cancelled upload and violates `Complete`.
+- `archiveput-checkdigest.cfg` publishes a file with a mismatched checksum and violates `Complete`.
 - `archiveput-checkclose.cfg` ignores a close error and violates `Complete`.
 - `archiveput-cleanfailure.cfg` leaks a temporary file after an error and violates `Clean`.
 - `archivedownload-abortstream.cfg` accepts a truncated HTTP response and violates `Intact`.

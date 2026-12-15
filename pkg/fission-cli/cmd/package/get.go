@@ -65,6 +65,7 @@ func (opts *GetSubCommand) run(input cli.Input) error {
 	}
 
 	var reader io.Reader
+	var checksum fv1.Checksum
 	archive := pkg.Spec.Source
 	if (opts.archiveType == util.DEPLOY_ARCHIVE || archive.Type == "") && (pkg.Spec.Deployment.Type != "") {
 		archive = pkg.Spec.Deployment
@@ -74,6 +75,7 @@ func (opts *GetSubCommand) run(input cli.Input) error {
 	case fv1.ArchiveTypeLiteral:
 		reader = bytes.NewReader(archive.Literal)
 	case fv1.ArchiveTypeUrl:
+		checksum = archive.Checksum
 		if archive.SecretRef != nil {
 			// The archive is behind authentication (RFC-0031); the CLI holds
 			// no credentials by design (they live only in the cluster Secret,
@@ -101,9 +103,7 @@ func (opts *GetSubCommand) run(input cli.Input) error {
 	}
 
 	if len(opts.output) > 0 {
-		return pkgutil.WriteArchiveToFile(opts.output, reader)
-	} else {
-		_, err := io.Copy(os.Stdout, reader)
-		return err
+		return pkgutil.WritePackageArchive(input.Context(), opts.output, reader, checksum)
 	}
+	return pkgutil.CopyArchive(os.Stdout, reader, checksum)
 }

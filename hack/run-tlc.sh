@@ -238,6 +238,7 @@ for pair in \
   "archiveput-hidestaging:Private" \
   "archiveput-checksize:Complete" \
   "archiveput-checkcancel:Complete" \
+  "archiveput-checkdigest:Complete" \
   "archiveput-checkclose:Complete" \
   "archiveput-cleanfailure:Clean" \
   "archivedownload-abortstream:Intact" \
