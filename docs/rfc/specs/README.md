@@ -335,10 +335,12 @@ The model abstracts the marker calculation and excludes retries after unrelated 
 
 ## Configuration changes during leader election
 
-`configwatch` models one election and up to two updates to one key.
+`configwatch` models one election and up to two updates or replacements of one key.
 The watcher ignores the initial list and records changed keys before election.
 Only the leader processes the queue and reads the latest revision.
-The model excludes changes before the initial list, deletes and reconciliation errors.
+Deletion clears a pending key without recycling pods while the object is absent.
+An addition after the initial list must reach the leader even if the previous object was deleted.
+The model excludes changes before the initial list and reconciliation errors.
 
 ## Partial configuration refresh
 
@@ -968,6 +970,7 @@ are **expected to fail** — each documents why a guard exists:
 - `configwatch-listenearly.cfg` misses an update before election and violates `NoLostChange`.
 - `configwatch-drain.cfg` drops pending keys at election and violates `NoLostChange`.
 - `configwatch-leaderonly.cfg` lets a standby refresh pods and violates `SingleWriter`.
+- `configwatch-watchadds.cfg` drops a replacement after deletion and violates `NoLostChange`.
 - `configwatch-ignoreinitial.cfg` queues the initial list and violates `NoStartupRoll`.
 - `refreshretry-retryfailure.cfg` drops failed work and violates `Fresh`.
 - `refreshretry-remembersuccess.cfg` repeats a successful refresh and violates `Once`.

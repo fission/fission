@@ -16,7 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
-// An update-only watch registered after election sees a changed object as
+// A watch registered after election sees a changed object as
 // an initial Add and loses the rotation. Subscribe before the cache starts.
 // The controller still owns its queue and only the leader runs workers.
 func registerWatch(ctx context.Context, mgr ctrl.Manager, obj client.Object, r reconcile.Reconciler, name string) error {
@@ -60,8 +60,13 @@ func (w *configWatch) Start(_ context.Context, q workqueue.TypedRateLimitingInte
 	return nil
 }
 
-// Initial lists and creates do not represent changes to existing data.
-func (*configWatch) OnAdd(any, bool) {}
+// Skip startup replay. A later Add can replace a deleted object or supply
+// a previously missing optional reference to an existing Function.
+func (w *configWatch) OnAdd(added any, initial bool) {
+	if obj, ok := added.(client.Object); ok && !initial {
+		w.changed(obj)
+	}
+}
 
 func (w *configWatch) OnUpdate(previous, current any) {
 	old, ok := previous.(client.Object)
@@ -72,6 +77,10 @@ func (w *configWatch) OnUpdate(previous, current any) {
 	if !ok || old.GetResourceVersion() == obj.GetResourceVersion() {
 		return
 	}
+	w.changed(obj)
+}
+
+func (w *configWatch) changed(obj client.Object) {
 	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
 	w.mu.Lock()
 	defer w.mu.Unlock()

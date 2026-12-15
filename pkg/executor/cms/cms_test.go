@@ -175,7 +175,6 @@ func TestWatchHandoff(t *testing.T) {
 	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
 	t.Cleanup(q.ShutDown)
 	w.OnAdd(configMap("initial", "1"), true)
-	w.OnAdd(configMap("created", "1"), false)
 	w.OnUpdate(configMap("same", "1"), configMap("same", "1"))
 	w.OnUpdate(configMap("deleted", "1"), configMap("deleted", "2"))
 	w.OnDelete(configMap("deleted", "2"))
@@ -363,6 +362,42 @@ func TestPartialRefresh(t *testing.T) {
 			assert.Equal(t, 3, healthy.refreshCount)
 			assert.Equal(t, 4, failed.refreshCount)
 			assert.Equal(t, []int64{1, 1, 1}, healthy.generations)
+		})
+	}
+}
+
+func TestWatchReplacement(t *testing.T) {
+	t.Parallel()
+	for name, leader := range map[string]bool{"leader": true, "standby": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newConfigWatch()
+			q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+			t.Cleanup(q.ShutDown)
+			if leader {
+				require.NoError(t, w.Start(t.Context(), q))
+			}
+			for _, object := range []any{secret("old", "1"), configMap("settings", "1")} {
+				w.OnAdd(object, true)
+				w.OnDelete(object)
+			}
+			assert.Empty(t, w.pending)
+			assert.Zero(t, q.Len())
+			w.OnAdd(secret("old", "2"), false)
+			w.OnAdd(configMap("settings", "3"), false)
+			if !leader {
+				require.Len(t, w.pending, 2)
+				require.NoError(t, w.Start(t.Context(), q))
+			}
+			require.Equal(t, 2, q.Len())
+			var got []ctrl.Request
+			for q.Len() > 0 {
+				key, shutdown := q.Get()
+				require.False(t, shutdown)
+				got = append(got, key)
+				q.Done(key)
+			}
+			assert.ElementsMatch(t, []ctrl.Request{req("old"), req("settings")}, got)
 		})
 	}
 }

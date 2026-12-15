@@ -208,6 +208,7 @@ for pair in \
   "configwatch-listenearly:NoLostChange" \
   "configwatch-drain:NoLostChange" \
   "configwatch-leaderonly:SingleWriter" \
+  "configwatch-watchadds:NoLostChange" \
   "configwatch-ignoreinitial:NoStartupRoll" \
   "refreshretry-retryfailure:Fresh" \
   "refreshretry-remembersuccess:Once" \
