@@ -167,6 +167,11 @@ func (s *localObjectStore) remove(id string) error {
 func (s *localObjectStore) list(prefix string) ([]objectInfo, error) {
 	infos := make([]objectInfo, 0)
 	err := filepath.WalkDir(s.containerPath, func(path string, d fs.DirEntry, err error) error {
+		// A nested directory can disappear after its parent was read.
+		// A missing container is a backend failure.
+		if path != s.containerPath && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -183,6 +188,11 @@ func (s *localObjectStore) list(prefix string) ([]objectInfo, error) {
 			return nil
 		}
 		fi, infoErr := d.Info()
+		// WalkDir enumerates names before Info reads their metadata.
+		// A concurrent delete invalidates just this entry.
+		if errors.Is(infoErr, fs.ErrNotExist) {
+			return nil
+		}
 		if infoErr != nil {
 			return infoErr
 		}

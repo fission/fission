@@ -89,6 +89,7 @@ func (ss *StorageService) listItems(w http.ResponseWriter, r *http.Request) {
 	archivesInStorage, err := ss.storageClient.getItemIDsWithFilter(ss.storageClient.filterAllItems)
 	if err != nil {
 		logger.Error(err, "error getting items from storage")
+		http.Error(w, "error listing archives", http.StatusInternalServerError)
 		return
 	}
 	// A namespace-scoped caller sees only its own archives; an unrestricted

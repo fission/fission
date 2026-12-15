@@ -7,6 +7,8 @@ package storagesvc
 import (
 	"bytes"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -183,4 +185,55 @@ func TestLocalObjectStoreRejectsPathTraversal(t *testing.T) {
 	got, err := os.ReadFile(secret)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("top secret"), got)
+}
+
+func TestListMissingContainer(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	storage := localStorage{storageType: StorageTypeLocal, containerName: "objects", localPath: root}
+	client, err := MakeStorageClient(logr.Discard(), storage)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(root, storage.getContainerName())))
+	service := &StorageService{logger: logr.Discard(), storageClient: client}
+	w := httptest.NewRecorder()
+	service.getOrListHandler(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/archive", nil))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.NotEmpty(t, w.Body.String())
+	assert.NotContains(t, w.Body.String(), root)
+}
+
+func TestListConcurrentDelete(t *testing.T) {
+	t.Parallel()
+	store, err := newLocalObjectStore(t.TempDir(), "objects")
+	require.NoError(t, err)
+	stable, err := store.put("stable", bytes.NewReader(nil), 0)
+	require.NoError(t, err)
+	start := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		<-start
+		for range 200 {
+			id, err := store.put("changing", bytes.NewReader(nil), 0)
+			if err != nil {
+				done <- err
+				return
+			}
+			if err := store.remove(id); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	t.Cleanup(func() { assert.NoError(t, <-done) })
+	close(start)
+	for range 200 {
+		items, err := store.list("")
+		require.NoError(t, err)
+		var ids []string
+		for _, item := range items {
+			ids = append(ids, item.id)
+		}
+		require.Contains(t, ids, stable)
+	}
 }

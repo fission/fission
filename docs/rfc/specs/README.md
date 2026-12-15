@@ -50,6 +50,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
+| `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
@@ -410,6 +411,15 @@ Only a marked route miss and a direct API read that confirms deletion permit a c
 A live version or a failed read keeps the pin for retry.
 The model checks one retry after recovery and assumes version names are stable.
 It excludes ambiguous network failures after execution.
+
+## Archive listing during concurrent deletion
+
+`archivelist` models directory enumeration followed by two metadata reads.
+One archive may disappear before or after its metadata read.
+The response must still include the stable archive when storage is available.
+A missing storage directory or a permission error must produce an HTTP error.
+The model permits a deleted entry to appear if the walker already read its metadata.
+It excludes failures while writing the HTTP response.
 
 ## Build log retention
 
@@ -1021,6 +1031,9 @@ are **expected to fail** — each documents why a guard exists:
 - `asyncpin-miss.cfg` treats a route miss as deletion and violates `Pinned`.
 - `asyncpin-error.cfg` falls back after a failed read and violates `Pinned`.
 - `asyncpin-marker.cfg` retries a function-generated 404 on v2 and violates `SingleCall`.
+- `archivelist-skipmissingentry.cfg` aborts the listing on a concurrent delete and violates `KeepStable`.
+- `archivelist-preserverooterror.cfg` treats a missing storage directory as empty and violates `SurfaceFailure`.
+- `archivelist-reportfailure.cfg` returns an empty HTTP 200 on a storage error and violates `ValidResponse`.
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.
