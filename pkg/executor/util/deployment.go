@@ -16,7 +16,10 @@ import (
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
@@ -164,6 +167,58 @@ func WaitForDeployment(ctx context.Context, kubeClient kubernetes.Interface, log
 	return nil, timeoutError
 }
 
+// RefreshDeploymentConfig uses the same reference namespace and main
+// container as deployment creation. Never synthesize a missing container
+// or overwrite its image during a configuration-only rollout.
+func RefreshDeploymentConfig(ctx context.Context, kube kubernetes.Interface, workloadNS string, fn *fv1.Function, identity labels.Set, main string) error {
+	if fn.UID == "" || identity[fv1.FUNCTION_UID] != string(fn.UID) {
+		return fmt.Errorf("missing function identity for %s/%s", fn.Namespace, fn.Name)
+	}
+	deployments := kube.AppsV1().Deployments(workloadNS)
+	selector := identity.AsSelector()
+	list, err := deployments.List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for i := range list.Items {
+		observed := &list.Items[i]
+		current := observed
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			// Status writes also advance resourceVersion. Retry those against a
+			// fresh read, but never carry a decision across a spec or owner change.
+			if current == nil {
+				fresh, err := deployments.Get(ctx, observed.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				if fresh.UID != observed.UID || fresh.Generation != observed.Generation || !selector.Matches(labels.Set(fresh.Labels)) {
+					return nil
+				}
+				current = fresh
+			}
+			if current.DeletionTimestamp != nil {
+				return nil
+			}
+			if !DoesContainerExistInPodSpec(main, &current.Spec.Template.Spec) {
+				return fmt.Errorf("runtime container %q missing from deployment %s/%s", main, workloadNS, current.Name)
+			}
+			count, err := ReferencedResourcesRVSum(ctx, kube, fn.Namespace, fn.Spec)
+			if err != nil {
+				return err
+			}
+			patch := fmt.Sprintf(`{"metadata":{"uid":%q,"resourceVersion":%q},"spec":{"template":{"spec":{"containers":[{"name":%q,"env":[{"name":%q,"value":"%d"}]}]}}}}`, current.UID, current.ResourceVersion, main, fv1.ResourceVersionCount, count)
+			_, err = deployments.Patch(ctx, current.Name, types.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
+			current = nil
+			return err
+		})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
 // ReferencedResourcesRVSum returns the sum of the resource versions of the
 // secrets and configmaps the function references. Shared by the newdeploy and
 // container managers.
@@ -177,7 +232,7 @@ func WaitForDeployment(ctx context.Context, kubeClient kubernetes.Interface, log
 //
 // Each reference is fetched by name (rather than listing every secret/configmap
 // in the namespace) to minimise API traffic. Behaviour is preserved: only
-// references resolvable within the deployment namespace contribute, and a
+// references resolvable within the Function namespace contribute, and a
 // missing referenced object contributes nothing rather than erroring.
 //
 // The sum is returned as int64: resource versions are int64 etcd revisions and

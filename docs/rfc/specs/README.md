@@ -41,6 +41,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
 | `pooldefault.tla` | Default executor selection | Executor |
 | `snapshotrefs.tla` | Configuration references unique to a snapshot | Executor |
+| `deployrefresh.tla` | Configuration rollout target and concurrent edits | Container and newdeploy executors |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
@@ -320,6 +321,14 @@ The pool manager must refresh the generation that still mounts it.
 An unrelated generation or a version of a previous Function with the same name must survive.
 The model allows one transient lookup failure and assumes the version index is current.
 It excludes deletion of the referenced object and partial pod deletion failures.
+
+## Deployment configuration refresh
+
+`deployrefresh` checks the rollout marker for a Function that references a ConfigMap.
+The Deployment can run in another namespace and use a custom runtime name and image.
+The model permits a replacement or a spec change between list and write.
+A refresh of the original revision must change only the marker on the existing runtime container.
+The model abstracts the marker calculation and excludes retries after unrelated status changes.
 
 ## Configuration refresh across environments
 
@@ -924,6 +933,11 @@ are **expected to fail** — each documents why a guard exists:
 - `snapshotrefs-lookup.cfg` skips snapshot lookup and violates `Updated`.
 - `snapshotrefs-verifyowner.cfg` accepts a previous owner and violates `Owner`.
 - `snapshotrefs-filtergeneration.cfg` recycles unrelated generations and violates `Scoped`.
+- `deployrefresh-useownerns.cfg` reads the workload namespace and violates `Updated`.
+- `deployrefresh-usemain.cfg` adds a container for the environment name and violates `Topology`.
+- `deployrefresh-keepimage.cfg` resets the selected image and violates `Runtime`.
+- `deployrefresh-checkidentity.cfg` updates a replacement and violates `Scoped`.
+- `deployrefresh-checkrevision.cfg` overwrites a concurrent change and violates `ConcurrentEdit`.
 - `poolrotate-matchenvironment.cfg` leaves a pinned pod on the old configuration and violates `Fresh`.
 - `poolrotate-matchuid.cfg` recycles a different Function with the same name and violates `Isolated`.
 - `poolrotate-checkpoduid.cfg` deletes a replacement pod and violates `Preserved`.

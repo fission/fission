@@ -6,6 +6,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +16,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -295,4 +297,62 @@ func TestNextWaitPollDelay(t *testing.T) {
 		require.Less(t, elapsed, 6*time.Second)
 	}
 	assert.LessOrEqual(t, polls, 10)
+}
+
+func TestRefreshDeploymentConflict(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"status", "replacement", "spec", "ownership", "missing runtime"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			fn := &fv1.Function{Name: "fn", Namespace: "tenant", UID: "function"}
+			fn.Spec.ConfigMaps = []fv1.ConfigMapReference{configMapRef(fn.Namespace, "options")}
+			identity := map[string]string{fv1.FUNCTION_UID: string(fn.UID)}
+			dep := &appsv1.Deployment{Name: "fn", Namespace: "tenant", Labels: identity, UID: "original", ResourceVersion: "7", Generation: 1}
+			dep.Spec.Template.Spec.Containers = []apiv1.Container{{Name: "worker", Image: "selected"}}
+			kube := fake.NewSimpleClientset(dep, configMap(fn.Namespace, "options", "13"))
+			attempts := 0
+			kube.PrependReactor("patch", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				attempts++
+				patch, ok := a.(k8stesting.PatchAction)
+				require.True(t, ok)
+				if attempts == 1 {
+					assert.Contains(t, string(patch.GetPatch()), `"resourceVersion":"7"`)
+					assert.Contains(t, string(patch.GetPatch()), `"uid":"original"`)
+					return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), dep.Name, errors.New("concurrent update"))
+				}
+				assert.Contains(t, string(patch.GetPatch()), `"resourceVersion":"8"`)
+				return true, dep.DeepCopy(), nil
+			})
+			kube.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+				next := dep.DeepCopy()
+				next.ResourceVersion = "8"
+				switch change {
+				case "replacement":
+					next.UID = "replacement"
+				case "spec":
+					next.Generation++
+				case "ownership":
+					next.Labels[fv1.FUNCTION_UID] = "other"
+				}
+				return true, next, nil
+			})
+			main := "worker"
+			if change == "missing runtime" {
+				main = "absent"
+			}
+			err := RefreshDeploymentConfig(ctx, kube, fn.Namespace, fn, identity, main)
+			if change == "missing runtime" {
+				require.ErrorContains(t, err, "runtime container")
+				assert.Zero(t, attempts)
+				return
+			}
+			require.NoError(t, err)
+			if change == "status" {
+				assert.Equal(t, 2, attempts)
+			} else {
+				assert.Equal(t, 1, attempts)
+			}
+		})
+	}
 }

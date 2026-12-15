@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
@@ -145,4 +147,23 @@ func TestContainerUpdateFuncDeploymentSelectorGuard(t *testing.T) {
 	require.NoError(t, caaf.updateFuncDeployment(t.Context(), fn),
 		"a selector change must be skipped, never surfaced as a requeue-forever error")
 	assert.Zero(t, countDeploymentUpdates(t, caaf), "no in-place Update may be attempted across a selector change")
+}
+
+func TestRefreshRuntimeConfig(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	mgr := newSpecTestContainer(t)
+	mgr.nsResolver = &utils.NamespaceResolver{FunctionNamespace: "workloads"}
+	fn := fnForObjName("worker", "default")
+	fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypeContainer
+	fn.Spec.ConfigMaps = []fv1.ConfigMapReference{{Name: "options", Namespace: fn.Namespace}}
+	dep := &appsv1.Deployment{Name: "worker", Namespace: "workloads", UID: "deployment", ResourceVersion: "7", Labels: mgr.getDeployLabels(fn.ObjectMeta)}
+	dep.Spec.Template.Spec.Containers = []apiv1.Container{{Name: fn.Name, Env: []apiv1.EnvVar{{Name: fv1.ResourceVersionCount, Value: "1"}}}}
+	mgr.kubernetesClient = fake.NewSimpleClientset(dep,
+		&apiv1.ConfigMap{Namespace: fn.Namespace, Name: "options", ResourceVersion: "31"},
+		&apiv1.ConfigMap{Namespace: dep.Namespace, Name: "options", ResourceVersion: "42"})
+	require.NoError(t, mgr.RefreshFuncPods(ctx, mgr.logger, *fn))
+	got, err := mgr.kubernetesClient.AppsV1().Deployments(dep.Namespace).Get(ctx, dep.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "31", got.Spec.Template.Spec.Containers[0].Env[0].Value)
 }

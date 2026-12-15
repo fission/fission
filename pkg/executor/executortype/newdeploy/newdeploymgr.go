@@ -20,7 +20,6 @@ import (
 	k8sErrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	k8sTypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	k8sCache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -240,7 +239,7 @@ func (deploy *NewDeploy) IsValid(ctx context.Context, fsvc *fscache.FuncSvc) boo
 	return true
 }
 
-// RefreshFuncPods deletes pods related to the function so that new pods are replenished
+// RefreshFuncPods rolls the deployment when a referenced object changes.
 func (deploy *NewDeploy) RefreshFuncPods(ctx context.Context, logger logr.Logger, f fv1.Function) error {
 	// Defence in depth for GHSA-cvw6-gfvv-953q — see fnCreate for context.
 	if envNs := f.Spec.Environment.Namespace; envNs != "" && envNs != f.Namespace {
@@ -248,43 +247,21 @@ func (deploy *NewDeploy) RefreshFuncPods(ctx context.Context, logger logr.Logger
 			f.Namespace, envNs)
 	}
 
-	env, err := deploy.fissionClient.CoreV1().Environments(f.Spec.Environment.Namespace).Get(ctx, f.Spec.Environment.Name, metav1.GetOptions{})
+	env, err := deploy.fissionClient.CoreV1().Environments(f.Namespace).Get(ctx, f.Spec.Environment.Name, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
 
-	funcLabels := deploy.getDeployLabels(f.ObjectMeta, metav1.ObjectMeta{
-		Name:      f.Spec.Environment.Name,
-		Namespace: f.Spec.Environment.Namespace,
-		UID:       env.UID,
-	})
-
-	dep, err := deploy.kubernetesClient.AppsV1().Deployments(deploy.nsResolver.GetFunctionNS(f.ObjectMeta.Namespace)).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.Set(funcLabels).AsSelector().String(),
-	})
-
+	main, err := deploy.mainContainerName(env)
 	if err != nil {
 		return err
 	}
-
-	// Ideally there should be only one deployment but for now we rely on label/selector to ensure that condition
-	for _, deployment := range dep.Items {
-		rvCount, err := executorUtils.ReferencedResourcesRVSum(ctx, deploy.kubernetesClient, f.Namespace, f.Spec)
-		if err != nil {
-			return err
-		}
-
-		patch := fmt.Sprintf(`{"spec" : {"template": {"spec":{"containers":[{"name": "%s", "image": "%s", "env":[{"name": "%s", "value": "%d"}]}]}}}}`,
-			env.Name, env.Spec.Runtime.Image, fv1.ResourceVersionCount, rvCount)
-
-		_, err = deploy.kubernetesClient.AppsV1().Deployments(deployment.ObjectMeta.Namespace).Patch(ctx, deployment.Name,
-			k8sTypes.StrategicMergePatchType,
-			[]byte(patch), metav1.PatchOptions{})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	// A label edit on either resource must not hide an existing deployment.
+	selector := deploy.getDeployLabels(
+		metav1.ObjectMeta{Name: f.Name, Namespace: f.Namespace, UID: f.UID},
+		metav1.ObjectMeta{Name: env.Name, Namespace: env.Namespace, UID: env.UID},
+	)
+	return executorUtils.RefreshDeploymentConfig(ctx, deploy.kubernetesClient, deploy.nsResolver.GetFunctionNS(f.Namespace), &f, selector, main)
 }
 
 // AdoptExistingResources re-claims the function objects this executor type left

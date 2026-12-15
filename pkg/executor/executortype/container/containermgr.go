@@ -20,7 +20,6 @@ import (
 	k8sErrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	k8sTypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	k8sCache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -217,37 +216,11 @@ func (caaf *Container) IsValid(ctx context.Context, fsvc *fscache.FuncSvc) bool 
 	return true
 }
 
-// RefreshFuncPods deletes pods related to the function so that new pods are replenished
+// RefreshFuncPods rolls the deployment when a referenced object changes.
 func (caaf *Container) RefreshFuncPods(ctx context.Context, logger logr.Logger, f fv1.Function) error {
 
-	funcLabels := caaf.getDeployLabels(f.ObjectMeta)
-
-	nsResolver := utils.DefaultNSResolver()
-	dep, err := caaf.kubernetesClient.AppsV1().Deployments(nsResolver.GetFunctionNS(f.ObjectMeta.Namespace)).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.Set(funcLabels).AsSelector().String(),
-	})
-	if err != nil {
-		return err
-	}
-
-	// Ideally there should be only one deployment but for now we rely on label/selector to ensure that condition
-	for _, deployment := range dep.Items {
-		rvCount, err := executorUtils.ReferencedResourcesRVSum(ctx, caaf.kubernetesClient, deployment.Namespace, f.Spec)
-		if err != nil {
-			return err
-		}
-
-		patch := fmt.Sprintf(`{"spec" : {"template": {"spec":{"containers":[{"name": "%s", "env":[{"name": "%s", "value": "%d"}]}]}}}}`,
-			f.Name, fv1.ResourceVersionCount, rvCount)
-
-		_, err = caaf.kubernetesClient.AppsV1().Deployments(deployment.ObjectMeta.Namespace).Patch(ctx, deployment.Name,
-			k8sTypes.StrategicMergePatchType,
-			[]byte(patch), metav1.PatchOptions{})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	selector := caaf.getDeployLabels(metav1.ObjectMeta{Name: f.Name, Namespace: f.Namespace, UID: f.UID})
+	return executorUtils.RefreshDeploymentConfig(ctx, caaf.kubernetesClient, caaf.nsResolver.GetFunctionNS(f.Namespace), &f, selector, f.Name)
 }
 
 // AdoptExistingResources re-claims the function objects this executor type left

@@ -829,3 +829,43 @@ func TestNewDeployWaitTimeoutClassification(t *testing.T) {
 		})
 	})
 }
+
+func TestRefreshRuntimeConfig(t *testing.T) {
+	t.Parallel()
+	for _, custom := range []bool{false, true} {
+		name := "selected image"
+		if custom {
+			name = "custom name"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			mgr := newTestNewDeploy(t)
+			mgr.nsResolver = &utils.NamespaceResolver{}
+			env := newTestNewDeployEnv()
+			env.UID = "environment"
+			runtimeName := env.Name
+			if custom {
+				runtimeName = "worker"
+				env.Spec.Runtime.Container = &apiv1.Container{Name: runtimeName}
+				env.Spec.Runtime.PodSpec = &apiv1.PodSpec{Containers: []apiv1.Container{{Name: runtimeName}}}
+			}
+			mgr.fissionClient = fissionfake.NewSimpleClientset(env)
+			fn := newTestNewDeployFunction()
+			fn.UID = "function"
+			fn.Spec.ConfigMaps = []fv1.ConfigMapReference{{Namespace: fn.Namespace, Name: "options"}}
+			dep := &appsv1.Deployment{Name: "worker", Namespace: fn.Namespace, UID: "deployment", ResourceVersion: "7", Labels: mgr.getDeployLabels(fn.ObjectMeta, env.ObjectMeta)}
+			dep.Spec.Template.Spec.Containers = []apiv1.Container{
+				{Name: "sidecar", Image: "helper"},
+				{Name: runtimeName, Image: "selected", Env: []apiv1.EnvVar{{Name: fv1.ResourceVersionCount, Value: "1"}}},
+			}
+			cm := &apiv1.ConfigMap{Namespace: fn.Namespace, Name: "options", ResourceVersion: "31"}
+			mgr.kubernetesClient = fake.NewSimpleClientset(dep, cm)
+			require.NoError(t, mgr.RefreshFuncPods(ctx, mgr.logger, *fn))
+			got, err := mgr.kubernetesClient.AppsV1().Deployments(fn.Namespace).Get(ctx, dep.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			dep.Spec.Template.Spec.Containers[1].Env[0].Value = "31"
+			assert.Equal(t, dep.Spec.Template.Spec.Containers, got.Spec.Template.Spec.Containers)
+		})
+	}
+}
