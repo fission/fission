@@ -5,6 +5,11 @@
 package _package
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -532,6 +537,61 @@ func TestPackageUpdateStatusGeneration(t *testing.T) {
 			got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, want, got.Status.BuildStatus)
+		})
+	}
+}
+
+func TestCreateArchiveCleanup(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "handler.js")
+	require.NoError(t, os.WriteFile(source, []byte("handler"), 0600))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/partial" {
+			w.Header().Set("Content-Length", "100")
+		}
+		if r.URL.Path == "/missing" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("package"))
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name, input      string
+		noZip, wantError bool
+	}{
+		{"generated ZIP", source, false, false},
+		{"caller file", source, true, false},
+		{"directory", root, true, false},
+		{"checksum", server.URL + "/data", false, false},
+		{"download failure", server.URL + "/missing", false, true},
+		{"short response", server.URL + "/partial", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+			archive, err := CreateArchive(cmd.Client{}, dummy.TestFlagSet(), []string{tc.input}, tc.noZip, false, "", "", "", "default")
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				switch tc.input {
+				case source:
+					if tc.noZip {
+						assert.Equal(t, "handler", string(archive.Literal))
+					} else {
+						assert.True(t, bytes.HasPrefix(archive.Literal, []byte("PK")))
+					}
+				case root:
+					assert.True(t, bytes.HasPrefix(archive.Literal, []byte("PK")))
+				default:
+					assert.NotEmpty(t, archive.Checksum.Sum)
+				}
+			}
+			assert.FileExists(t, source)
+			entries, err := os.ReadDir(tmp)
+			require.NoError(t, err)
+			assert.Empty(t, entries)
 		})
 	}
 }
