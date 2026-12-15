@@ -39,6 +39,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
+| `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
@@ -298,6 +299,15 @@ The model tracks positive exposure for this name only.
 It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
 `TestToolNameHandoff` covers deletion, rename and opt-out.
 `TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
+
+## Async version pins
+
+`asyncpin` models one queued call to v1 after the live function moves to v2.
+A router can miss the v1 route while v1 still exists.
+Only a marked route miss and a direct API read that confirms deletion permit a call to v2.
+A live version or a failed read keeps the pin for retry.
+The model checks one retry after recovery and assumes version names are stable.
+It excludes ambiguous network failures after execution.
 
 ## Build log retention
 
@@ -858,6 +868,9 @@ are **expected to fail** — each documents why a guard exists:
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
 - `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
+- `asyncpin-miss.cfg` treats a route miss as deletion and violates `Pinned`.
+- `asyncpin-error.cfg` falls back after a failed read and violates `Pinned`.
+- `asyncpin-marker.cfg` retries a function-generated 404 on v2 and violates `SingleCall`.
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.

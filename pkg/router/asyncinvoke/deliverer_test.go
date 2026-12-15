@@ -228,7 +228,7 @@ func TestHTTPDelivererVersionPinned_FallsBackOnMarkedNotFound(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, nil, logr.Discard(), versionDeleted)
 	env := Envelope{Namespace: "ns", Function: "hello", FunctionVersion: "hello-vGONE"}
 	res := d.Deliver(context.Background(), env, "id", 1)
 	require.NoError(t, res.Err)
@@ -253,7 +253,7 @@ func TestHTTPDelivererVersionPinned_MarkedNotFoundFallsBackExactlyOnce(t *testin
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, nil, logr.Discard(), versionDeleted)
 	env := Envelope{Namespace: "ns", Function: "hello", FunctionVersion: "hello-vGONE"}
 	res := d.Deliver(context.Background(), env, "id", 1)
 	require.NoError(t, res.Err)
@@ -281,7 +281,7 @@ func TestHTTPDelivererVersionPinned_NoFallbackOnPlainFunction404(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, nil, logr.Discard(), versionDeleted)
 	env := Envelope{
 		Namespace: "ns", Function: "lookup", FunctionVersion: "lookup-v3",
 		OnFailure: &Destination{FunctionName: "on-fail"},
@@ -338,3 +338,40 @@ func TestHTTPDelivererUnversioned_NoFallbackMachinery(t *testing.T) {
 	assert.Equal(t, 1, attempts)
 	assert.Equal(t, "/fission-function/ns/hello", gotPath)
 }
+
+func TestVersionMissRequiresDeletion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		check VersionGoneFunc
+	}{
+		{"missing check", nil},
+		{"route still warming", func(context.Context, string, string) (bool, error) { return false, nil }},
+		{"lookup unavailable", func(context.Context, string, string) (bool, error) { return false, context.DeadlineExceeded }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var paths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				if len(paths) == 1 {
+					w.Header().Set(utils.HeaderRouteMiss, "1")
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(srv.Close)
+			d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, nil, logr.Discard(), tc.check)
+			env := Envelope{Namespace: "ns", Function: "hello", FunctionVersion: "hello-v1"}
+			first := d.Deliver(t.Context(), env, "id", 1)
+			require.Equal(t, actionRetry, classify(first))
+			require.Len(t, paths, 1)
+			second := d.Deliver(t.Context(), env, "id", 2)
+			require.Equal(t, actionAck, classify(second))
+			assert.Equal(t, []string{"/fission-function/ns/hello:hello-v1", "/fission-function/ns/hello:hello-v1"}, paths)
+		})
+	}
+}
+
+func versionDeleted(context.Context, string, string) (bool, error) { return true, nil }
