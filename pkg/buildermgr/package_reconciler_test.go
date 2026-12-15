@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fetcher"
 	versioned "github.com/fission/fission/pkg/generated/clientset/versioned"
 	fClient "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
@@ -584,4 +585,57 @@ func TestPackageStatusBoundsLegacyBuildLog(t *testing.T) {
 			assert.Contains(t, got.Status.BuildLog, "Earlier output omitted")
 		})
 	}
+}
+
+func TestPrebuiltRecovery(t *testing.T) {
+	t.Parallel()
+	for _, hash := range []string{"", "old-source"} {
+		t.Run("hash-"+hash, func(t *testing.T) {
+			t.Parallel()
+			pkg := ociPkg("p", digestA, hash)
+			pkg.Generation = 3
+			pkg.Status.BuildStatus = fv1.BuildStatusFailed
+			pkg.Status.BuildLog = "old failure"
+			fn := fnForPkg("f", "p", "1", nil)
+			fn.Status.Conditions = []metav1.Condition{{Type: fv1.FunctionConditionPackageReady, Status: metav1.ConditionFalse, Reason: fv1.FunctionReasonPackageFailed}}
+			pinned := fnForPkg("pinned", "p", "1", map[string]string{fv1.PackageAutoFollowDisabledAnnotation: "true"})
+			fc := newFissionFake(pkg, fn, pinned)
+			r := newTestPackageReconciler(t, fc, pkg.DeepCopy())
+			res, err := r.Reconcile(t.Context(), ctrl.Request{Name: "p", Namespace: "default"})
+			require.NoError(t, err)
+			require.Empty(t, res)
+			got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, fv1.BuildStatusNone, got.Status.BuildStatus)
+			assert.Empty(t, got.Status.BuildLog)
+			assert.Equal(t, PackageContentHash(pkg.Spec), got.Status.ContentHash)
+			assert.True(t, conditions.IsTrue(got.Status.Conditions, fv1.PackageConditionReady))
+			updated, err := fc.CoreV1().Functions("default").Get(t.Context(), "f", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, pkg.ResourceVersion, updated.Spec.Package.PackageRef.ResourceVersion)
+			assert.True(t, conditions.IsTrue(updated.Status.Conditions, fv1.FunctionConditionPackageReady))
+			untouched, err := fc.CoreV1().Functions("default").Get(t.Context(), "pinned", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, pinned, untouched)
+		})
+	}
+}
+
+func TestPrebuiltSuperseded(t *testing.T) {
+	t.Parallel()
+	observed := ociPkg("p", digestA, "old")
+	observed.Status.BuildStatus = fv1.BuildStatusFailed
+	live := sourcePkg("p", fv1.BuildStatusPending)
+	fn := fnForPkg("f", "p", "1", nil)
+	fc := newFissionFake(live, fn)
+	r := newTestPackageReconciler(t, fc, observed)
+	res, err := r.Reconcile(t.Context(), ctrl.Request{Name: "p", Namespace: "default"})
+	require.NoError(t, err)
+	assert.Equal(t, convergeRequeueInterval, res.RequeueAfter)
+	got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, live, got)
+	untouched, err := fc.CoreV1().Functions("default").Get(t.Context(), "f", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, fn, untouched)
 }

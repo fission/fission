@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/cli"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
 	"github.com/fission/fission/pkg/fission-cli/cmd/spec"
@@ -129,9 +130,10 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 		}
 		// Replace the deployment archive wholesale: an OCI archive carries no
 		// literal, URL, or checksum (RFC-0001).
+		image, digest := splitImageDigest(ociImage)
 		pkg.Spec.Deployment = fv1.Archive{
 			Type: fv1.ArchiveTypeOCI,
-			OCI:  &fv1.OCIArchive{Image: ociImage},
+			OCI:  &fv1.OCIArchive{Image: image, Digest: digest},
 		}
 		needToUpdate = true
 	}
@@ -228,9 +230,6 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 			attachArchiveSecret(deployArchive, deploySecret, deployChecksum)
 		}
 		pkg.Spec.Deployment = *deployArchive
-		// Users may update the env, envNS and deploy archive at the same time,
-		// but without the source archive. In this case, we should set needToBuild to false
-		needToRebuild = false
 		needToUpdate = true
 	} else if input.IsSet(flagkey.PkgDeploySecret) {
 		// Attach, rotate, or (with an empty value) detach the credential on
@@ -267,6 +266,12 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 		return &pkg.ObjectMeta, nil
 	}
 
+	// An explicit deployment is ready to serve even if the environment
+	// changed in the same command. A retained source is for future builds.
+	prebuilt := input.IsSet(flagkey.PkgOCI) || input.IsSet(flagkey.PkgDeployArchive) || input.IsSet(flagkey.PkgCode)
+	if prebuilt {
+		needToRebuild = false
+	}
 	// Set package as pending status when needToBuild is true
 	if needToRebuild {
 		// change into pending state to trigger package build
@@ -312,7 +317,7 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 	// of the separate status write, including on conflict retries.
 	if needToRebuild {
 		newPkg, err = updatePackageStatus(ctx, client, newPkg, fv1.BuildStatusPending, "")
-	} else if newPkg.Spec.Deployment.OCI != nil {
+	} else if prebuilt && !newPkg.Spec.Deployment.IsEmpty() {
 		newPkg, err = updatePackageStatus(ctx, client, newPkg, fv1.BuildStatusNone, "")
 	}
 	if err != nil {
@@ -388,6 +393,7 @@ func updatePackageStatus(ctx context.Context, client cmd.Client, pkg *fv1.Packag
 			}
 		}
 		cur.Status.BuildStatus = status
+		conditions.SetPackageBuild(&cur.Status, cur.Generation)
 		cur.Status.LastUpdateTimestamp = metav1.Time{Time: time.Now().UTC()}
 		return client.FissionClientSet.CoreV1().Packages(pkg.Namespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{})
 	})

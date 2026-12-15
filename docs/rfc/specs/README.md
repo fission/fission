@@ -66,6 +66,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
+| `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
 | `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
 | `aliasresult.tla` | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
 | `canarystep.tla` | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
@@ -561,6 +562,14 @@ The model treats these as separate operations.
 `CurrentTarget` compares the decision at commit with the current object.
 It also checks that unrelated changes can still succeed.
 The model excludes deletion, retries after exhaustion and atomicity across resources.
+
+## Prebuilt deployment recovery
+
+`prebuilt` models a failed source package that receives a prebuilt deployment through Git or the CLI.
+The CLI can also change the environment in the same request.
+The package must become ready without a build, unless a later source revision supersedes the deployment.
+The model treats a guarded status write as atomic.
+It excludes propagation to individual Functions and storage failures.
 
 ## Package build results
 
@@ -1202,6 +1211,10 @@ are **expected to fail** — each documents why a guard exists:
 - `pkgcommand-failed.cfg` restarts a completed build and violates `CurrentTarget`.
 - `pkgcommand-ref.cfg` overwrites a changed function reference and violates `CurrentTarget`.
 - `pkgcommand-conflict.cfg` commits a stale read and violates `CurrentTarget`.
+- `prebuilt-recover.cfg` keeps the old failure after a deployment switch and violates `Fetchable`.
+- `prebuilt-respectinput.cfg` rebuilds an explicit deployment after an environment edit and violates `NoBuild`.
+- `prebuilt-checkrevision.cfg` clears a later source build and violates `Current`.
+- `prebuilt-setready.cfg` leaves the readiness condition false and violates `Ready`.
 - `buildresult-input.cfg` accepts a changed source and violates `CurrentBuild`.
 - `buildresult-owner.cfg` accepts a replacement or a new build request and violates `CurrentBuild`.
 - `buildresult-conflict.cfg` commits a stale read and violates `CurrentBuild`.

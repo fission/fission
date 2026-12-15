@@ -22,6 +22,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/driver/dummy"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
@@ -592,6 +593,42 @@ func TestCreateArchiveCleanup(t *testing.T) {
 			entries, err := os.ReadDir(tmp)
 			require.NoError(t, err)
 			assert.Empty(t, entries)
+		})
+	}
+}
+
+func TestPrebuiltUpdate(t *testing.T) {
+	t.Parallel()
+	digest := "sha256:" + strings.Repeat("b", 64)
+	for _, mode := range []string{"deploy", "oci", "oci with environment"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			pkg := &fv1.Package{Name: "p", Namespace: "default", Generation: 2,
+				Spec:   fv1.PackageSpec{Source: fv1.Archive{Type: fv1.ArchiveTypeUrl, URL: "https://example.invalid/source"}},
+				Status: fv1.PackageStatus{BuildStatus: fv1.BuildStatusFailed, BuildLog: "failure", Conditions: []metav1.Condition{{Type: fv1.PackageConditionReady, Status: metav1.ConditionFalse, Reason: fv1.PackageReasonBuildFailed}}}}
+			fc := fissionfake.NewSimpleClientset(pkg) //nolint:staticcheck
+			in := dummy.TestFlagSet()
+			if mode == "deploy" {
+				in.SetStringSlice(flagkey.PkgDeployArchive, []string{"https://example.invalid/deploy"})
+				in.SetString(flagkey.PkgDeployChecksum, strings.Repeat("a", 64))
+			} else {
+				in.SetString(flagkey.PkgOCI, "registry/app:v1@"+digest)
+				if mode == "oci with environment" {
+					in.SetString(flagkey.PkgEnvironment, "newenv")
+				}
+			}
+			_, err := UpdatePackage(in, cmd.Client{FissionClientSet: fc}, "", pkg.DeepCopy())
+			require.NoError(t, err)
+			got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, fv1.BuildStatusNone, got.Status.BuildStatus)
+			assert.Empty(t, got.Status.BuildLog)
+			assert.True(t, conditions.IsTrue(got.Status.Conditions, fv1.PackageConditionReady))
+			if mode != "deploy" {
+				require.NotNil(t, got.Spec.Deployment.OCI)
+				assert.Equal(t, "registry/app:v1", got.Spec.Deployment.OCI.Image)
+				assert.Equal(t, digest, got.Spec.Deployment.OCI.Digest)
+			}
 		})
 	}
 }

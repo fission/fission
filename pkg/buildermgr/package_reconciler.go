@@ -7,6 +7,7 @@ package buildermgr
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -22,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/generated/clientset/versioned"
 	"github.com/fission/fission/pkg/utils"
 )
@@ -101,32 +103,56 @@ func (r *PackageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, fmt.Errorf("error setting initial package build status: %w", err)
 		}
 		return ctrl.Result{}, nil
-	case fv1.BuildStatusPending, fv1.BuildStatusRunning:
-		// A user may have switched to a deployment archive during a build.
+	case fv1.BuildStatusPending, fv1.BuildStatusRunning, fv1.BuildStatusFailed:
+		// A prebuilt deployment replaces an interrupted or failed build.
+		// The fetcher rejects all three statuses even after a content change.
 		if pkg.Spec.Source.IsEmpty() && !pkg.Spec.Deployment.IsEmpty() {
-			fns, err := r.fissionClient.CoreV1().Functions(pkg.Namespace).List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if _, err := r.restampReferencingFunctions(ctx, pkg, fns.Items, true); err != nil {
-				return ctrl.Result{}, err
-			}
-			updated, err := updatePackage(ctx, r.logger, r.fissionClient, pkg, fv1.BuildStatusNone, "", nil)
-			if err == nil && updated == nil {
-				return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
-			}
-			return ctrl.Result{}, err
+			return r.recoverPrebuilt(ctx, pkg)
+		}
+		if pkg.Status.BuildStatus == fv1.BuildStatusFailed {
+			return r.reconcileContentChange(ctx, pkg)
 		}
 		// pending: a build is requested. running: a previous build was
 		// interrupted (e.g. a buildermgr restart re-lists this Package as a
 		// Create) — re-drive it, the build is idempotent.
 		return r.build(ctx, pkg)
 	default:
-		// none / succeeded / failed are terminal for the BUILD, but not for
+		// none / succeeded are terminal for the BUILD, but not for
 		// content: a Git-applied Package whose archive or OCI digest changed
 		// must converge without the CLI's status->pending poke (RFC-0029 §3).
 		return r.reconcileContentChange(ctx, pkg)
 	}
+}
+
+// recoverPrebuilt rechecks the build before touching any Function. The
+// status write checks it again in case an edit arrived during the restamp.
+func (r *PackageReconciler) recoverPrebuilt(ctx context.Context, observed *fv1.Package) (ctrl.Result, error) {
+	pkg, err := currentBuild(ctx, r.fissionClient, observed)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if pkg == nil {
+		return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
+	}
+	fns, err := r.fissionClient.CoreV1().Functions(pkg.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	followers := slices.DeleteFunc(fns.Items, func(fn fv1.Function) bool {
+		return fn.Annotations[fv1.PackageAutoFollowDisabledAnnotation] == "true"
+	})
+	if _, err := r.restampReferencingFunctions(ctx, pkg, followers, true); err != nil {
+		return ctrl.Result{}, err
+	}
+	updated, err := updatePackage(ctx, r.logger, r.fissionClient, pkg, fv1.BuildStatusNone, "", nil)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if updated == nil {
+		return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
+	}
+	markFunctionsForPackage(ctx, r.logger, r.fissionClient, followers, updated, true)
+	return ctrl.Result{}, nil
 }
 
 // reconcileContentChange converges a package whose build status is terminal but
@@ -501,7 +527,7 @@ func setInitialBuildStatus(ctx context.Context, fissionClient versioned.Interfac
 			fresh.Status.BuildStatus = fv1.BuildStatusFailed
 			fresh.Status.BuildLog = "Both deploy and source archive are empty"
 		}
-		setPackageBuildCondition(&fresh.Status, fresh.Status.BuildStatus, fresh.Status.BuildLog, fresh.Generation)
+		conditions.SetPackageBuild(&fresh.Status, fresh.Generation)
 		var uerr error
 		out, uerr = packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
 		return uerr
