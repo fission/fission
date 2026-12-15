@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -147,4 +148,21 @@ func TestArchivePrunerNamespaceCoverage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestArchivePrunerInvalidURL(t *testing.T) {
+	t.Parallel()
+	pkg := &fv1.Package{Name: "bad-archive", Namespace: "default"}
+	pkg.Spec.Source.URL = "https://example.invalid/%zz?signature=private-marker"
+	backend := &pruneStore{listing: make(chan struct{}), resume: make(chan struct{})}
+	close(backend.resume)
+	sc := &StorageClient{backend: backend, config: &storageConfig{storage: localStorage{}}, logger: logr.Discard()}
+	var output string
+	logger := funcr.NewJSON(func(line string) { output += line }, funcr.Options{})
+	pruner, err := MakeArchivePruner(logger, pruneClients{client: fake.NewSimpleClientset(pkg)}, sc, 1)
+	require.NoError(t, err)
+	pruner.getOrphanArchives(t.Context())
+	assert.Empty(t, backend.removed)
+	assert.NotContains(t, output, "private-marker")
+	assert.Contains(t, output, pkg.Name)
 }

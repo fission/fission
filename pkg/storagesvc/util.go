@@ -5,14 +5,15 @@
 package storagesvc
 
 import (
-	"fmt"
+	"errors"
 	"net/url"
 )
 
 func getQueryParamValue(urlString string, queryParam string) (string, error) {
 	url, err := url.Parse(urlString)
 	if err != nil {
-		return "", fmt.Errorf("error parsing URL string %q into URL: %w", urlString, err)
+		// The parser error embeds the URL, which can contain credentials.
+		return "", errors.New("invalid archive URL")
 	}
 	return url.Query().Get(queryParam), nil
 }

@@ -58,7 +58,6 @@ func (pruner *ArchivePruner) getOrphanArchives(ctx context.Context) {
 		return
 	}
 	archivesRefByPkgs := make([]string, 0)
-	var archiveID string
 
 	// Storage spans every tenant. In dynamic and cluster mode a tenant can
 	// join after startup, and legacy IDs do not identify their owner.
@@ -77,20 +76,14 @@ func (pruner *ArchivePruner) getOrphanArchives(ctx context.Context) {
 			return
 		}
 
-		// extract archives referenced by these pkgs
 		for _, pkg := range pkgList.Items {
-			if pkg.Spec.Deployment.URL != "" {
-				archiveID, err = getQueryParamValue(pkg.Spec.Deployment.URL, "id")
-				if err != nil {
-					pruner.logger.Error(err, "error extracting value of archiveID from deployment url", "url", pkg.Spec.Deployment.URL)
-					return
+			for _, raw := range []string{pkg.Spec.Deployment.URL, pkg.Spec.Source.URL} {
+				if raw == "" {
+					continue
 				}
-				archivesRefByPkgs = append(archivesRefByPkgs, archiveID)
-			}
-			if pkg.Spec.Source.URL != "" {
-				archiveID, err = getQueryParamValue(pkg.Spec.Source.URL, "id")
+				archiveID, err := getQueryParamValue(raw, "id")
 				if err != nil {
-					pruner.logger.Error(err, "error extracting value of archiveID from source url", "url", pkg.Spec.Source.URL)
+					pruner.logger.Error(err, "cannot check archive references", "namespace", pkg.Namespace, "package", pkg.Name)
 					return
 				}
 				archivesRefByPkgs = append(archivesRefByPkgs, archiveID)
