@@ -189,3 +189,81 @@ func TestCanaryStatusConflict(t *testing.T) {
 		})
 	}
 }
+
+func TestAliasResultAfterStatusFailure(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		rate float64
+		want string
+	}{
+		{"promotion", 0, fv1.CanaryConfigStatusSucceeded},
+		{"rollback", 80, fv1.CanaryConfigStatusFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tr, cfg, alias, old, next := aliasCanaryFixtures(50, 10)
+			tr.UID, cfg.UID, alias.UID = "trigger", "rollout", "alias"
+			tr.Generation = 1
+			alias.Spec.Weight = new(50)
+			alias.Spec.SecondaryVersion = next.Name
+			prom := &fakeFailureClient{pct: tc.rate}
+			_, r, c := newTestEnv(prom, tr, cfg, alias, old, next)
+			r.client = interceptor.NewClient(c, interceptor.Funcs{
+				SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+					return context.DeadlineExceeded
+				},
+			})
+			_, err := reconcileCC(t, r)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, fv1.CanaryConfigStatusPending, getConfig(t, c).Status.Status)
+			committed := getAliasByName(t, c, alias.Name)
+			require.Nil(t, committed.Spec.Weight)
+			// The fake client does not increment generation on spec updates.
+			committed.Generation++
+			_, retry, store := newTestEnv(prom, tr, getConfig(t, c), committed, old, next)
+			result, err := reconcileCC(t, retry)
+			require.NoError(t, err)
+			assert.Zero(t, result.RequeueAfter)
+			assert.Equal(t, tc.want, getConfig(t, store).Status.Status)
+			assert.Equal(t, committed.Spec, getAliasByName(t, store, alias.Name).Spec)
+			assert.Len(t, prom.calls, 1)
+		})
+	}
+}
+
+func TestAliasResultIdentity(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"new rollout", "edited rollout", "new trigger", "edited trigger", "new alias", "edited alias", "weighted", "managed", "unrecorded"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			tr, cfg, alias, _, next := aliasCanaryFixtures(50, 10)
+			tr.UID, cfg.UID, alias.UID = "trigger", "rollout", "alias"
+			tr.Generation = 1
+			alias.Spec.Version = next.Name
+			alias.Annotations = map[string]string{aliasResultAnnotation: aliasResultKey(cfg, tr, alias, alias.Generation)}
+			require.Equal(t, fv1.CanaryConfigStatusSucceeded, committedAliasResult(cfg, tr, alias))
+			switch change {
+			case "new rollout":
+				cfg.UID = "replacement"
+			case "edited rollout":
+				cfg.Generation++
+			case "new trigger":
+				tr.UID = "replacement"
+			case "edited trigger":
+				tr.Generation++
+			case "new alias":
+				alias.UID = "replacement"
+			case "edited alias":
+				alias.Generation++
+			case "weighted":
+				alias.Spec.Weight = new(50)
+			case "managed":
+				alias.Annotations[fv1.SpecDeploymentUIDAnnotation] = ""
+			case "unrecorded":
+				alias.Annotations = nil
+			}
+			assert.Empty(t, committedAliasResult(cfg, tr, alias))
+		})
+	}
+}

@@ -48,6 +48,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
+| `aliasresult.tla` | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
 | `canarystep.tla` | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
 | `addressowner.tla` | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
 | `toolstatus.tla` | MCP status retries after ownership changes | RFC-0011 |
@@ -391,6 +392,19 @@ A resource version conflict forces a fresh read.
 `ChangedInputRetried` and `NoSpuriousRetry` check the choice to requeue.
 The model assumes one concurrent change and excludes function updates and external storage.
 It does not prove that the next build succeeds.
+
+## Recovering an alias decision
+
+`aliasresult` separates the terminal alias update, the history observation and the rollout status patch.
+The alias carries a `fission.io/canary-result` annotation identifying the rollout, trigger and resulting alias by UID and generation.
+After a restart the controller can recover the decision from the matching terminal alias without shifting traffic again.
+A new rollout cannot reuse that decision.
+An observer waits for the status patch separately from history.
+
+The model covers one restart and assumes the annotation survives.
+It excludes competing rollouts, deliberate annotation edits and weighted HTTPTriggers without aliases.
+`Isolated` concerns recovery of the previous decision only.
+A new rollout can proceed independently.
 
 ## Canary rollout decisions
 
@@ -933,6 +947,9 @@ are **expected to fail** — each documents why a guard exists:
 - `buildresult-owner.cfg` accepts a replacement or a new build request and violates `CurrentBuild`.
 - `buildresult-conflict.cfg` commits a stale read and violates `CurrentBuild`.
 - `buildresult-failed.cfg` drops a retry after failure and violates `ChangedInputRetried`.
+- `aliasresult-record.cfg` loses the terminal decision and violates `Recovered`.
+- `aliasresult-fence.cfg` reuses another rollout's decision and violates `Isolated`.
+- `aliasresult-waitforstatus.cfg` reads pending after alias convergence and violates `Visible`.
 - `canarystep-reuse.cfg` accepts a replacement UID and violates `CurrentDecision`.
 - `canarystep-edit.cfg` accepts a new generation and violates `CurrentDecision`.
 - `canarystep-policy.cfg` ignores a change in eligibility and violates `CurrentDecision`.
