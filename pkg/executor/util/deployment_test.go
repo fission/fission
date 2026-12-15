@@ -17,6 +17,7 @@ import (
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apiv1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -353,6 +354,46 @@ func TestRefreshDeploymentConflict(t *testing.T) {
 			} else {
 				assert.Equal(t, 1, attempts)
 			}
+		})
+	}
+}
+
+func TestRefreshRevisionCollision(t *testing.T) {
+	t.Parallel()
+	const ns = "tenant"
+	for _, tc := range []struct {
+		name          string
+		before, after []runtime.Object
+	}{
+		{"opaque", []runtime.Object{secret(ns, "s", "rv-a")}, []runtime.Object{secret(ns, "s", "rv-b")}},
+		{"equal numeric sum", []runtime.Object{secret(ns, "s", "10"), configMap(ns, "c", "20")}, []runtime.Object{secret(ns, "s", "30")}},
+		{"outside int64", []runtime.Object{secret(ns, "s", "9223372036854775808")}, []runtime.Object{secret(ns, "s", "9223372036854775809")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := &fv1.Function{Name: "fn", Namespace: ns, UID: "owner"}
+			fn.Spec.EnvFrom = []apiv1.EnvFromSource{
+				{SecretRef: &apiv1.SecretEnvSource{Name: "s"}},
+				{ConfigMapRef: &apiv1.ConfigMapEnvSource{Name: "c", Optional: new(true)}},
+			}
+			identity := map[string]string{fv1.FUNCTION_UID: string(fn.UID)}
+			dep := &appsv1.Deployment{Name: "fn", Namespace: ns, UID: "worker", Labels: identity, ResourceVersion: "1"}
+			dep.Spec.Template.Annotations = map[string]string{"keep": "yes"}
+			dep.Spec.Template.Spec.Containers = []apiv1.Container{{Name: "worker"}}
+			refresh := func(objects []runtime.Object) *apiv1.PodTemplateSpec {
+				kube := fake.NewSimpleClientset(append([]runtime.Object{dep}, objects...)...)
+				require.NoError(t, RefreshDeploymentConfig(t.Context(), kube, ns, fn, identity, "worker"))
+				var err error
+				dep, err = kube.AppsV1().Deployments(ns).Get(t.Context(), "fn", metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, "yes", dep.Spec.Template.Annotations["keep"])
+				return &dep.Spec.Template
+			}
+			first := refresh(tc.before)
+			second := refresh(tc.after)
+			assert.Equal(t, first.Spec.Containers[0].Env, second.Spec.Containers[0].Env)
+			assert.NotEqual(t, first.Annotations, second.Annotations)
+			assert.Equal(t, second, refresh(tc.after))
 		})
 	}
 }

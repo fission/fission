@@ -6,6 +6,8 @@ package util
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strconv"
@@ -203,11 +205,11 @@ func RefreshDeploymentConfig(ctx context.Context, kube kubernetes.Interface, wor
 			if !DoesContainerExistInPodSpec(main, &current.Spec.Template.Spec) {
 				return fmt.Errorf("runtime container %q missing from deployment %s/%s", main, workloadNS, current.Name)
 			}
-			count, err := ReferencedResourcesRVSum(ctx, kube, fn.Namespace, fn.Spec)
+			count, digest, err := DeploymentConfigRevision(ctx, kube, fn.Namespace, fn.Spec)
 			if err != nil {
 				return err
 			}
-			patch := fmt.Sprintf(`{"metadata":{"uid":%q,"resourceVersion":%q},"spec":{"template":{"spec":{"containers":[{"name":%q,"env":[{"name":%q,"value":"%d"}]}]}}}}`, current.UID, current.ResourceVersion, main, fv1.ResourceVersionCount, count)
+			patch := fmt.Sprintf(`{"metadata":{"uid":%q,"resourceVersion":%q},"spec":{"template":{"metadata":{"annotations":{"%s":%q}},"spec":{"containers":[{"name":%q,"env":[{"name":%q,"value":"%d"}]}]}}}}`, current.UID, current.ResourceVersion, ConfigRevisionAnnotation, digest, main, fv1.ResourceVersionCount, count)
 			_, err = deployments.Patch(ctx, current.Name, types.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 			current = nil
 			return err
@@ -219,33 +221,58 @@ func RefreshDeploymentConfig(ctx context.Context, kube kubernetes.Interface, wor
 	return errors.Join(failures...)
 }
 
-// ReferencedResourcesRVSum returns the sum of the resource versions of the
-// secrets and configmaps the function references. Shared by the newdeploy and
-// container managers.
-//
-// We used to update a timestamp in the deployment environment field in order to
-// trigger a rolling update when the function's referenced resources changed.
-// But a timestamp also changes when the executor merely adopts an orphaned
-// deployment, triggering an unwanted rolling update. The sum of the referenced
-// resources' resource versions reflects content changes without depending on
-// time, so adoption alone does not perturb it.
-//
-// Each reference is fetched by name (rather than listing every secret/configmap
-// in the namespace) to minimise API traffic. Behaviour is preserved: only
-// references resolvable within the Function namespace contribute, and a
-// missing referenced object contributes nothing rather than erroring.
-//
-// The sum is returned as int64: resource versions are int64 etcd revisions and
-// can exceed 2^31-1 on long-running clusters, so narrowing to int would risk
-// truncation (and collisions that mask a genuine change).
-// The signature takes the whole FunctionSpec because the reference surface is
-// wider than Spec.Secrets/ConfigMaps: objects referenced only via
-// Env[].valueFrom / EnvFrom (RFC-0030) must contribute too — Kubernetes never
-// refreshes env in a running container, so a rotation the sum misses would
-// propagate to nothing (silently stale credentials).
-func ReferencedResourcesRVSum(ctx context.Context, client kubernetes.Interface, namespace string, spec fv1.FunctionSpec) (int64, error) {
-	var rvCount int64
+// ConfigRevisionAnnotation identifies the configuration used by the pod.
+const ConfigRevisionAnnotation = "fission.io/config-revision"
 
+// AdoptConfigRevision copies only the platform marker. Other pod annotations
+// may have been added by admission or by the deployment operator.
+func AdoptConfigRevision(existing, desired *appsv1.Deployment) {
+	revision := desired.Spec.Template.Annotations[ConfigRevisionAnnotation]
+	if revision == "" {
+		delete(existing.Spec.Template.Annotations, ConfigRevisionAnnotation)
+		return
+	}
+	metav1.SetMetaDataAnnotation(&existing.Spec.Template.ObjectMeta, ConfigRevisionAnnotation, revision)
+}
+
+// ConfigRevisions maps kind/name to UID and opaque resource version.
+// Missing references have an empty pair. No Secret values are included.
+type ConfigRevisions map[string][2]string
+
+// Digest returns a stable rollout marker independent of enumeration order.
+func (revisions ConfigRevisions) Digest() (string, error) {
+	if len(revisions) == 0 {
+		return "", nil
+	}
+	// JSON sorts the map keys. Keep resource versions opaque.
+	data, err := json.Marshal(revisions, json.Deterministic(true))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+// DeploymentConfigRevision computes both markers from the same API reads.
+// Keep RESOURCE_VERSION_COUNT for existing runtimes. Distinct sets can have
+// equal sums, so the pod template also needs the full revision digest.
+func DeploymentConfigRevision(ctx context.Context, client kubernetes.Interface, namespace string, spec fv1.FunctionSpec) (int64, string, error) {
+	count, revisions, err := referencedResources(ctx, client, namespace, spec)
+	if err != nil {
+		return 0, "", err
+	}
+	digest, err := revisions.Digest()
+	return count, digest, err
+}
+
+// ReferencedResourcesRVSum returns the legacy numeric environment value.
+func ReferencedResourcesRVSum(ctx context.Context, client kubernetes.Interface, namespace string, spec fv1.FunctionSpec) (int64, error) {
+	count, _, err := referencedResources(ctx, client, namespace, spec)
+	return count, err
+}
+
+func referencedResources(ctx context.Context, client kubernetes.Interface, namespace string, spec fv1.FunctionSpec) (int64, ConfigRevisions, error) {
+	var rvCount int64
+	revisions := make(ConfigRevisions)
 	// Deduplicate: the same object referenced via Spec.Secrets AND an env
 	// field must contribute once, or removing one of two references would
 	// change the sum and roll pods for a content-identical state.
@@ -273,10 +300,12 @@ func ReferencedResourcesRVSum(ctx context.Context, client kubernetes.Interface, 
 		s, err := client.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
+				revisions["secret/"+name] = [2]string{}
 				continue
 			}
-			return 0, err
+			return 0, nil, err
 		}
+		revisions["secret/"+name] = [2]string{string(s.UID), s.ResourceVersion}
 		rv, _ := strconv.ParseInt(s.ResourceVersion, 10, 64)
 		rvCount += rv
 	}
@@ -285,13 +314,15 @@ func ReferencedResourcesRVSum(ctx context.Context, client kubernetes.Interface, 
 		cfg, err := client.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
+				revisions["configmap/"+name] = [2]string{}
 				continue
 			}
-			return 0, err
+			return 0, nil, err
 		}
+		revisions["configmap/"+name] = [2]string{string(cfg.UID), cfg.ResourceVersion}
 		rv, _ := strconv.ParseInt(cfg.ResourceVersion, 10, 64)
 		rvCount += rv
 	}
 
-	return rvCount, nil
+	return rvCount, revisions, nil
 }

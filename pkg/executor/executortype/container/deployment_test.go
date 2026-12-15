@@ -496,3 +496,32 @@ func TestContainerWaitTimeoutClassification(t *testing.T) {
 		})
 	})
 }
+
+func TestAdoptConfigRevision(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	mgr := newTestContainer()
+	mgr.instanceID = "next"
+	fn := newTestContainerFunction()
+	fn.UID = "owner"
+
+	fn.Spec.EnvFrom = []apiv1.EnvFromSource{{ConfigMapRef: &apiv1.ConfigMapEnvSource{Name: "settings"}}}
+	labels := map[string]string{fv1.FUNCTION_UID: string(fn.UID)}
+	annotations := map[string]string{fv1.EXECUTOR_INSTANCEID_LABEL: mgr.instanceID}
+	cm := &apiv1.ConfigMap{Name: "settings", Namespace: fn.Namespace, ResourceVersion: "revision"}
+	mgr.kubernetesClient = fake.NewSimpleClientset(cm)
+	desired, err := mgr.getDeploymentSpec(ctx, fn, nil, fn.Name, fn.Namespace, labels, annotations)
+	require.NoError(t, err)
+	digest := desired.Spec.Template.Annotations[util.ConfigRevisionAnnotation]
+	require.NotEmpty(t, digest)
+
+	old := desired.DeepCopy()
+	old.Namespace = fn.Namespace
+	old.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] = "previous"
+	old.Spec.Template.Annotations = map[string]string{"keep": "yes", util.ConfigRevisionAnnotation: "outdated"}
+	mgr.kubernetesClient = fake.NewSimpleClientset(cm, old)
+	got, err := mgr.createOrGetDeployment(ctx, fn, fn.Name, labels, annotations, fn.Namespace)
+	require.NoError(t, err)
+	assert.Equal(t, digest, got.Spec.Template.Annotations[util.ConfigRevisionAnnotation])
+	assert.Equal(t, "yes", got.Spec.Template.Annotations["keep"])
+}

@@ -42,6 +42,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `pooldefault.tla` | Default executor selection | Executor |
 | `snapshotrefs.tla` | Configuration references unique to a snapshot | Executor |
 | `deployrefresh.tla` | Configuration rollout target and concurrent edits | Container and newdeploy executors |
+| `deploymarker.tla` | Configuration rollouts with equal numeric sums | Container and newdeploy executors |
 | `configwatch.tla` | Secret and ConfigMap changes during leader election | Executor |
 | `configadopt.tla` | Offline configuration changes during pool adoption | Executor |
 | `refreshretry.tla` | Partial failures during a configuration refresh | Executor |
@@ -333,6 +334,18 @@ The Deployment can run in another namespace and use a custom runtime name and im
 The model permits a replacement or a spec change between list and write.
 A refresh of the original revision must change only the marker on the existing runtime container.
 The model abstracts the marker calculation and excludes retries after unrelated status changes.
+
+## Deployment configuration revisions
+
+`deploymarker` models a Secret update and the disappearance of an optional ConfigMap.
+Both configurations have the same numeric sum.
+The template must change once and remain stable when the controller reads the same objects in reverse order.
+The model represents the digest as an ordered pair and assumes no hash collision.
+It excludes API read failures and changes between individual reads.
+
+The two deployment executors preserve `RESOURCE_VERSION_COUNT` for compatibility.
+They also set `fission.io/config-revision` on the pod template from the object identities and opaque resource versions.
+The first update of an older template with references can trigger a rollout to add this annotation.
 
 ## Configuration changes during leader election
 
@@ -982,6 +995,10 @@ are **expected to fail** — each documents why a guard exists:
 - `deployrefresh-keepimage.cfg` resets the selected image and violates `Runtime`.
 - `deployrefresh-checkidentity.cfg` updates a replacement and violates `Scoped`.
 - `deployrefresh-checkrevision.cfg` overwrites a concurrent change and violates `ConcurrentEdit`.
+- `deploymarker-includedigest.cfg` misses a change with an equal sum and violates `RollOnChange`.
+- `deploymarker-stableorder.cfg` changes the marker on replay and violates `NoFalseRoll`.
+- `deploymarker-stamponcreate.cfg` omits the initial marker and violates `NoFalseRoll`.
+- `deploymarker-stamponrefresh.cfg` drops the marker during refresh and violates `NoFalseRoll`.
 - `configwatch-listenearly.cfg` misses an update before election and violates `NoLostChange`.
 - `configwatch-drain.cfg` drops pending keys at election and violates `NoLostChange`.
 - `configwatch-leaderonly.cfg` lets a standby refresh pods and violates `SingleWriter`.

@@ -6,8 +6,6 @@ package poolmgr
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json/v2"
 	"fmt"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -15,10 +13,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/executor/util"
 	"github.com/fission/fission/pkg/versioning"
 )
 
-const configRevisionAnnotation = "fission.io/config-revision"
+const configRevisionAnnotation = util.ConfigRevisionAnnotation
 
 // Capture metadata before specialization. A concurrent change can make this
 // conservative, but a late publication must never bless stale data with a
@@ -27,7 +26,7 @@ func configRevision(ctx context.Context, reader client.Reader, ns string, spec *
 	if len(spec.Secrets)+len(spec.ConfigMaps)+len(spec.Env)+len(spec.EnvFrom) == 0 {
 		return "", nil
 	}
-	revisions := make(map[string][2]string)
+	revisions := make(util.ConfigRevisions)
 	record := func(kind, name string, obj client.Object) error {
 		key := kind + "/" + name
 		if _, ok := revisions[key]; ok {
@@ -66,15 +65,7 @@ func configRevision(ctx context.Context, reader client.Reader, ns string, spec *
 			return "", err
 		}
 	}
-	if len(revisions) == 0 {
-		return "", nil
-	}
-	// JSON sorts the map keys. Keep resource versions opaque.
-	data, err := json.Marshal(revisions, json.Deterministic(true))
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+	return revisions.Digest()
 }
 
 // A pod can predate publication of its FunctionVersion and have no version

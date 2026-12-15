@@ -50,6 +50,7 @@ func (deploy *NewDeploy) createOrGetDeployment(ctx context.Context, fn *fv1.Func
 			existingDepl.Annotations = deployment.Annotations
 			existingDepl.Labels = deployment.Labels
 			existingDepl.OwnerReferences = deployment.OwnerReferences
+			util.AdoptConfigRevision(existingDepl, deployment)
 			existingDepl.Spec.Template.Spec.Containers = deployment.Spec.Template.Spec.Containers
 			existingDepl.Spec.Template.Spec.ServiceAccountName = deployment.Spec.Template.Spec.ServiceAccountName
 			existingDepl.Spec.Template.Spec.TerminationGracePeriodSeconds = deployment.Spec.Template.Spec.TerminationGracePeriodSeconds
@@ -142,7 +143,7 @@ func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function
 	// became a pointer — means no drain window.
 	gracePeriodSeconds := env.Spec.EffectiveTerminationGracePeriod()
 
-	podAnnotations := env.Annotations
+	podAnnotations := maps.Clone(env.Annotations)
 	if podAnnotations == nil {
 		podAnnotations = make(map[string]string)
 	}
@@ -154,7 +155,7 @@ func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function
 		podAnnotations["sidecar.istio.io/inject"] = "false"
 	}
 
-	podLabels := env.Labels
+	podLabels := maps.Clone(env.Labels)
 	if podLabels == nil {
 		podLabels = make(map[string]string)
 	}
@@ -174,15 +175,18 @@ func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function
 	maxUnavailable := intstr.FromString("20%")
 	maxSurge := intstr.FromString("20%")
 
-	// Newdeploy updates the environment variable "LastUpdateTimestamp" of deployment
-	// whenever a configmap/secret gets an update, but it also leaves multiple ReplicaSets for
-	// rollback purpose. Since fission always update a deployment instead of performing a
-	// rollback, set RevisionHistoryLimit to 0 to disable this feature.
+	// Fission updates the pod template directly and does not use
+	// Deployment rollback, so old ReplicaSets can be removed.
 	revisionHistoryLimit := int32(0)
 
-	rvCount, err := util.ReferencedResourcesRVSum(ctx, deploy.kubernetesClient, fn.Namespace, fn.Spec)
+	rvCount, digest, err := util.DeploymentConfigRevision(ctx, deploy.kubernetesClient, fn.Namespace, fn.Spec)
 	if err != nil {
 		return nil, err
+	}
+
+	delete(podAnnotations, util.ConfigRevisionAnnotation)
+	if digest != "" {
+		podAnnotations[util.ConfigRevisionAnnotation] = digest
 	}
 
 	// Platform-owned env for the user container. Kept as one slice because

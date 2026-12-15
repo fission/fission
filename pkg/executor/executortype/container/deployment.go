@@ -73,6 +73,7 @@ func (cn *Container) createOrGetDeployment(ctx context.Context, fn *fv1.Function
 		existingDepl.Annotations = deployment.Annotations
 		existingDepl.Labels = deployment.Labels
 		existingDepl.OwnerReferences = deployment.OwnerReferences
+		util.AdoptConfigRevision(existingDepl, deployment)
 		existingDepl.Spec.Template.Spec.Containers = deployment.Spec.Template.Spec.Containers
 		existingDepl.Spec.Template.Spec.ServiceAccountName = deployment.Spec.Template.Spec.ServiceAccountName
 		existingDepl.Spec.Template.Spec.TerminationGracePeriodSeconds = deployment.Spec.Template.Spec.TerminationGracePeriodSeconds
@@ -169,10 +170,8 @@ func (cn *Container) getDeploymentSpec(ctx context.Context, fn *fv1.Function, ta
 	maxUnavailable := intstr.FromString("20%")
 	maxSurge := intstr.FromString("20%")
 
-	// Container updates the environment variable "LastUpdateTimestamp" of deployment
-	// whenever a configmap/secret gets an update, but it also leaves multiple ReplicaSets for
-	// rollback purpose. Since fission always update a deployment instead of performing a
-	// rollback, set RevisionHistoryLimit to 0 to disable this feature.
+	// Fission updates the pod template directly and does not use
+	// Deployment rollback, so old ReplicaSets can be removed.
 	revisionHistoryLimit := int32(0)
 
 	resources := cn.getResources(fn)
@@ -191,9 +190,13 @@ func (cn *Container) getDeploymentSpec(ctx context.Context, fn *fv1.Function, ta
 		}
 	}
 
-	rvCount, err := util.ReferencedResourcesRVSum(ctx, cn.kubernetesClient, fn.Namespace, fn.Spec)
+	rvCount, digest, err := util.DeploymentConfigRevision(ctx, cn.kubernetesClient, fn.Namespace, fn.Spec)
 	if err != nil {
 		return nil, err
+	}
+
+	if digest != "" {
+		podAnnotations[util.ConfigRevisionAnnotation] = digest
 	}
 
 	// Platform-owned env for the user container, computed once: it seeds the
