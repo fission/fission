@@ -6,6 +6,7 @@ package storagesvc
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	ktesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/crd"
@@ -31,16 +34,21 @@ func (p pruneClients) GetFissionClient() (versioned.Interface, error) { return p
 
 type pruneStore struct {
 	objectStore
-	listing chan struct{}
-	resume  chan struct{}
-	removed []string
+	listing   chan struct{}
+	resume    chan struct{}
+	removed   []string
+	candidate string
 }
 
 func (s *pruneStore) list(string) ([]objectInfo, error) {
 	close(s.listing)
 	<-s.resume
 	old := time.Now().Add(-2 * time.Minute)
-	return []objectInfo{{id: "candidate", lastMod: old}, {id: "recent", lastMod: time.Now()}}, nil
+	id := s.candidate
+	if id == "" {
+		id = "candidate"
+	}
+	return []objectInfo{{id: id, lastMod: old}, {id: "recent", lastMod: time.Now()}}, nil
 }
 
 func (s *pruneStore) remove(id string) error {
@@ -91,6 +99,52 @@ func TestArchivePrunerInFlight(t *testing.T) {
 					assert.Empty(t, backend.removed)
 				}
 			})
+		})
+	}
+}
+
+func TestArchivePrunerNamespaceCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, id string
+		denied, orphan bool
+	}{
+		{"dynamic source", "dynamic", "_tenant_/late-tenant/file", false, false},
+		{"cluster legacy", "cluster", "candidate", false, false},
+		{"unknown static owner", "static", "_tenant_/late-tenant/file", false, false},
+		{"denied cluster list", "dynamic", "candidate", true, false},
+		{"dynamic orphan", "dynamic", "_tenant_/late-tenant/file", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FISSION_TENANCY_MODE", tc.mode)
+			pkg := &fv1.Package{Name: "pkg", Namespace: "late-tenant"}
+			pkg.Spec.Source.URL = "http://storagesvc/v1/archive?id=" + tc.id
+			fc := fake.NewSimpleClientset(pkg)
+			if tc.orphan {
+				fc = fake.NewSimpleClientset()
+			}
+			if tc.denied {
+				fc.PrependReactor("list", "packages", func(a ktesting.Action) (bool, runtime.Object, error) {
+					if a.GetNamespace() == metav1.NamespaceAll {
+						return true, nil, errors.New("denied")
+					}
+					return false, nil, nil
+				})
+			}
+			backend := &pruneStore{listing: make(chan struct{}), resume: make(chan struct{}), candidate: tc.id}
+			close(backend.resume)
+			sc := &StorageClient{backend: backend, config: &storageConfig{storage: localStorage{}}, logger: logr.Discard()}
+			pruner, err := MakeArchivePruner(logr.Discard(), pruneClients{client: fc}, sc, 1)
+			require.NoError(t, err)
+			pruner.getOrphanArchives(t.Context())
+			if tc.orphan {
+				assert.Equal(t, []string{tc.id}, backend.removed)
+			} else {
+				assert.Empty(t, backend.removed)
+			}
+			require.NotEmpty(t, fc.Actions())
+			for _, a := range fc.Actions() {
+				assert.Equal(t, tc.mode != "static", a.GetNamespace() == metav1.NamespaceAll)
+			}
 		})
 	}
 }

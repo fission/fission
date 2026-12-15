@@ -60,8 +60,17 @@ func (pruner *ArchivePruner) getOrphanArchives(ctx context.Context) {
 	archivesRefByPkgs := make([]string, 0)
 	var archiveID string
 
-	// get all pkgs from kubernetes
-	for _, namespace := range utils.DefaultNSResolver().FissionResourceNamespaces() {
+	// Storage spans every tenant. In dynamic and cluster mode a tenant can
+	// join after startup, and legacy IDs do not identify their owner.
+	wide := utils.CrdWatchClusterWide()
+	namespaces := utils.DefaultNSResolver().FissionResourceNamespaces()
+	if wide {
+		namespaces = map[string]string{metav1.NamespaceAll: metav1.NamespaceAll}
+	}
+	if len(namespaces) == 0 {
+		return
+	}
+	for _, namespace := range namespaces {
 		pkgList, err := pruner.crdClient.CoreV1().Packages(namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			pruner.logger.Error(err, "error getting package list from kubernetes")
@@ -94,6 +103,12 @@ func (pruner *ArchivePruner) getOrphanArchives(ctx context.Context) {
 	for _, id := range getDifferenceOfLists(archivesInStorage, archivesRefByPkgs) {
 		if ctx.Err() != nil {
 			return
+		}
+		if !wide {
+			owner := archiveNamespace(id)
+			if _, scanned := namespaces[owner]; owner != "" && !scanned {
+				continue
+			}
 		}
 		if err := pruner.storageClient.removeFileByID(id); err != nil {
 			pruner.logger.Error(err, "error deleting orphan archive", "archive_id", id)

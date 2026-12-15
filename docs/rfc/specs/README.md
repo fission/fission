@@ -53,6 +53,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
 | `archiveput.tla` | Atomic local archive publication | Storage service |
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
+| `prunescope.tla` | Archive references across tenant namespaces | Storage service |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
@@ -439,6 +440,12 @@ The pruner skips recent uploads and reads Package references after the scan.
 It checks for cancellation before deletion and uses one goroutine for both operations.
 The model checks that an old orphan is removed when the scan finishes without cancellation.
 It excludes references added after the Package read and cancellation during a backend delete.
+
+`prunescope` checks a scoped or legacy archive in two namespaces.
+Dynamic and cluster modes must read both namespaces before deletion.
+Static mode must preserve scoped archives outside its configured set.
+The model assumes legacy references in static mode belong to configured namespaces.
+A failed list must stop deletion in every mode.
 
 ## Build log retention
 
@@ -1062,6 +1069,9 @@ are **expected to fail** — each documents why a guard exists:
 - `archiveprune-readafterscan.cfg` misses a reference added during the scan and violates `KeepReferenced`.
 - `archiveprune-respectage.cfg` deletes a recent upload and violates `KeepRecent`.
 - `archiveprune-serialdelete.cfg` sends to a closed queue and violates `NoPanic`.
+- `prunescope-wideread.cfg` omits a late tenant and violates `CompleteRead`.
+- `prunescope-requiresuccess.cfg` deletes after a failed list and violates `FailClosed`.
+- `prunescope-checkowner.cfg` deletes outside the static namespace set and violates `KnownOwner`.
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.
