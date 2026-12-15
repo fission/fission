@@ -51,6 +51,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
+| `archiveput.tla` | Atomic local archive publication | Storage service |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
@@ -420,6 +421,15 @@ The response must still include the stable archive when storage is available.
 A missing storage directory or a permission error must produce an HTTP error.
 The model permits a deleted entry to appear if the walker already read its metadata.
 It excludes failures while writing the HTTP response.
+
+## Local archive publication
+
+`archiveput` models two writes, a size check, close and rename.
+The destination may already contain a completed archive.
+Until publication, readers must see the previous state and temporary files must stay private.
+Failures must remove the temporary file without replacing the destination.
+The model assumes same-directory atomic rename and successful cleanup.
+It excludes process crashes, power loss and S3 uploads.
 
 ## Build log retention
 
@@ -1034,6 +1044,11 @@ are **expected to fail** — each documents why a guard exists:
 - `archivelist-skipmissingentry.cfg` aborts the listing on a concurrent delete and violates `KeepStable`.
 - `archivelist-preserverooterror.cfg` treats a missing storage directory as empty and violates `SurfaceFailure`.
 - `archivelist-reportfailure.cfg` returns an empty HTTP 200 on a storage error and violates `ValidResponse`.
+- `archiveput-stage.cfg` exposes a partial archive and violates `Atomic`.
+- `archiveput-hidestaging.cfg` exposes an internal filename and violates `Private`.
+- `archiveput-checksize.cfg` publishes an incomplete upload and violates `Complete`.
+- `archiveput-checkclose.cfg` ignores a close error and violates `Complete`.
+- `archiveput-cleanfailure.cfg` leaks a temporary file after an error and violates `Clean`.
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.

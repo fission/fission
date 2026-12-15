@@ -144,17 +144,17 @@ func (ss *StorageService) uploadHandler(w http.ResponseWriter, r *http.Request) 
 	// encoded file in the HTTP request. So we require an
 	// "X-File-Size" header in bytes.
 
-	fileSizeS, ok := r.Header["X-File-Size"]
-	if !ok {
-		logger.Error(nil, "upload is missing the 'X-File-Size' header",
+	fileSizeS := r.Header.Values("X-File-Size")
+	if len(fileSizeS) != 1 {
+		logger.Error(nil, "upload requires exactly one X-File-Size header",
 			"filename", handler.Filename)
-		http.Error(w, "missing X-File-Size header", http.StatusBadRequest)
+		http.Error(w, "expected one X-File-Size header", http.StatusBadRequest)
 		return
 	}
 
-	fileSize, err := strconv.Atoi(fileSizeS[0])
-	if err != nil {
-		logger.Error(err, "error parsing 'X-File-Size' header", "header", fileSizeS,
+	fileSize, err := strconv.ParseInt(fileSizeS[0], 10, 64)
+	if err != nil || fileSize != handler.Size {
+		logger.Error(err, "invalid or mismatched X-File-Size header", "header", fileSizeS,
 			"filename", handler.Filename)
 		http.Error(w, "missing or bad X-File-Size header", http.StatusBadRequest)
 		return
@@ -174,14 +174,14 @@ func (ss *StorageService) uploadHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	id, err := ss.storageClient.putFile(file, int64(fileSize), authNS)
+	id, err := ss.storageClient.putFile(file, fileSize, authNS)
 	if err != nil {
 		logger.Error(err, "error saving uploaded file", "filename", handler.Filename)
 		http.Error(w, "Error saving uploaded file", http.StatusInternalServerError)
 		return
 	}
 
-	totalMemoryUsage.Add(r.Context(), int64(fileSize))
+	totalMemoryUsage.Add(r.Context(), fileSize)
 
 	// respond with an ID that can be used to retrieve the file
 	ur := &UploadResponse{
