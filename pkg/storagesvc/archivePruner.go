@@ -81,7 +81,7 @@ func (pruner *ArchivePruner) getOrphanArchives(ctx context.Context) {
 				if raw == "" {
 					continue
 				}
-				archiveID, err := getQueryParamValue(raw, "id")
+				archiveID, err := archiveReference(pruner.storageClient.config.storage, raw)
 				if err != nil {
 					pruner.logger.Error(err, "cannot check archive references", "namespace", pkg.Namespace, "package", pkg.Name)
 					return

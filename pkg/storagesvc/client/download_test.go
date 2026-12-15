@@ -93,3 +93,17 @@ func TestCancelledUploadReader(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, 7, r.Len())
 }
+
+func TestS3ArchiveURL(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"dir/file", "a ?#%+/file", "/absolute/file", "unicode/र"} {
+		raw := S3ArchiveURL("archives", key)
+		u, err := url.Parse(raw)
+		require.NoError(t, err)
+		assert.Equal(t, "archives.s3.amazonaws.com", u.Host)
+		assert.Equal(t, "/"+key, u.Path)
+		assert.Empty(t, u.RawQuery)
+		assert.Empty(t, u.Fragment)
+		assert.NotContains(t, raw, "+")
+	}
+}

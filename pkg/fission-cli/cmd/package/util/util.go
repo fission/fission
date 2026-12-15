@@ -111,7 +111,7 @@ func getArchiveURL(ctx context.Context, client cmd.Client, archiveID string, ser
 		return ssClient.GetUrl(archiveID), nil
 	case "s3":
 		storageBucket := resp.Header.Get("X-FISSION-BUCKET")
-		s3url := fmt.Sprintf("https://%s.s3.amazonaws.com/%s", storageBucket, archiveID)
+		s3url := storageSvcClient.S3ArchiveURL(storageBucket, archiveID)
 		return s3url, nil
 	}
 	return "", nil

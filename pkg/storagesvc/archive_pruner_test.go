@@ -7,6 +7,7 @@ package storagesvc
 import (
 	"context"
 	"errors"
+	"net/url"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -165,4 +166,46 @@ func TestArchivePrunerInvalidURL(t *testing.T) {
 	assert.Empty(t, backend.removed)
 	assert.NotContains(t, output, "private-marker")
 	assert.Contains(t, output, pkg.Name)
+}
+
+func TestArchivePrunerS3References(t *testing.T) {
+	t.Parallel()
+	const key = "team+one/_tenant_/default/75ae53fb-5785-4efd-b351-0ecbcdaef1cb"
+	for _, tc := range []struct {
+		name, raw string
+		remove    bool
+	}{
+		{"cli source", "https://archives.s3.amazonaws.com/" + key, false},
+		{"cli deployment", "https://archives.s3.amazonaws.com/team%2Bone/_tenant_/default/75ae53fb-5785-4efd-b351-0ecbcdaef1cb?versionId=old", false},
+		{"regional", "https://archives.s3.us-east-1.amazonaws.com/" + key, false},
+		{"path style", "https://s3.amazonaws.com/archives/" + key, false},
+		{"virtual endpoint", "http://archives.minio.fission:9000/" + key, false},
+		{"configured endpoint", "http://minio.fission:9000/archives/" + key, false},
+		{"storage service", "http://storagesvc/v1/archive?id=" + url.QueryEscape(key), false},
+		{"other bucket", "https://other.s3.amazonaws.com/" + key, true},
+		{"other host", "https://example.org/archives/" + key, true},
+		{"other object", "https://archives.s3.amazonaws.com/" + key + "2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pkg := &fv1.Package{Name: "pkg", Namespace: "default"}
+			if tc.name == "cli deployment" {
+				pkg.Spec.Deployment.URL = tc.raw
+			} else {
+				pkg.Spec.Source.URL = tc.raw
+			}
+			backend := &pruneStore{listing: make(chan struct{}), resume: make(chan struct{}), candidate: key}
+			close(backend.resume)
+			config := s3Storage{storageType: StorageTypeS3, bucketName: "archives", endpoint: "minio.fission:9000", subDir: "team+one"}
+			sc := &StorageClient{backend: backend, config: &storageConfig{storage: config}, logger: logr.Discard()}
+			pruner, err := MakeArchivePruner(logr.Discard(), pruneClients{client: fake.NewSimpleClientset(pkg)}, sc, 1)
+			require.NoError(t, err)
+			pruner.getOrphanArchives(t.Context())
+			if tc.remove {
+				assert.Equal(t, []string{key}, backend.removed)
+			} else {
+				assert.Empty(t, backend.removed)
+			}
+		})
+	}
 }

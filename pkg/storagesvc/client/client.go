@@ -305,6 +305,14 @@ func (c *client) GetUrl(id string) string {
 	return fmt.Sprintf("%v/archive?id=%v", c.url, url.QueryEscape(id))
 }
 
+// S3ArchiveURL returns a direct bucket URL with the object key encoded as
+// a path. Encode literal plus signs because S3 can interpret them as spaces.
+func S3ArchiveURL(bucket, key string) string {
+	u := url.URL{Scheme: "https", Host: bucket + ".s3.amazonaws.com", Path: "/" + key}
+	u.RawPath = strings.ReplaceAll(u.EscapedPath(), "+", "%2B")
+	return u.String()
+}
+
 func (c *client) List(ctx context.Context) ([]string, error) {
 	req, err := http.NewRequest(http.MethodGet, c.url+"/archive", nil)
 	if err != nil {

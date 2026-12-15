@@ -55,6 +55,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `archivedownload.tla` | Download integrity and competing writers | Storage service and client |
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
 | `prunescope.tla` | Archive references across tenant namespaces | Storage service |
+| `archiveref.tla` | Source and deployment archive references | Storage service |
 | `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
 | `coldowner.tla` | Function identity after pool specialization | Executor |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
@@ -457,6 +458,12 @@ Dynamic and cluster modes must read both namespaces before deletion.
 Static mode must preserve scoped archives outside its configured set.
 The model assumes legacy references in static mode belong to configured namespaces.
 A failed list must stop deletion in every mode.
+
+`archiveref` checks all pairs of source and deployment references for one old object.
+A storage service ID or a direct S3 URL for that bucket and key keeps the archive.
+An unrelated bucket or key must not prevent removal.
+The model uses URL categories.
+The Go tests check parsing, endpoint matching and escaping.
 
 `s3scan` models two pages of old objects, including two unreferenced archives.
 The scan must exclude sibling directories, folder markers and unrelated keys.
@@ -1102,6 +1109,10 @@ are **expected to fail** — each documents why a guard exists:
 - `prunescope-wideread.cfg` omits a late tenant and violates `CompleteRead`.
 - `prunescope-requiresuccess.cfg` deletes after a failed list and violates `FailClosed`.
 - `prunescope-checkowner.cfg` deletes outside the static namespace set and violates `KnownOwner`.
+- `archiveref-readsource.cfg` ignores a source reference and violates `Preserve`.
+- `archiveref-readdeployment.cfg` ignores a deployment reference and violates `Preserve`.
+- `archiveref-readpath.cfg` misses direct S3 links and violates `Preserve`.
+- `archiveref-matchbucket.cfg` keeps an orphan because another bucket has the same key and violates `RemoveOrphan`.
 - `s3scan-delimit.cfg` includes a sibling prefix and violates `Directory`.
 - `s3scan-validatekey.cfg` treats other objects as archives and violates `ArchiveOnly`.
 - `s3scan-requirecomplete.cfg` uses a partial result after an error and violates `Complete`.
