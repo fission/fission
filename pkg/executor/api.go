@@ -54,7 +54,7 @@ func (executor *Executor) getServiceForFunctionAPI(w http.ResponseWriter, r *htt
 		return
 	}
 
-	t := fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType
+	t := fn.GetExecutorType()
 	et := executor.executorTypes[t]
 	logger := otelUtils.LoggerWithTraceID(ctx, executor.logger)
 
@@ -92,7 +92,7 @@ const (
 // serveFromCache either writes the response or tells the caller whether
 // the ensuing specialization owns a pending slot.
 func (executor *Executor) serveFromCache(ctx context.Context, w http.ResponseWriter, et executortype.ExecutorType, fn *fv1.Function) cacheResult {
-	pool := fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr
+	pool := fn.GetExecutorType() == fv1.ExecutorTypePoolmgr
 	logger := otelUtils.LoggerWithTraceID(ctx, executor.logger)
 
 	fsvc, err := et.GetFuncSvcFromCache(ctx, fn)
@@ -148,7 +148,7 @@ func (executor *Executor) writeResponse(w http.ResponseWriter, serviceName strin
 // (deduplicated per function for newdeploy/container, independent runs for
 // poolmgr — see dispatchCreateFuncService) and returns its address.
 func (executor *Executor) getServiceForFunction(ctx context.Context, fn *fv1.Function, reserved bool) (string, error) {
-	et := executor.executorTypes[fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType]
+	et := executor.executorTypes[fn.GetExecutorType()]
 	cleanUp := func(svc *fscache.FuncSvc) {
 		if svc != nil {
 			// Publication already settled the pending reservation.
@@ -208,7 +208,7 @@ func (executor *Executor) ensureCapacityHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	fn := req.Function
-	t := fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType
+	t := fn.GetExecutorType()
 	if t != fv1.ExecutorTypePoolmgr {
 		http.Error(w, fmt.Sprintf("ensureCapacity supports poolmgr only, got '%s'", html.EscapeString(string(t))), http.StatusBadRequest)
 		return

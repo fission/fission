@@ -71,7 +71,7 @@ func backendVersion(fn *fv1.Function) string {
 }
 
 func (f *fallbackResolver) Resolve(ctx context.Context, fn *fv1.Function, stickyKey string) (ResolvedEntry, error) {
-	if fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType != fv1.ExecutorTypePoolmgr {
+	if fn.GetExecutorType() != fv1.ExecutorTypePoolmgr {
 		return f.resolveDeployBacked(ctx, fn, stickyKey)
 	}
 	// Strict-mode and OnceOnly functions take the legacy RPC path: strict for

@@ -39,6 +39,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
+| `pooldefault.tla` | Default executor selection | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
@@ -300,6 +301,14 @@ The model tracks positive exposure for this name only.
 It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
 `TestToolNameHandoff` covers deletion, rename and opt-out.
 `TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
+
+## Default executor selection
+
+`pooldefault` follows two requests to a Function with an empty or explicit pool manager executor.
+The first request can start cold.
+The second can use the local index after the first one completes.
+The model checks local admission, executor dispatch, release ownership and a configuration change.
+It assumes a healthy executor, successful specialization and an enabled endpoint index.
 
 ## Pool manager replay
 
@@ -876,6 +885,10 @@ are **expected to fail** — each documents why a guard exists:
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
 - `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
+- `pooldefault-routerdefault.cfg` bypasses a warm endpoint and violates `WarmLocal`.
+- `pooldefault-executordefault.cfg` rejects a valid cold start and violates `Accepted`.
+- `pooldefault-releasedefault.cfg` leaks an executor slot and violates `Balanced`.
+- `pooldefault-watchdefault.cfg` skips configuration refresh and violates `Rotated`.
 - `poolreplay-blind.cfg` refreshes on every repeat observation and violates `ReplaySafe`.
 - `asyncpin-miss.cfg` treats a route miss as deletion and violates `Pinned`.
 - `asyncpin-error.cfg` falls back after a failed read and violates `Pinned`.

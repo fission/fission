@@ -55,7 +55,7 @@ func AdoptFunctions(ctx context.Context, logger logr.Logger, fissionClient versi
 		}
 		for i := range fnList.Items {
 			fn := &fnList.Items[i]
-			if fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType != executorType {
+			if fn.GetExecutorType() != executorType {
 				continue
 			}
 			// Each adopt is independent; log and continue rather than

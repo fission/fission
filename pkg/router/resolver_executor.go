@@ -54,7 +54,7 @@ type svcEntryRecord struct {
 // endpoint choice to make (documented — legacy mode does not support
 // stickiness).
 func (r *executorResolver) Resolve(ctx context.Context, fn *fv1.Function, _ string) (ResolvedEntry, error) {
-	if fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
+	if fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
 		svcURL, err := r.fromExecutor(ctx, fn)
 		return ResolvedEntry{SvcURL: svcURL}, err
 	}
@@ -159,7 +159,7 @@ func (r *executorResolver) resolveUncached(ctx context.Context, fn *fv1.Function
 // the same snapshot, even if the Function changes while followers wait.
 func (r *executorResolver) coalescedResolve(ctx context.Context, fn *fv1.Function) (svcEntryRecord, error) {
 	fn = r.currentFunction(ctx, fn)
-	if fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
+	if fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
 		// Pool requests require per-request accounting and cannot share an RPC.
 		return svcEntryRecord{}, fmt.Errorf("function %s/%s switched to poolmgr during address resolution", fn.Namespace, fn.Name)
 	}

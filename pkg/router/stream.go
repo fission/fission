@@ -66,7 +66,7 @@ func (fh *functionHandler) onStreamResponse(ctx context.Context, rrt *RetryingRo
 	// environment-agnostic replacement for the legacy WebsocketFsvc reaper skip.
 	// Covers SSE/chunked and WebSocket alike (ServeHTTP blocks until the socket
 	// closes, so the handler defer untaps at the right time).
-	if fh.function.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
+	if fh.function.GetExecutorType() == fv1.ExecutorTypePoolmgr {
 		interval := rrt.policy.idleTimeout / 2
 		if interval <= 0 || interval > 30*time.Second {
 			interval = 30 * time.Second

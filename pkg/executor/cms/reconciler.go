@@ -133,11 +133,11 @@ func refreshPods(ctx context.Context, logger logr.Logger, funcs []fv1.Function, 
 	for _, f := range funcs {
 		var err error
 
-		et, exists := types[f.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType]
+		et, exists := types[f.GetExecutorType()]
 		if exists {
 			err = et.RefreshFuncPods(ctx, logger, f)
 		} else {
-			err = fmt.Errorf("unknown executor type '%s'", f.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType)
+			err = fmt.Errorf("unknown executor type '%s'", f.GetExecutorType())
 		}
 
 		if err != nil {

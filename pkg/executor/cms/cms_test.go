@@ -173,3 +173,19 @@ func TestContentChangedPredicate(t *testing.T) {
 	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: configMap("cfg", "1"), ObjectNew: configMap("cfg", "1")}),
 		"same resource version dropped")
 }
+
+func TestDefaultPoolRefresh(t *testing.T) {
+	t.Parallel()
+	fn := functionRefingSecret("fn", "sec")
+	fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = ""
+	exec := &fakeExecutor{}
+	r := &SecretReconciler{
+		logger:        logr.Discard(),
+		client:        crfake.NewClientBuilder().WithObjects(secret("sec", "2")).Build(),
+		fissionClient: fClient.NewClientset(&fn),
+		types:         map[fv1.ExecutorType]executortype.ExecutorType{fv1.ExecutorTypePoolmgr: exec},
+	}
+	_, err := r.Reconcile(t.Context(), req("sec"))
+	require.NoError(t, err)
+	assert.Equal(t, 1, exec.refreshCount)
+}

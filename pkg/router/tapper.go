@@ -41,7 +41,7 @@ func (t *executorTapper) Tap(fn *fv1.Function, serviceURL *url.URL) {
 	if t.executor == nil || serviceURL == nil {
 		return
 	}
-	t.executor.TapService(fn.ObjectMeta, fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType, *serviceURL)
+	t.executor.TapService(fn.ObjectMeta, fn.GetExecutorType(), *serviceURL)
 }
 
 // UnTap marks the serviceURL in executor's cache as inactive, so that it can be reused.
@@ -49,7 +49,7 @@ func (t *executorTapper) UnTap(ctx context.Context, fn *fv1.Function, serviceUrl
 	t.logger.V(1).Info("UnTapService Called")
 	ctx, cancel := context.WithTimeoutCause(ctx, t.unTapTimeout, fmt.Errorf("unTapService timeout (%f)s exceeded", t.unTapTimeout.Seconds()))
 	defer cancel()
-	err := t.executor.UnTapService(ctx, fn.ObjectMeta, fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType, serviceUrl)
+	err := t.executor.UnTapService(ctx, fn.ObjectMeta, fn.GetExecutorType(), serviceUrl)
 	if err != nil {
 		statusCode, errMsg := ferror.GetHTTPError(err)
 		t.logger.Error(err, "error from UnTapService", "error_message", errMsg,

@@ -109,7 +109,7 @@ func (executor *Executor) dispatchCreateFuncService(ctx context.Context, fn *fv1
 		defer cancel()
 		return executor.createServiceForFunction(fnSpecializationTimeoutContext, fn, reserved)
 	}
-	if fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
+	if fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
 		return executor.dispatcher.DoEach(ctx, func(cctx context.Context) (*fscache.FuncSvc, error) {
 			return createFrom(cctx)
 		})
@@ -132,7 +132,7 @@ func (executor *Executor) createServiceForFunction(ctx context.Context, fn *fv1.
 		"function_name", fn.Name,
 		"function_namespace", fn.Namespace)
 
-	t := fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType
+	t := fn.GetExecutorType()
 	e, ok := executor.executorTypes[t]
 	if !ok {
 		return nil, fmt.Errorf("unknown executor type '%s'", t)

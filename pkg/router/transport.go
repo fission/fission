@@ -146,7 +146,7 @@ func (roundTripper *RetryingRoundTripper) settle(release func(), tapURL *url.URL
 		release()
 		return
 	}
-	if roundTripper.fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
+	if roundTripper.fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
 		go roundTripper.tapper.UnTap(context.Background(), roundTripper.fn, tapURL) //nolint:errcheck
 	}
 }

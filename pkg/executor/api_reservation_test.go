@@ -133,3 +133,25 @@ func TestL1InvalidHitReservesReplacement(t *testing.T) {
 	require.NoError(t, r.pool.DeleteValue(t.Context(), key, "new"))
 	require.NoError(t, r.pool.ReserveCapacity(key, 1, 0))
 }
+
+func TestDefaultPoolDispatch(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"/v2/getServiceForFunction", "/v2/ensureCapacity"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			e, _ := reservationFixture()
+			fn := poolmgrFn("fn")
+			fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = ""
+			body := capacityBody(t, fn)
+			if path == "/v2/getServiceForFunction" {
+				b, err := json.Marshal(fn)
+				require.NoError(t, err)
+				body = bytes.NewBuffer(b)
+			}
+			rec := httptest.NewRecorder()
+			e.GetHandler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, body))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.Equal(t, "new", rec.Body.String())
+		})
+	}
+}

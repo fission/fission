@@ -321,6 +321,8 @@ func TestSettleDispatchMatrix(t *testing.T) {
 		wantUntaps   int64
 		wantRelease  bool
 	}{
+		{"default executor-resolved unTaps", "", false, 1, false},
+		{"default router-admitted releases", "", true, 0, true},
 		{"poolmgr executor-resolved unTaps", fv1.ExecutorTypePoolmgr, false, 1, false},
 		{"poolmgr router-admitted releases", fv1.ExecutorTypePoolmgr, true, 0, true},
 		{"newdeploy VIP is a no-op", fv1.ExecutorTypeNewdeploy, false, 0, false},

@@ -109,16 +109,6 @@ var deletionTimestampPredicate = predicate.Funcs{
 // without starving unrelated functions' updates.
 const funcReconcileConcurrency = 10
 
-// resolveExecutorType returns the executor type that owns fn. An unset type
-// defaults to poolmgr (the default executor), matching the old per-type filters
-// where an empty type counted as poolmgr.
-func resolveExecutorType(fn *fv1.Function) fv1.ExecutorType {
-	if t := fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType; t != "" {
-		return t
-	}
-	return fv1.ExecutorTypePoolmgr
-}
-
 // functionReconciler dispatches Function events to the executor type that owns
 // each Function. It owns the last-reconciled Function per key, which supplies the
 // "old" object backends diff against on update, the previous executor type on a
@@ -161,7 +151,7 @@ func (r *functionReconciler) updateFinalizerWithRetry(ctx context.Context, obser
 // retirePrevious keeps the cleanup target until the backend succeeds.
 // A failed create after a successful teardown must not replay that teardown.
 func (r *functionReconciler) retirePrevious(ctx context.Context, old *fv1.Function) error {
-	if b, ok := r.backends[resolveExecutorType(old)]; ok {
+	if b, ok := r.backends[old.GetExecutorType()]; ok {
 		if err := b.DeleteFunction(ctx, old); err != nil {
 			return err
 		}
@@ -215,8 +205,8 @@ func (r *functionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	// The queue can combine an executor switch or name reuse with deletion.
 	// Retire the previous owner before releasing the current finalizer.
-	newType := resolveExecutorType(fn)
-	if old != nil && (old.UID != fn.UID || resolveExecutorType(old) != newType) {
+	newType := fn.GetExecutorType()
+	if old != nil && (old.UID != fn.UID || old.GetExecutorType() != newType) {
 		if err := r.retirePrevious(ctx, old); err != nil {
 			return ctrl.Result{}, err
 		}

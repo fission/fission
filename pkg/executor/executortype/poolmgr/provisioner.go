@@ -195,8 +195,8 @@ func (p *Provisioner) armTransition(fn *fv1.Function) {
 				p.logger.Error(err, "error fetching latest function", "function", name, "namespace", namespace)
 				return
 			}
-			executorType := latest.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType
-			if latest.Spec.ProvisionedConcurrency == nil || (executorType != fv1.ExecutorTypePoolmgr && executorType != "") {
+			executorType := latest.GetExecutorType()
+			if latest.Spec.ProvisionedConcurrency == nil || executorType != fv1.ExecutorTypePoolmgr {
 				p.logger.Info("provisioned concurrency no longer applies to this function", "function", name, "namespace", namespace, "executorType", executorType)
 				return
 			}
@@ -291,8 +291,8 @@ func (p *Provisioner) Run(ctx context.Context) {
 func filterOptedFunctions(fnlist *fv1.FunctionList) []fv1.Function {
 	var opted []fv1.Function
 	for _, fn := range fnlist.Items {
-		et := fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType
-		if fn.Spec.ProvisionedConcurrency != nil && (et == fv1.ExecutorTypePoolmgr || et == "") {
+		et := fn.GetExecutorType()
+		if fn.Spec.ProvisionedConcurrency != nil && et == fv1.ExecutorTypePoolmgr {
 			opted = append(opted, fn)
 		}
 	}
