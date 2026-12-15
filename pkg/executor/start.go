@@ -403,7 +403,7 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 	// ConfigMap/Secret changes recycle the pods of functions that mount them.
 	// These reconcilers replace the cms informer event handlers and, like the
 	// other mutating controllers, run on the elected leader only.
-	if err := cms.RegisterReconcilers(crMgr, logger, fissionClient, executorTypes); err != nil {
+	if err := cms.RegisterReconcilers(ctx, crMgr, logger, fissionClient, executorTypes); err != nil {
 		return err
 	}
 

@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -21,6 +23,7 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/executortype"
 	fClient "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
+	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 )
 
 // fakeExecutor satisfies executortype.ExecutorType by embedding the interface
@@ -188,4 +191,84 @@ func TestDefaultPoolRefresh(t *testing.T) {
 	_, err := r.Reconcile(t.Context(), req("sec"))
 	require.NoError(t, err)
 	assert.Equal(t, 1, exec.refreshCount)
+}
+
+type snapshotExecutor struct {
+	fakeExecutor
+	generations []int64
+}
+
+func (s *snapshotExecutor) RefreshVersionPods(_ context.Context, _ logr.Logger, v *fv1.FunctionVersion) error {
+	s.generations = append(s.generations, v.Spec.FunctionGeneration)
+	return nil
+}
+
+func TestSnapshotOnlyRefresh(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		secret bool
+		owner  string
+		shared bool
+		want   []int64
+	}{
+		{"secret", true, "owner", false, []int64{3}},
+		{"configmap", false, "owner", false, []int64{3}},
+		{"replaced", true, "retired", false, nil},
+		{"shared", true, "owner", true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			live := &fv1.Function{Name: "fn", Namespace: cmsNamespace, UID: "owner", Generation: 4}
+			v := &fv1.FunctionVersion{Name: "fn-v3", Namespace: cmsNamespace}
+			v.Spec.FunctionName = live.Name
+			v.Spec.FunctionUID = types.UID(tc.owner)
+			v.Spec.FunctionGeneration = 3
+			v.Spec.Snapshot.Secrets = functionRefingSecret("fn", "shared").Spec.Secrets
+			v.Spec.Snapshot.ConfigMaps = functionRefingConfigMap("fn", "shared").Spec.ConfigMaps
+			if tc.shared {
+				live.Spec.Secrets = v.Spec.Snapshot.Secrets
+			}
+			unrelated := v.DeepCopy()
+			unrelated.Name = "fn-v2"
+			unrelated.Spec.FunctionGeneration = 2
+			unrelated.Spec.Snapshot = fv1.FunctionSpec{}
+			sc := runtime.NewScheme()
+			require.NoError(t, scheme.AddToScheme(sc))
+			require.NoError(t, apiv1.AddToScheme(sc))
+			c := crfake.NewClientBuilder().WithScheme(sc).
+				WithIndex(&fv1.FunctionVersion{}, versionObjectIndex, versionObjectKeys).
+				WithObjects(live, v, unrelated, secret("shared", "2"), configMap("shared", "2")).Build()
+			exec := &snapshotExecutor{}
+			backends := map[fv1.ExecutorType]executortype.ExecutorType{fv1.ExecutorTypePoolmgr: exec}
+			fc := fClient.NewClientset(live)
+			var err error
+			if tc.secret {
+				r := &SecretReconciler{logger: logr.Discard(), client: c, fissionClient: fc, types: backends}
+				_, err = r.Reconcile(t.Context(), req("shared"))
+			} else {
+				r := &ConfigMapReconciler{logger: logr.Discard(), client: c, fissionClient: fc, types: backends}
+				_, err = r.Reconcile(t.Context(), req("shared"))
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, exec.generations)
+			if tc.shared {
+				assert.Equal(t, 1, exec.refreshCount)
+			} else {
+				assert.Zero(t, exec.refreshCount)
+			}
+		})
+	}
+}
+
+func TestVersionObjectKeys(t *testing.T) {
+	t.Parallel()
+	v := &fv1.FunctionVersion{Namespace: cmsNamespace}
+	spec := &v.Spec.Snapshot
+	spec.Secrets = []fv1.SecretReference{{Namespace: "other", Name: "excluded"}}
+	spec.EnvFrom = []apiv1.EnvFromSource{{SecretRef: &apiv1.SecretEnvSource{LocalObjectReference: apiv1.LocalObjectReference{Name: "credentials"}}}}
+	spec.Env = []apiv1.EnvVar{{ValueFrom: &apiv1.EnvVarSource{ConfigMapKeyRef: &apiv1.ConfigMapKeySelector{LocalObjectReference: apiv1.LocalObjectReference{Name: "options"}}}}}
+	assert.ElementsMatch(t, []string{"secret/credentials", "configmap/options"}, versionObjectKeys(v))
+	spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypeNewdeploy
+	assert.Empty(t, versionObjectKeys(v))
 }

@@ -40,6 +40,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
 | `pooldefault.tla` | Default executor selection | Executor |
+| `snapshotrefs.tla` | Configuration references unique to a snapshot | Executor |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
@@ -311,13 +312,21 @@ The second can use the local index after the first one completes.
 The model checks local admission, executor dispatch, release ownership and a configuration change.
 It assumes a healthy executor, successful specialization and an enabled endpoint index.
 
+## Configuration references unique to a snapshot
+
+`snapshotrefs` checks a configuration change after the live Function drops a reference.
+The pool manager must refresh the generation that still mounts it.
+An unrelated generation or a version of a previous Function with the same name must survive.
+The model allows one transient lookup failure and assumes the version index is current.
+It excludes deletion of the referenced object and partial pod deletion failures.
+
 ## Configuration refresh across environments
 
 `poolrotate` models an alias and a live generation that both reference a changed object.
 The two generations run in different environments.
 A pod can be replaced after the list call.
 The Function UID scopes the list and each pod UID guards its deletion.
-The model assumes a successful refresh trigger and excludes references unique to an older snapshot.
+The model assumes a successful refresh trigger and covers shared references.
 
 ## Pool manager replay
 
@@ -898,6 +907,9 @@ are **expected to fail** — each documents why a guard exists:
 - `pooldefault-executordefault.cfg` rejects a valid cold start and violates `Accepted`.
 - `pooldefault-releasedefault.cfg` leaks an executor slot and violates `Balanced`.
 - `pooldefault-watchdefault.cfg` skips configuration refresh and violates `Rotated`.
+- `snapshotrefs-lookup.cfg` skips snapshot lookup and violates `Updated`.
+- `snapshotrefs-verifyowner.cfg` accepts a previous owner and violates `Owner`.
+- `snapshotrefs-filtergeneration.cfg` recycles unrelated generations and violates `Scoped`.
 - `poolrotate-matchenvironment.cfg` leaves a pinned pod on the old configuration and violates `Fresh`.
 - `poolrotate-matchuid.cfg` recycles a different Function with the same name and violates `Isolated`.
 - `poolrotate-checkpoduid.cfg` deletes a replacement pod and violates `Preserved`.

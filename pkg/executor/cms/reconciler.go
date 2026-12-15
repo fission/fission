@@ -50,12 +50,11 @@ func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to get functions related to configmap %s/%s: %w", cm.Namespace, cm.Name, err)
 	}
-	if len(funcs) == 0 {
-		return ctrl.Result{}, nil
+	if len(funcs) > 0 {
+		r.logger.V(1).Info("configmap changed", "configmap_name", cm.Name, "configmap_namespace", cm.Namespace)
+		refreshPods(ctx, r.logger, funcs, r.types)
 	}
-	r.logger.V(1).Info("configmap changed", "configmap_name", cm.Name, "configmap_namespace", cm.Namespace)
-	refreshPods(ctx, r.logger, funcs, r.types)
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, refreshVersions(ctx, r.logger, r.client, r.types[fv1.ExecutorTypePoolmgr], cm.Namespace, "configmap/"+cm.Name, funcs)
 }
 
 // SecretReconciler recycles pods of functions that reference a changed Secret.
@@ -78,20 +77,22 @@ func (r *SecretReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to get functions related to secret %s/%s: %w", s.Namespace, s.Name, err)
 	}
-	if len(funcs) == 0 {
-		return ctrl.Result{}, nil
+	if len(funcs) > 0 {
+		r.logger.V(1).Info("secret changed", "secret_name", s.Name, "secret_namespace", s.Namespace)
+		refreshPods(ctx, r.logger, funcs, r.types)
 	}
-	r.logger.V(1).Info("secret changed", "secret_name", s.Name, "secret_namespace", s.Namespace)
-	refreshPods(ctx, r.logger, funcs, r.types)
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, refreshVersions(ctx, r.logger, r.client, r.types[fv1.ExecutorTypePoolmgr], s.Namespace, "secret/"+s.Name, funcs)
 }
 
 // RegisterReconcilers wires the ConfigMap + Secret reconcilers onto the executor
 // Manager. They watch through the Manager's (namespace-scoped) cache and, like
 // the rest of the executor's mutating controllers, run on the elected leader
 // only.
-func RegisterReconcilers(mgr ctrl.Manager, logger logr.Logger, fissionClient versioned.Interface,
+func RegisterReconcilers(ctx context.Context, mgr ctrl.Manager, logger logr.Logger, fissionClient versioned.Interface,
 	types map[fv1.ExecutorType]executortype.ExecutorType) error {
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &fv1.FunctionVersion{}, versionObjectIndex, versionObjectKeys); err != nil {
+		return fmt.Errorf("indexing pool version configuration references: %w", err)
+	}
 	cmReconciler := &ConfigMapReconciler{
 		logger:        logger.WithName("configmap_reconciler"),
 		client:        mgr.GetClient(),

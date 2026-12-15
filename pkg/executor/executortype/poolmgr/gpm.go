@@ -482,7 +482,17 @@ func (gpm *GenericPoolManager) IsValid(ctx context.Context, fsvc *fscache.FuncSv
 // reconciler's spec-change refresh instead goes through refreshFuncPods
 // (funchandlers.go), which spares retained generations.
 func (gpm *GenericPoolManager) RefreshFuncPods(ctx context.Context, logger logr.Logger, f fv1.Function) error {
-	return gpm.refreshFuncPodsFiltered(ctx, logger, f, nil)
+	return gpm.refreshFuncPodsFiltered(ctx, logger, f, nil, 0)
+}
+
+// RefreshVersionPods refreshes a configuration reference absent from the live
+// Function. The generation also selects pods specialized before publication.
+func (gpm *GenericPoolManager) RefreshVersionPods(ctx context.Context, logger logr.Logger, v *fv1.FunctionVersion) error {
+	if v.Spec.FunctionGeneration <= 0 {
+		return fmt.Errorf("missing generation on version %s/%s", v.Namespace, v.Name)
+	}
+	fn := fv1.Function{Name: v.Spec.FunctionName, Namespace: v.Namespace, UID: v.Spec.FunctionUID}
+	return gpm.refreshFuncPodsFiltered(ctx, logger, fn, nil, v.Spec.FunctionGeneration)
 }
 
 // refreshSparesPod reports whether a refresh driven by the live Function f must
@@ -526,7 +536,7 @@ func refreshSparesPod(podLabels map[string]string, f *fv1.Function, retained fun
 // The predicate is a parameter — not read from gpm.retainedFn — so each caller
 // states explicitly whether it spares (Function reconciler) or recycles
 // everything (cms Secret/ConfigMap refresh, nil).
-func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logger logr.Logger, f fv1.Function, retained func(uid k8sTypes.UID, gen int64) bool) error {
+func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logger logr.Logger, f fv1.Function, retained func(uid k8sTypes.UID, gen int64) bool, onlyGeneration int64) error {
 
 	// A pinned version may still use an earlier Environment. Scope by
 	// Function UID so a same-name replacement cannot inherit this refresh.
@@ -541,6 +551,9 @@ func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logg
 		fv1.FUNCTION_NAMESPACE: f.Namespace,
 	}
 
+	if onlyGeneration > 0 {
+		funcLabels[fv1.FUNCTION_GENERATION] = strconv.FormatInt(onlyGeneration, 10)
+	}
 	podList, err := gpm.kubernetesClient.CoreV1().Pods(gpm.nsResolver.GetFunctionNS(f.Namespace)).List(ctx, metav1.ListOptions{
 		LabelSelector: funcLabels.AsSelector().String(),
 	})

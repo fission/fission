@@ -106,5 +106,5 @@ func (gpm *GenericPoolManager) deleteIstioServiceForFunction(ctx context.Context
 // whole point of alias rollback. The new live generation's own stale pods, and
 // unretained old generations, recycle as before. See refreshSparesPod (gpm.go).
 func (gpm *GenericPoolManager) refreshFuncPods(ctx context.Context, fn *fv1.Function) error {
-	return gpm.refreshFuncPodsFiltered(ctx, gpm.logger, *fn, gpm.retainedFn)
+	return gpm.refreshFuncPodsFiltered(ctx, gpm.logger, *fn, gpm.retainedFn, 0)
 }

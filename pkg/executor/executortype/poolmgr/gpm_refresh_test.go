@@ -249,3 +249,15 @@ func TestRefreshRequiresFunctionUID(t *testing.T) {
 	require.ErrorContains(t, fix.gpm.RefreshFuncPods(t.Context(), logr.Discard(), fix.fn), "without a UID")
 	assert.ElementsMatch(t, before, fix.remainingPods(t))
 }
+
+func TestRefreshVersionPods(t *testing.T) {
+	t.Parallel()
+	fix := newRefreshFixture(t)
+	v := &fv1.FunctionVersion{Namespace: fix.fn.Namespace, Name: "fn1-v3"}
+	v.Spec.FunctionName = fix.fn.Name
+	v.Spec.FunctionUID = fix.fn.UID
+	require.Error(t, fix.gpm.RefreshVersionPods(t.Context(), logr.Discard(), v))
+	v.Spec.FunctionGeneration = 3
+	require.NoError(t, fix.gpm.RefreshVersionPods(t.Context(), logr.Discard(), v))
+	assert.ElementsMatch(t, []string{"fn1-gen4", "fn1-gen5", "fn1-legacy"}, fix.remainingPods(t))
+}
