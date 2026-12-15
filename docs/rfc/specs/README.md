@@ -39,6 +39,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
+| `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
@@ -299,6 +300,13 @@ The model tracks positive exposure for this name only.
 It assumes successful status writes and one replica, and excludes API failures and transient SDK publication delays.
 `TestToolNameHandoff` covers deletion, rename and opt-out.
 `TestMCPToolNameHandoff` checks the advertised description and both Functions' conditions on a cluster.
+
+## Pool manager replay
+
+`poolreplay` starts with one adopted pod of the current generation.
+It checks that a repeat observation keeps the pod warm.
+A generation change or a separate configuration refresh must recycle the pod.
+The model excludes alias retention and assumes a stable Function UID.
 
 ## Async version pins
 
@@ -868,6 +876,7 @@ are **expected to fail** — each documents why a guard exists:
 - `tooltenant-sweep.cfg` omits cleanup and violates `Withdrawn`.
 - `tooltenant-order.cfg` allows an in-flight publication after cleanup and violates `Withdrawn`.
 - `tooltenant-check.cfg` processes a pending request without checking membership and violates `Withdrawn`.
+- `poolreplay-blind.cfg` refreshes on every repeat observation and violates `ReplaySafe`.
 - `asyncpin-miss.cfg` treats a route miss as deletion and violates `Pinned`.
 - `asyncpin-error.cfg` falls back after a failed read and violates `Pinned`.
 - `asyncpin-marker.cfg` retries a function-generated 404 on v2 and violates `SingleCall`.
