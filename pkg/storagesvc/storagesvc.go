@@ -278,7 +278,7 @@ func (ss *StorageService) downloadHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	// Get the file, open it, and stream it to the response.
-	err = ss.storageClient.copyFileToStream(fileId, w)
+	written, err := ss.storageClient.copyFileToStream(fileId, w)
 	if err != nil {
 		logger.Error(err, "error getting file from storage client", "file_id", fileId)
 		switch err {
@@ -287,6 +287,11 @@ func (ss *StorageService) downloadHandler(w http.ResponseWriter, r *http.Request
 		case ErrRetrievingItem:
 			http.Error(w, "Error retrieving item", http.StatusBadRequest)
 		case ErrWritingFileIntoResponse:
+			if written > 0 {
+				// The 200 status is committed. Abort the stream so clients
+				// detect truncation instead of accepting a diagnostic as data.
+				panic(http.ErrAbortHandler)
+			}
 			http.Error(w, "Error writing response", http.StatusInternalServerError)
 		}
 		return

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -300,7 +301,7 @@ func (c *client) UploadReader(ctx context.Context, fileName string, r io.Reader,
 
 // GetUrl returns an HTTP URL that can be used to download the file pointed to by ID
 func (c *client) GetUrl(id string) string {
-	return fmt.Sprintf("%v/archive?id=%v", c.url, url.PathEscape(id))
+	return fmt.Sprintf("%v/archive?id=%v", c.url, url.QueryEscape(id))
 }
 
 func (c *client) List(ctx context.Context) ([]string, error) {
@@ -337,41 +338,34 @@ func (c *client) List(ctx context.Context) ([]string, error) {
 // Download fetches the file identified by ID to the local file path.
 // filePath must not exist.
 func (c *client) Download(ctx context.Context, id string, filePath string) error {
-	// url for id
-	url := c.GetUrl(id)
-
-	// O_EXCL atomically requires that the file does not already exist —
-	// no separate Stat-then-Create that an attacker could race against by
-	// creating filePath in between.
-	f, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		if os.IsExist(err) {
-			return fmt.Errorf("file already exists: %v", filePath)
-		}
+	// Avoid fetching an existing file. Link below enforces this even if
+	// another writer creates the destination during the download.
+	if _, err := os.Lstat(filePath); err == nil {
+		return fmt.Errorf("file already exists: %v", filePath)
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	defer f.Close()
-
-	// make request
-	resp, err := ctxhttp.Get(ctx, c.httpClient, url)
+	resp, err := c.GetFile(ctx, id)
 	if err != nil {
-		os.Remove(filePath)
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		msg := fmt.Sprintf("HTTP error %v", resp.StatusCode)
-		os.Remove(filePath)
-		return errors.New(msg)
+		return fmt.Errorf("HTTP error %v", resp.StatusCode)
 	}
 
-	// download and write data
-	_, err = io.Copy(f, resp.Body)
+	f, err := os.CreateTemp(filepath.Dir(filePath), ".fission-download-*")
 	if err != nil {
 		return err
 	}
-
-	return nil
+	defer os.Remove(f.Name())
+	_, copyErr := io.Copy(f, resp.Body)
+	if err := errors.Join(copyErr, f.Close(), ctx.Err()); err != nil {
+		return err
+	}
+	// A same-directory hard link publishes the complete file atomically
+	// and fails if the destination already exists.
+	return os.Link(f.Name(), filePath)
 }
 
 // Info issues a HEAD request for the archive identified by id. The
@@ -386,8 +380,7 @@ func (c *client) Info(ctx context.Context, id string) (*http.Response, error) {
 	return ctxhttp.Do(ctx, c.httpClient, req)
 }
 
-// Download fetches the file identified by ID to the local file path.
-// filePath must not exist.
+// GetFile returns the HTTP response. The caller must close its body.
 func (c *client) GetFile(ctx context.Context, id string) (resp *http.Response, err error) {
 	// url for id
 	url := c.GetUrl(id)

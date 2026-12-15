@@ -127,7 +127,8 @@ func TestStorageClientLocalRoundTrip(t *testing.T) {
 	assert.Equal(t, int64(len(payload)), size)
 
 	var buf bytes.Buffer
-	require.NoError(t, client.copyFileToStream(id, &buf))
+	_, err = client.copyFileToStream(id, &buf)
+	require.NoError(t, err)
 	assert.Equal(t, payload, buf.Bytes())
 
 	require.NoError(t, client.exists(id))
@@ -138,7 +139,8 @@ func TestStorageClientLocalRoundTrip(t *testing.T) {
 
 	require.NoError(t, client.removeFileByID(t.Context(), id))
 
-	assert.ErrorIs(t, client.copyFileToStream(id, &buf), ErrNotFound)
+	_, err = client.copyFileToStream(id, &buf)
+	assert.ErrorIs(t, err, ErrNotFound)
 	_, err = client.getFileSize(id)
 	assert.ErrorIs(t, err, ErrNotFound)
 	assert.ErrorIs(t, client.exists(id), ErrNotFound)

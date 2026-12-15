@@ -92,25 +92,25 @@ func (client *StorageClient) putFile(file multipart.File, fileSize int64, namesp
 }
 
 // copyFileToStream gets the file contents into a stream
-func (client *StorageClient) copyFileToStream(fileId string, w io.Writer) error {
+func (client *StorageClient) copyFileToStream(fileId string, w io.Writer) (int64, error) {
 	f, err := client.backend.open(fileId)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return ErrNotFound
+			return 0, ErrNotFound
 		}
 		// open() locates and opens the object in one step; a non-NotFound
 		// failure is a retrieval error, matching the previous Item() probe.
-		return ErrRetrievingItem
+		return 0, ErrRetrievingItem
 	}
 	defer f.Close()
 
-	_, err = io.Copy(w, f)
+	n, err := io.Copy(w, f)
 	if err != nil {
-		return ErrWritingFileIntoResponse
+		return n, ErrWritingFileIntoResponse
 	}
 
 	client.logger.V(1).Info("successfully wrote file into httpresponse", "file", fileId)
-	return nil
+	return n, nil
 }
 
 // removeFileByID deletes the file from storage

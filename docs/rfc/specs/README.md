@@ -52,6 +52,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
 | `archiveput.tla` | Atomic local archive publication | Storage service |
+| `archivedownload.tla` | Download integrity and competing writers | Storage service and client |
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
 | `prunescope.tla` | Archive references across tenant namespaces | Storage service |
 | `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
@@ -434,6 +435,14 @@ Until publication, readers must see the previous state and temporary files must 
 Failures must remove the temporary file without replacing the destination.
 The model assumes same-directory atomic rename and successful cleanup.
 It excludes process crashes, power loss and S3 uploads.
+
+## Archive downloads
+
+`archivedownload` models a read failure after the HTTP response starts.
+The server must abort that response so the client detects truncation.
+The client must check the copy, file close and cancellation before publishing.
+A competing writer can create the destination at any step before publication.
+The model assumes a filesystem with atomic hard links and excludes process crashes.
 
 ## Archive cleanup
 
@@ -1081,6 +1090,10 @@ are **expected to fail** — each documents why a guard exists:
 - `archiveput-checksize.cfg` publishes an incomplete upload and violates `Complete`.
 - `archiveput-checkclose.cfg` ignores a close error and violates `Complete`.
 - `archiveput-cleanfailure.cfg` leaks a temporary file after an error and violates `Clean`.
+- `archivedownload-abortstream.cfg` accepts a truncated HTTP response and violates `Intact`.
+- `archivedownload-checkclose.cfg` publishes after a failed file close and violates `Closed`.
+- `archivedownload-noreplace.cfg` overwrites a competing writer and violates `Preserved`.
+- `archivedownload-checkcancel.cfg` publishes after cancellation and violates `Cancelled`.
 - `archiveprune-checkcancel.cfg` deletes after cancellation and violates `Stop`.
 - `archiveprune-readafterscan.cfg` misses a reference added during the scan and violates `KeepReferenced`.
 - `archiveprune-respectage.cfg` deletes a recent upload and violates `KeepRecent`.
