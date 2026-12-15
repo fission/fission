@@ -121,3 +121,20 @@ func TestArchiveSelectionLarge(t *testing.T) {
 	assert.Equal(t, source, ar.URL)
 	assert.FileExists(t, source)
 }
+
+func TestArchiveSelectionLiteralRoot(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	for _, name := range []string{"project[1]", "project1"} {
+		root := filepath.Join(base, name)
+		require.NoError(t, os.Mkdir(root, 0700))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "file.js"), []byte(name), 0600))
+	}
+	specDir := filepath.Join(base, "project[1]", "specs")
+	fr := &FissionResources{
+		ArchiveUploadSpecs: []types.ArchiveUploadSpec{{Name: "file", IncludeGlobs: []string{"*.js"}}},
+		Packages:           []fv1.Package{{Spec: fv1.PackageSpec{Source: fv1.Archive{URL: ARCHIVE_URL_PREFIX + "file"}}}},
+	}
+	require.NoError(t, applyArchives(fakeInput{ctx: t.Context()}, cmd.Client{}, specDir, fr, nil, true))
+	assert.Equal(t, "project[1]", string(fr.Packages[0].Spec.Source.Literal))
+}

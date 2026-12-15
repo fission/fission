@@ -54,6 +54,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `archiveput.tla` | Atomic local archive publication | Storage service and package CLI |
 | `uploadretry.tla` | Upload retries and checksum identity | Fetcher and package CLI |
 | `specfiles.tla` | Archive selection and cleanup | CLI spec apply |
+| `specpaths.tla` | Portable archive declarations | CLI package create and spec apply |
 | `zippublish.tla` | ZIP source selection and replacement | Fetcher and CLI |
 | `archivereuse.tla` | Shared object selection | CLI spec apply |
 | `archivedownload.tla` | Download integrity and competing writers | Storage service and client |
@@ -459,6 +460,14 @@ An excluded directory must leave its similarly named sibling intact.
 The CLI must reject an empty selection and remove temporary archives when apply returns.
 The model assumes a stable directory tree and successful file removal.
 It excludes glob parsing, symbolic links and process crashes.
+
+## Saved archive paths
+
+`specpaths` models repeated saves of the same pattern and a subsequent project move.
+A sibling directory shares the project name prefix.
+Another directory matches the project name if brackets are interpreted as a glob.
+The CLI must reject sibling inputs, reuse matching declarations and resolve the saved pattern under the moved project.
+The model checks lexical paths and excludes symlinks and concurrent filesystem changes.
 
 ## ZIP publication
 
@@ -1145,6 +1154,10 @@ are **expected to fail** — each documents why a guard exists:
 - `specfiles-honordirs.cfg` keeps a child of an excluded directory and violates `Trees`.
 - `specfiles-requireinput.cfg` packs an empty selection and violates `Input`.
 - `specfiles-cleanup.cfg` leaves a temporary archive after apply and violates `Clean`.
+- `specpaths-checkparent.cfg` admits a sibling directory with the same prefix and violates `Boundary`.
+- `specpaths-relative.cfg` saves an absolute path and violates `Portable`.
+- `specpaths-reuse.cfg` creates a second declaration for the same pattern and violates `Unique`.
+- `specpaths-literalroot.cfg` expands the project directory as a glob and violates `Correct`.
 - `zippublish-literal.cfg` selects a similarly named file and violates `Exact`.
 - `zippublish-stage.cfg` overwrites the existing ZIP before the write completes and violates `Preserved`.
 - `zippublish-checkzip.cfg` ignores the final ZIP write error and violates `Finalized`.

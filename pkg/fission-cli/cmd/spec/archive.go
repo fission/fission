@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -32,16 +33,37 @@ func (temps *archiveTemps) cleanup() {
 	}
 }
 
+// MatchArchiveGlob expands only the pattern. The project directory can
+// itself contain glob characters, including brackets.
+func MatchArchiveGlob(root, pattern string) ([]string, error) {
+	if pattern == "" {
+		return nil, errors.New("empty archive pattern")
+	}
+	// Preserve existing hand-written specs that reference paths outside root.
+	if root == "" || filepath.IsAbs(pattern) {
+		return utils.FindAllGlobs(pattern)
+	}
+	if !filepath.IsLocal(pattern) {
+		return utils.FindAllGlobs(filepath.Join(root, pattern))
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	matches, err := fs.Glob(os.DirFS(root), filepath.ToSlash(filepath.Clean(pattern)))
+	if err != nil {
+		return nil, fmt.Errorf("invalid glob %q: %w", pattern, err)
+	}
+	for i, name := range matches {
+		matches[i] = filepath.Join(root, filepath.FromSlash(name))
+	}
+	return matches, nil
+}
+
 func archiveMatches(root string, patterns []string) (map[string]bool, error) {
 	matches := make(map[string]bool)
 	for _, pattern := range patterns {
-		if pattern == "" {
-			return nil, errors.New("empty archive pattern")
-		}
-		if !filepath.IsAbs(pattern) {
-			pattern = filepath.Join(root, pattern)
-		}
-		paths, err := utils.FindAllGlobs(pattern)
+		paths, err := MatchArchiveGlob(root, pattern)
 		if err != nil {
 			return nil, err
 		}

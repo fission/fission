@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"errors"
 
@@ -67,8 +66,11 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 	var rootDir string
 	var err error
 
-	if len(specFile) > 0 {
-		rootDir, err = filepath.Abs(specDir + "/..")
+	if input.Bool(flagkey.SpecSave) {
+		if specDir == "" {
+			specDir = util.GetSpecDir(input)
+		}
+		rootDir, err = filepath.Abs(filepath.Join(specDir, ".."))
 		if err != nil {
 			return nil, fmt.Errorf("error getting root directory of spec directory: %w", err)
 		}
@@ -76,7 +78,11 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 	var errs error
 	fileURL := ""
 
+	if len(includeFiles) == 0 {
+		return nil, errors.New("no archive inputs")
+	}
 	// check files existence
+	patterns := make([]string, 0, len(includeFiles))
 	for _, path := range includeFiles {
 		// ignore http files
 		if utils.IsURL(path) {
@@ -88,20 +94,24 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 			break
 		}
 
-		// Get files from inputs as number of files decide next steps
-		absPath, err := filepath.Abs(path)
-		if err != nil {
-			errs = errors.Join(errs, fmt.Errorf("error converting path to the absolute path \"%v\": %w", path, err))
-			continue
+		if path == "" {
+			return nil, errors.New("empty archive pattern")
 		}
-
-		if !strings.HasPrefix(absPath, rootDir) {
-			errs = errors.Join(errs, fmt.Errorf("the files (%v) should be put under the same parent directory (%v) of spec directory; otherwise, the archive will be empty when applying spec files", path, rootDir))
-			continue
+		if rootDir != "" {
+			// Persist the pattern relative to the project so that apply can
+			// resolve it from another working directory or a moved checkout.
+			absolute, err := filepath.Abs(path)
+			if err != nil {
+				return nil, err
+			}
+			relative, err := filepath.Rel(rootDir, absolute)
+			if err != nil || !filepath.IsLocal(relative) {
+				return nil, fmt.Errorf("archive input %q is outside the spec project %q", path, rootDir)
+			}
+			path = filepath.ToSlash(relative)
 		}
-
-		path := filepath.Join(rootDir, path)
-		files, err := utils.FindAllGlobs(path)
+		patterns = append(patterns, path)
+		files, err := spec.MatchArchiveGlob(rootDir, path)
 		if err != nil {
 			errs = errors.Join(errs, fmt.Errorf("error finding all globs: %w", err))
 			continue
@@ -163,8 +173,8 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 	if input.Bool(flagkey.SpecSave) || input.Bool(flagkey.SpecDry) {
 		// create an ArchiveUploadSpec and reference it from the archive
 		aus := &spectypes.ArchiveUploadSpec{
-			Name:         archiveName("", includeFiles),
-			IncludeGlobs: includeFiles,
+			Name:         archiveName("", patterns),
+			IncludeGlobs: patterns,
 		}
 
 		if input.Bool(flagkey.SpecDry) {
@@ -180,7 +190,7 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 				return nil, fmt.Errorf("error reading specs: %w", err)
 			}
 
-			if oldAus := fr.ArchiveUploadSpecInSpecs(aus, true, true); oldAus != nil {
+			if oldAus := fr.ArchiveUploadSpecInSpecs(aus, false, true); oldAus != nil {
 				fmt.Printf("Re-using previously created archive %v\n", oldAus.Name)
 				aus.Name = oldAus.Name
 			} else {
