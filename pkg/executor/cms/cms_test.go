@@ -7,6 +7,8 @@ package cms
 import (
 	"context"
 	"errors"
+	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -16,9 +18,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/executortype"
@@ -164,17 +166,50 @@ func TestSecretReconciler(t *testing.T) {
 	assert.Equal(t, 1, exec.refreshCount)
 }
 
-// TestContentChangedPredicate pins the predicate that reproduces the old
-// handlers: only a ResourceVersion-changing Update enqueues; Create/Delete are
-// dropped (so the startup list of every ConfigMap/Secret doesn't refresh pods).
-func TestContentChangedPredicate(t *testing.T) {
-	p := contentChangedPredicate()
-	assert.False(t, p.Create(event.CreateEvent{Object: configMap("cfg", "1")}), "create dropped")
-	assert.False(t, p.Delete(event.DeleteEvent{Object: configMap("cfg", "1")}), "delete dropped")
-	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: configMap("cfg", "1"), ObjectNew: configMap("cfg", "2")}),
-		"content change enqueues")
-	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: configMap("cfg", "1"), ObjectNew: configMap("cfg", "1")}),
-		"same resource version dropped")
+func TestWatchHandoff(t *testing.T) {
+	t.Parallel()
+	w := newConfigWatch()
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+	t.Cleanup(q.ShutDown)
+	w.OnAdd(configMap("initial", "1"), true)
+	w.OnAdd(configMap("created", "1"), false)
+	w.OnUpdate(configMap("same", "1"), configMap("same", "1"))
+	w.OnUpdate(configMap("deleted", "1"), configMap("deleted", "2"))
+	w.OnDelete(configMap("deleted", "2"))
+	w.OnUpdate(secret("cfg", "1"), secret("cfg", "2"))
+	w.OnUpdate(secret("cfg", "2"), secret("cfg", "3"))
+	require.Len(t, w.pending, 1)
+	assert.Zero(t, q.Len())
+	require.NoError(t, w.Start(t.Context(), q))
+	assert.Empty(t, w.pending)
+	require.Equal(t, 1, q.Len())
+	got, shutdown := q.Get()
+	require.False(t, shutdown)
+	assert.Equal(t, req("cfg"), got)
+	w.OnUpdate(secret("cfg", "3"), secret("cfg", "4"))
+	q.Done(got)
+	assert.Equal(t, 1, q.Len(), "an update while processing must requeue the key")
+}
+
+func TestWatchConcurrentHandoff(t *testing.T) {
+	t.Parallel()
+	w := newConfigWatch()
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+	t.Cleanup(q.ShutDown)
+	var updates sync.WaitGroup
+	start := make(chan struct{})
+	const keys = 100
+	for i := range keys {
+		updates.Go(func() {
+			name := strconv.Itoa(i)
+			<-start
+			w.OnUpdate(secret(name, "1"), secret(name, "2"))
+		})
+	}
+	close(start)
+	require.NoError(t, w.Start(t.Context(), q))
+	updates.Wait()
+	assert.Equal(t, keys, q.Len())
 }
 
 func TestDefaultPoolRefresh(t *testing.T) {

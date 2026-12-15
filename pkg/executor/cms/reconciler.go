@@ -13,22 +13,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/controller"
 	"github.com/fission/fission/pkg/executor/executortype"
 	"github.com/fission/fission/pkg/generated/clientset/versioned"
 )
-
-// ConfigMapReconciler and SecretReconciler replace the executor's ConfigMap +
-// Secret informer event handlers. When a referenced ConfigMap/Secret's content
-// changes, every Function that mounts it has its pods recycled (RefreshFuncPods)
-// so the new data takes effect. They are registered with contentChangedPredicate
-// so only a real content change triggers a reconcile — matching the old handlers,
-// whose Add/Delete were no-ops and whose Update acted only on a ResourceVersion
-// change.
 
 // ConfigMapReconciler recycles pods of functions that reference a changed ConfigMap.
 type ConfigMapReconciler struct {
@@ -99,7 +88,7 @@ func RegisterReconcilers(ctx context.Context, mgr ctrl.Manager, logger logr.Logg
 		fissionClient: fissionClient,
 		types:         types,
 	}
-	if err := controller.RegisterWithPredicates(mgr, &apiv1.ConfigMap{}, cmReconciler, "executor-configmap", 0, contentChangedPredicate()); err != nil {
+	if err := registerWatch(ctx, mgr, &apiv1.ConfigMap{}, cmReconciler, "executor-configmap"); err != nil {
 		return fmt.Errorf("error registering configmap reconciler: %w", err)
 	}
 	secretReconciler := &SecretReconciler{
@@ -108,26 +97,10 @@ func RegisterReconcilers(ctx context.Context, mgr ctrl.Manager, logger logr.Logg
 		fissionClient: fissionClient,
 		types:         types,
 	}
-	if err := controller.RegisterWithPredicates(mgr, &apiv1.Secret{}, secretReconciler, "executor-secret", 0, contentChangedPredicate()); err != nil {
+	if err := registerWatch(ctx, mgr, &apiv1.Secret{}, secretReconciler, "executor-secret"); err != nil {
 		return fmt.Errorf("error registering secret reconciler: %w", err)
 	}
 	return nil
-}
-
-// contentChangedPredicate enqueues a reconcile only on an Update whose
-// ResourceVersion changed. Creates and Deletes are dropped, reproducing the old
-// informer handlers (Add/Delete were no-ops; Update acted only on a real
-// content change). This also avoids a refresh storm from the initial list of
-// every ConfigMap/Secret in the watched namespaces on startup.
-func contentChangedPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return false },
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
-		GenericFunc: func(event.GenericEvent) bool { return false },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			return e.ObjectOld.GetResourceVersion() != e.ObjectNew.GetResourceVersion()
-		},
-	}
 }
 
 func refreshPods(ctx context.Context, logger logr.Logger, funcs []fv1.Function, types map[fv1.ExecutorType]executortype.ExecutorType) {

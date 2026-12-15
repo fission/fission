@@ -42,6 +42,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `pooldefault.tla` | Default executor selection | Executor |
 | `snapshotrefs.tla` | Configuration references unique to a snapshot | Executor |
 | `deployrefresh.tla` | Configuration rollout target and concurrent edits | Container and newdeploy executors |
+| `configwatch.tla` | Secret and ConfigMap changes during leader election | Executor |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
@@ -329,6 +330,13 @@ The Deployment can run in another namespace and use a custom runtime name and im
 The model permits a replacement or a spec change between list and write.
 A refresh of the original revision must change only the marker on the existing runtime container.
 The model abstracts the marker calculation and excludes retries after unrelated status changes.
+
+## Configuration changes during leader election
+
+`configwatch` models one election and up to two updates to one key.
+The watcher ignores the initial list and records changed keys before election.
+Only the leader processes the queue and reads the latest revision.
+The model excludes changes before the initial list, deletes and reconciliation errors.
 
 ## Configuration refresh across environments
 
@@ -938,6 +946,10 @@ are **expected to fail** — each documents why a guard exists:
 - `deployrefresh-keepimage.cfg` resets the selected image and violates `Runtime`.
 - `deployrefresh-checkidentity.cfg` updates a replacement and violates `Scoped`.
 - `deployrefresh-checkrevision.cfg` overwrites a concurrent change and violates `ConcurrentEdit`.
+- `configwatch-listenearly.cfg` misses an update before election and violates `NoLostChange`.
+- `configwatch-drain.cfg` drops pending keys at election and violates `NoLostChange`.
+- `configwatch-leaderonly.cfg` lets a standby refresh pods and violates `SingleWriter`.
+- `configwatch-ignoreinitial.cfg` queues the initial list and violates `NoStartupRoll`.
 - `poolrotate-matchenvironment.cfg` leaves a pinned pod on the old configuration and violates `Fresh`.
 - `poolrotate-matchuid.cfg` recycles a different Function with the same name and violates `Isolated`.
 - `poolrotate-checkpoduid.cfg` deletes a replacement pod and violates `Preserved`.
