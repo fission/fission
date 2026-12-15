@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
+	"regexp"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -120,12 +122,32 @@ func (s *s3ObjectStore) size(id string) (int64, error) {
 	return info.Size, nil
 }
 
-func (s *s3ObjectStore) remove(id string) error {
-	return s.client.RemoveObject(context.Background(), s.bucket, id, minio.RemoveObjectOptions{})
+func (s *s3ObjectStore) remove(ctx context.Context, id string) error {
+	return s.client.RemoveObject(ctx, s.bucket, id, minio.RemoveObjectOptions{})
 }
 
-func (s *s3ObjectStore) list(prefix string) ([]objectInfo, error) {
-	ctx := context.Background()
+// getUploadFileName writes a lowercase UUIDv4, optionally scoped to a tenant.
+// S3 prefixes alone also select directory markers and unrelated objects.
+var archiveUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func isS3Archive(prefix, key string) bool {
+	relative, ok := strings.CutPrefix(key, prefix)
+	if !ok {
+		return false
+	}
+	if scoped, ok := strings.CutPrefix(relative, archiveTenantMarker+"/"); ok {
+		ns, id, found := strings.Cut(scoped, "/")
+		return found && validNamespaceLabel(ns) && archiveUUID.MatchString(id)
+	}
+	return archiveUUID.MatchString(relative)
+}
+
+func (s *s3ObjectStore) list(ctx context.Context, prefix string) ([]objectInfo, error) {
+	// Match path.Join on upload, including empty, dot and root directories.
+	// The trailing slash keeps a scan of "prod" out of "prod-backup".
+	prefix, _ = path.Split(path.Join(prefix, "id"))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	infos := make([]objectInfo, 0)
 	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{
 		Prefix:    prefix,
@@ -134,7 +156,12 @@ func (s *s3ObjectStore) list(prefix string) ([]objectInfo, error) {
 		if obj.Err != nil {
 			return nil, obj.Err
 		}
-		infos = append(infos, objectInfo{id: obj.Key, lastMod: obj.LastModified})
+		if isS3Archive(prefix, obj.Key) {
+			infos = append(infos, objectInfo{id: obj.Key, lastMod: obj.LastModified})
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return infos, nil
 }

@@ -54,6 +54,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `archiveput.tla` | Atomic local archive publication | Storage service |
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
 | `prunescope.tla` | Archive references across tenant namespaces | Storage service |
+| `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
@@ -446,6 +447,12 @@ Dynamic and cluster modes must read both namespaces before deletion.
 Static mode must preserve scoped archives outside its configured set.
 The model assumes legacy references in static mode belong to configured namespaces.
 A failed list must stop deletion in every mode.
+
+`s3scan` models two pages of old objects, including two unreferenced archives.
+The scan must exclude sibling directories, folder markers and unrelated keys.
+A failed or cancelled scan must leave every object intact.
+The model assumes the configured prefix is reserved for Fission archive names.
+It does not model rollback of a delete already accepted by S3.
 
 ## Build log retention
 
@@ -1072,6 +1079,10 @@ are **expected to fail** — each documents why a guard exists:
 - `prunescope-wideread.cfg` omits a late tenant and violates `CompleteRead`.
 - `prunescope-requiresuccess.cfg` deletes after a failed list and violates `FailClosed`.
 - `prunescope-checkowner.cfg` deletes outside the static namespace set and violates `KnownOwner`.
+- `s3scan-delimit.cfg` includes a sibling prefix and violates `Directory`.
+- `s3scan-validatekey.cfg` treats other objects as archives and violates `ArchiveOnly`.
+- `s3scan-requirecomplete.cfg` uses a partial result after an error and violates `Complete`.
+- `s3scan-cancelio.cfg` leaves a scan running after cancellation and violates `Stop`.
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.

@@ -66,7 +66,7 @@ func TestLocalObjectStoreRoundTrip(t *testing.T) {
 
 	t.Run("list contains the id", func(t *testing.T) {
 		t.Parallel()
-		infos, err := store.list("")
+		infos, err := store.list(t.Context(), "")
 		require.NoError(t, err)
 		ids := make([]string, 0, len(infos))
 		for _, info := range infos {
@@ -90,7 +90,7 @@ func TestLocalObjectStoreRemove(t *testing.T) {
 	id, err := store.put("archive-2", bytes.NewReader(payload), int64(len(payload)))
 	require.NoError(t, err)
 
-	require.NoError(t, store.remove(id))
+	require.NoError(t, store.remove(t.Context(), id))
 
 	_, err = store.open(id)
 	assert.ErrorIs(t, err, ErrNotFound)
@@ -132,11 +132,11 @@ func TestStorageClientLocalRoundTrip(t *testing.T) {
 
 	require.NoError(t, client.exists(id))
 
-	ids, err := client.getItemIDsWithFilter(client.filterAllItems)
+	ids, err := client.getItemIDsWithFilter(t.Context(), client.filterAllItems)
 	require.NoError(t, err)
 	assert.Contains(t, ids, id)
 
-	require.NoError(t, client.removeFileByID(id))
+	require.NoError(t, client.removeFileByID(t.Context(), id))
 
 	assert.ErrorIs(t, client.copyFileToStream(id, &buf), ErrNotFound)
 	_, err = client.getFileSize(id)
@@ -174,7 +174,7 @@ func TestLocalObjectStoreRejectsPathTraversal(t *testing.T) {
 			assert.ErrorIs(t, err, ErrNotFound)
 			_, err = store.size(id)
 			assert.ErrorIs(t, err, ErrNotFound)
-			assert.ErrorIs(t, store.remove(id), ErrNotFound)
+			assert.ErrorIs(t, store.remove(t.Context(), id), ErrNotFound)
 			ok, err := store.exists(id)
 			require.NoError(t, err)
 			assert.False(t, ok)
@@ -208,6 +208,7 @@ func TestListConcurrentDelete(t *testing.T) {
 	require.NoError(t, err)
 	stable, err := store.put("stable", bytes.NewReader(nil), 0)
 	require.NoError(t, err)
+	ctx := t.Context()
 	start := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
@@ -218,17 +219,18 @@ func TestListConcurrentDelete(t *testing.T) {
 				done <- err
 				return
 			}
-			if err := store.remove(id); err != nil {
+			if err := store.remove(ctx, id); err != nil {
 				done <- err
 				return
 			}
 		}
 		done <- nil
 	}()
-	t.Cleanup(func() { assert.NoError(t, <-done) })
+	// Join before the test context is cancelled at cleanup.
+	defer func() { assert.NoError(t, <-done) }()
 	close(start)
 	for range 200 {
-		items, err := store.list("")
+		items, err := store.list(t.Context(), "")
 		require.NoError(t, err)
 		var ids []string
 		for _, item := range items {
@@ -265,7 +267,7 @@ func TestLocalUploadPublication(t *testing.T) {
 			}()
 			_, err = w.Write([]byte("abc"))
 			require.NoError(t, err)
-			items, err := store.list("")
+			items, err := store.list(t.Context(), "")
 			require.NoError(t, err)
 			assert.Empty(t, items)
 			ok, err := store.exists(name)
@@ -319,14 +321,14 @@ func TestLocalStagingIsPrivate(t *testing.T) {
 	require.NoError(t, err)
 	id := filepath.Join(store.containerPath, uploadPrefix+"test")
 	require.NoError(t, os.WriteFile(id, nil, 0600))
-	items, err := store.list("")
+	items, err := store.list(t.Context(), "")
 	require.NoError(t, err)
 	assert.Empty(t, items)
 	_, err = store.open(id)
 	assert.ErrorIs(t, err, ErrNotFound)
 	_, err = store.size(id)
 	assert.ErrorIs(t, err, ErrNotFound)
-	assert.ErrorIs(t, store.remove(id), ErrNotFound)
+	assert.ErrorIs(t, store.remove(t.Context(), id), ErrNotFound)
 	ok, err := store.exists(id)
 	require.NoError(t, err)
 	assert.False(t, ok)

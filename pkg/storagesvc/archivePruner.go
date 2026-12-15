@@ -49,7 +49,7 @@ func (pruner *ArchivePruner) getOrphanArchives(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	archivesInStorage, err := pruner.storageClient.getItemIDsWithFilter(pruner.storageClient.filterItemsNewerThan(time.Now(), time.Minute))
+	archivesInStorage, err := pruner.storageClient.getItemIDsWithFilter(ctx, pruner.storageClient.filterItemsNewerThan(time.Now(), time.Minute))
 	if err != nil {
 		pruner.logger.Error(err, "error getting items from storage")
 		return
@@ -103,7 +103,7 @@ func (pruner *ArchivePruner) getOrphanArchives(ctx context.Context) {
 				continue
 			}
 		}
-		if err := pruner.storageClient.removeFileByID(id); err != nil {
+		if err := pruner.storageClient.removeFileByID(ctx, id); err != nil {
 			pruner.logger.Error(err, "error deleting orphan archive", "archive_id", id)
 		}
 	}

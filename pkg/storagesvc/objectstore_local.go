@@ -5,6 +5,7 @@
 package storagesvc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -164,7 +165,10 @@ func (s *localObjectStore) size(id string) (int64, error) {
 	return info.Size(), nil
 }
 
-func (s *localObjectStore) remove(id string) error {
+func (s *localObjectStore) remove(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	name, err := s.relName(id)
 	if err != nil {
 		return err
@@ -184,9 +188,12 @@ func (s *localObjectStore) remove(id string) error {
 	return nil
 }
 
-func (s *localObjectStore) list(prefix string) ([]objectInfo, error) {
+func (s *localObjectStore) list(ctx context.Context, prefix string) ([]objectInfo, error) {
 	infos := make([]objectInfo, 0)
 	err := filepath.WalkDir(s.containerPath, func(path string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		// A nested directory can disappear after its parent was read.
 		// A missing container is a backend failure.
 		if path != s.containerPath && errors.Is(err, fs.ErrNotExist) {

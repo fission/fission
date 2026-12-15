@@ -149,7 +149,7 @@ func TestUploadDeclaredSize(t *testing.T) {
 				require.NoError(t, req.MultipartForm.RemoveAll())
 			}
 			require.Equal(t, http.StatusBadRequest, rr.Code)
-			items, err := sc.backend.list("")
+			items, err := sc.backend.list(t.Context(), "")
 			require.NoError(t, err)
 			require.Empty(t, items)
 		})

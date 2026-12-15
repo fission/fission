@@ -41,7 +41,7 @@ type pruneStore struct {
 	candidate string
 }
 
-func (s *pruneStore) list(string) ([]objectInfo, error) {
+func (s *pruneStore) list(context.Context, string) ([]objectInfo, error) {
 	close(s.listing)
 	<-s.resume
 	old := time.Now().Add(-2 * time.Minute)
@@ -52,7 +52,7 @@ func (s *pruneStore) list(string) ([]objectInfo, error) {
 	return []objectInfo{{id: id, lastMod: old}, {id: "recent", lastMod: time.Now()}}, nil
 }
 
-func (s *pruneStore) remove(id string) error {
+func (s *pruneStore) remove(_ context.Context, id string) error {
 	s.removed = append(s.removed, id)
 	return nil
 }
