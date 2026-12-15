@@ -53,6 +53,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
 | `archiveput.tla` | Atomic local archive publication | Storage service and package CLI |
 | `uploadretry.tla` | Upload retries and checksum identity | Fetcher and package CLI |
+| `specfiles.tla` | Archive selection and cleanup | CLI spec apply |
 | `archivedownload.tla` | Download integrity and competing writers | Storage service and client |
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
 | `prunescope.tla` | Archive references across tenant namespaces | Storage service |
@@ -447,6 +448,15 @@ An unsuccessful attempt must leave the source available and must preserve a sibl
 The recorded digest must describe the bytes sent even if the source changes during acknowledgement.
 The model treats distinct contents as distinct digests.
 It excludes server-side deduplication and a lost reply after a successful upload.
+
+## Spec archive selection
+
+`specfiles` checks every subset of three files after glob expansion.
+An exclusion can match one file or the parent of another file.
+An excluded directory must leave its similarly named sibling intact.
+The CLI must reject an empty selection and remove temporary archives when apply returns.
+The model assumes a stable directory tree and successful file removal.
+It excludes glob parsing, symbolic links and process crashes.
 
 ## Archive downloads
 
@@ -1114,6 +1124,10 @@ are **expected to fail** — each documents why a guard exists:
 - `uploadretry-hashstream.cfg` hashes a later revision of the source and violates `Consistent`.
 - `uploadretry-ownstaging.cfg` overwrites the sibling archive and violates `Isolated`.
 - `uploadretry-checkid.cfg` accepts an empty response ID and violates `Identified`.
+- `specfiles-honorfiles.cfg` keeps an excluded file and violates `Files`.
+- `specfiles-honordirs.cfg` keeps a child of an excluded directory and violates `Trees`.
+- `specfiles-requireinput.cfg` packs an empty selection and violates `Input`.
+- `specfiles-cleanup.cfg` leaves a temporary archive after apply and violates `Clean`.
 - `archivedownload-abortstream.cfg` accepts a truncated HTTP response and violates `Intact`.
 - `archivedownload-checkclose.cfg` publishes after a failed file close and violates `Closed`.
 - `archivedownload-noreplace.cfg` overwrites a competing writer and violates `Preserved`.

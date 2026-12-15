@@ -23,11 +23,9 @@ import (
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/cli"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
 	pkgutil "github.com/fission/fission/pkg/fission-cli/cmd/package/util"
-	spectypes "github.com/fission/fission/pkg/fission-cli/cmd/spec/types"
 	"github.com/fission/fission/pkg/fission-cli/console"
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
 	"github.com/fission/fission/pkg/fission-cli/util"
-	"github.com/fission/fission/pkg/utils"
 )
 
 type ApplySubCommand struct {
@@ -390,8 +388,13 @@ func applyArchives(input cli.Input, fclient cmd.Client, specDir string, fr *Fiss
 	// point at archive URLs.
 
 	// create archives locally and calculate checksums
+	var temps archiveTemps
+	defer temps.cleanup()
 	for _, aus := range fr.ArchiveUploadSpecs {
-		ar, err := localArchiveFromSpec(input.Context(), specDir, &aus)
+		if _, exists := archiveFiles[ARCHIVE_URL_PREFIX+aus.Name]; exists {
+			return fmt.Errorf("duplicate archive name %q", aus.Name)
+		}
+		ar, err := temps.localArchiveFromSpec(input.Context(), specDir, &aus)
 		if err != nil {
 			return err
 		}
@@ -641,107 +644,6 @@ func applyResources(input cli.Input, fclient cmd.Client, specDir string, fr *Fis
 	applyStatus["MessageQueueTrigger"] = *ras
 
 	return pkgMeta, applyStatus, nil
-}
-
-// localArchiveFromSpec creates an archive on the local filesystem from the given spec,
-// and returns its path and checksum.
-func localArchiveFromSpec(ctx context.Context, specDir string, aus *spectypes.ArchiveUploadSpec) (*fv1.Archive, error) {
-	// get root dir
-	var rootDir string
-
-	if len(aus.RootDir) == 0 {
-		rootDir = filepath.Clean(specDir + "/..")
-	} else {
-		rootDir = aus.RootDir
-	}
-
-	// get a list of files from the include/exclude globs.
-	//
-	// XXX if there are lots of globs it's probably more efficient
-	// to do a filepath.Walk and call path.Match on each path...
-	files := make([]string, 0)
-
-	// checking if file is a zip
-	if match, _ := utils.IsZip(ctx, aus.IncludeGlobs[0]); match && len(aus.IncludeGlobs) == 1 {
-		files = append(files, aus.IncludeGlobs[0])
-	} else {
-		for _, relativeGlob := range aus.IncludeGlobs {
-			absGlob := filepath.Join(rootDir, relativeGlob)
-			console.Verbose(2, "try to find globs in path '%v'", absGlob)
-			fs, err := utils.FindAllGlobs(absGlob)
-			if err != nil {
-				return nil, fmt.Errorf("invalid glob in archive %v: %v: %w", aus.Name, relativeGlob, err)
-			}
-			files = append(files, fs...)
-		}
-	}
-
-	if len(files) == 0 {
-		return nil, fmt.Errorf("archive '%v' is empty", aus.Name)
-	}
-
-	// if it's just one file, use its path directly
-	var archiveFileName string
-	var isSingleFile bool
-
-	if len(files) == 1 {
-		// check whether a path destination is file or directory
-		f, err := os.Stat(files[0])
-		if err != nil {
-			return nil, err
-		}
-		if !f.IsDir() {
-			isSingleFile = true
-			archiveFileName = files[0]
-		}
-	}
-
-	if len(files) > 1 || !isSingleFile {
-		// Generate archive name with .zip extension and pack all files under it.
-		archiveFile, err := os.CreateTemp("", fmt.Sprintf("fission-archive-%v-*.zip", aus.Name))
-		if err != nil {
-			return nil, err
-		}
-		archiveFileName = archiveFile.Name()
-
-		_, err = utils.MakeZipArchiveWithGlobs(ctx, archiveFileName, files...)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	size, err := utils.FileSize(archiveFileName)
-	if err != nil {
-		return nil, err
-	}
-
-	// figure out if we're making a literal or a URL-based archive
-	if size < fv1.ArchiveLiteralSizeLimit {
-		contents, err := pkgutil.GetContents(archiveFileName)
-		if err != nil {
-			return nil, err
-		}
-		return &fv1.Archive{
-			Type:    fv1.ArchiveTypeLiteral,
-			Literal: contents,
-		}, nil
-	} else {
-		// checksum
-		csum, err := utils.GetFileChecksum(archiveFileName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to calculate archive checksum for %v (%v): %v", aus.Name, archiveFileName, err)
-		}
-
-		// archive object
-		return &fv1.Archive{
-			Type: fv1.ArchiveTypeUrl,
-			// we should be actually be adding a "file://" prefix, but this archive is only an
-			// intermediate step, so just the path works fine.
-			URL:      archiveFileName,
-			Checksum: *csum,
-		}, nil
-
-	}
 }
 
 func waitForPackageBuild(ctx context.Context, fclient cmd.Client, pkg *fv1.Package) (*fv1.Package, error) {
