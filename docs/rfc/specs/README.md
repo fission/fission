@@ -55,6 +55,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
 | `prunescope.tla` | Archive references across tenant namespaces | Storage service |
 | `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
+| `coldowner.tla` | Function identity after pool specialization | Executor |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
@@ -453,6 +454,14 @@ The scan must exclude sibling directories, folder markers and unrelated keys.
 A failed or cancelled scan must leave every object intact.
 The model assumes the configured prefix is reserved for Fission archive names.
 It does not model rollback of a delete already accepted by S3.
+
+## Cold start ownership
+
+`coldowner` checks a router snapshot that waits for a pod to load.
+An update, deletion, replacement or version retirement can occur during that wait.
+A successful load must still match the Function UID and generation at validation.
+A retained version can use its own generation after the live Function changes.
+The model ends at validation and excludes changes between separate API reads or after the check.
 
 ## Build log retention
 
@@ -1083,6 +1092,10 @@ are **expected to fail** — each documents why a guard exists:
 - `s3scan-validatekey.cfg` treats other objects as archives and violates `ArchiveOnly`.
 - `s3scan-requirecomplete.cfg` uses a partial result after an error and violates `Complete`.
 - `s3scan-cancelio.cfg` leaves a scan running after cancellation and violates `Stop`.
+- `coldowner-recheck.cfg` accepts a stale load and violates `Generation`.
+- `coldowner-matchuid.cfg` accepts a replacement Function and violates `Owner`.
+- `coldowner-checkversion.cfg` accepts a retired version and violates `Snapshot`.
+- `coldowner-permitpinned.cfg` rejects a retained snapshot and violates `Available`.
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.

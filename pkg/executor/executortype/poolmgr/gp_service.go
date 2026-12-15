@@ -25,6 +25,7 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/metrics"
 	executorUtil "github.com/fission/fission/pkg/executor/util"
+	"github.com/fission/fission/pkg/generated/clientset/versioned"
 	"github.com/fission/fission/pkg/svcinfo"
 	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/loggerfactory"
@@ -306,8 +307,8 @@ func (gpm *GenericPoolManager) versionServiceLock(namespace, version string) *sy
 // Check the API directly: a request delayed until after the cleanup sweep
 // can still hold an informer snapshot from before the delete. A pinned
 // version has its own generation, independent of the live Function.
-func (gpm *GenericPoolManager) serviceOwnerCurrent(ctx context.Context, fn *fv1.Function) (bool, error) {
-	core := gpm.fissionClient.CoreV1()
+func functionOwnerCurrent(ctx context.Context, client versioned.Interface, fn *fv1.Function) (bool, error) {
+	core := client.CoreV1()
 	live, err := core.Functions(fn.Namespace).Get(ctx, fn.Name, metav1.GetOptions{})
 	if kerrors.IsNotFound(err) {
 		return false, nil
@@ -348,7 +349,7 @@ func (gpm *GenericPoolManager) publishFunctionService(ctx context.Context, fn *f
 	if current, _ := gpm.fnSvcEnsured.Load(key); current != attempt {
 		return nil
 	}
-	ok, err := gpm.serviceOwnerCurrent(ctx, fn)
+	ok, err := functionOwnerCurrent(ctx, gpm.fissionClient, fn)
 	if err != nil {
 		return err
 	}
