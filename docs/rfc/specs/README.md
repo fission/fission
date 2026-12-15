@@ -44,6 +44,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `deployrefresh.tla` | Configuration rollout target and concurrent edits | Container and newdeploy executors |
 | `configwatch.tla` | Secret and ConfigMap changes during leader election | Executor |
 | `refreshretry.tla` | Partial failures during a configuration refresh | Executor |
+| `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
@@ -347,6 +348,14 @@ A retry must finish failed work without recycling successful targets again.
 A newer revision during backoff must reach both targets.
 The model assumes one leader, stable target identities and a successful retry.
 It excludes crashes, duplicate queue deliveries after completion and partial work inside one executor call.
+
+## Streaming cold starts
+
+`streamstart` models a three-tick cold start and a two-tick classic function timeout.
+Canceling specialization discards its progress, so a second attempt with the same deadline also fails.
+A streaming request can wait for the pod while the stream watchdog and caller still bound the wait.
+Idle expiry, maximum duration and disconnect each occur at tick one in separate scenarios.
+The model stops at address resolution and assumes the executor can finish within its own specialization limit.
 
 ## Configuration refresh across environments
 
@@ -963,6 +972,9 @@ are **expected to fail** — each documents why a guard exists:
 - `refreshretry-retryfailure.cfg` drops failed work and violates `Fresh`.
 - `refreshretry-remembersuccess.cfg` repeats a successful refresh and violates `Once`.
 - `refreshretry-checkrevision.cfg` skips a newer revision and violates `Fresh`.
+- `streamstart-splittimeout.cfg` applies the classic timeout to both streaming attempts and violates `StreamProgress`.
+- `streamstart-honorparent.cfg` ignores stream cancellation and violates `ParentBound`.
+- `streamstart-boundclassic.cfg` drops the classic deadline and violates `ClassicBound`.
 - `poolrotate-matchenvironment.cfg` leaves a pinned pod on the old configuration and violates `Fresh`.
 - `poolrotate-matchuid.cfg` recycles a different Function with the same name and violates `Isolated`.
 - `poolrotate-checkpoduid.cfg` deletes a replacement pod and violates `Preserved`.
