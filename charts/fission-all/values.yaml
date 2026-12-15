@@ -226,6 +226,8 @@ executor:
   ## over on failure (faster failover + zero-downtime rolling upgrades).
   ##
   replicas: 1
+  ## Allow more time for the health check on CPU-constrained nodes.
+  livenessTimeoutSeconds: 1
   ## leaderElection enables Lease-based leader election for the executor.
   ## Leave disabled (default) for single-replica installs — behaviour is then
   ## identical to before. Set enabled: true together with replicas > 1 for HA.

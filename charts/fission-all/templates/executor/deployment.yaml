@@ -168,6 +168,7 @@ spec:
           httpGet:
             path: "/healthz"
             port: 8888
+          timeoutSeconds: {{ .Values.executor.livenessTimeoutSeconds }}
           initialDelaySeconds: 35
           periodSeconds: 5
         {{- if or .Values.runtimePodSpec.enabled .Values.coverage.enabled }}
