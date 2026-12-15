@@ -785,27 +785,35 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 				// before stamping so a failed lookup leaves them reclaimable.
 				retain := 0
 				fnGen, parseErr := strconv.ParseInt(pod.Labels[fv1.FUNCTION_GENERATION], 10, 64)
+				var fn fv1.Function
 				if parseErr != nil || fnGen <= 0 {
-					fn, gerr := gpm.fissionClient.CoreV1().Functions(fnNS).Get(ctx, fnName, metav1.GetOptions{})
-					if gerr != nil {
-						gpm.logger.Error(gerr, "failed to adopt pod for function: no usable function-generation label and live Function lookup failed",
-							"pod", pod.Name, "function", fnName, "ns", fnNS)
+					live, err := gpm.fissionClient.CoreV1().Functions(fnNS).Get(ctx, fnName, metav1.GetOptions{})
+					if err != nil || string(live.UID) != fnUID {
+						gpm.logger.Info("cannot verify legacy pod owner", "pod", pod.Name, "function", fnName, "namespace", fnNS, "error", err)
 						return
 					}
-					if string(fn.UID) != fnUID {
-						gpm.logger.Info("failed to adopt pod for function: pod's function UID does not match the live Function (name reused)",
-							"pod", pod.Name, "podFunctionUID", fnUID, "liveFunctionUID", string(fn.UID))
-						return
-					}
+					fn = *live
 					fnGen = fn.Generation
-					retain = fn.GetRetainPods()
 				} else if gpm.crClient != nil {
-					// Read retention from the synced informer without a live
-					// API call per pod. A newer spec cannot set an old floor.
-					var fn fv1.Function
 					key := client.ObjectKey{Namespace: fnNS, Name: fnName}
-					if err := gpm.crClient.Get(ctx, key, &fn); err == nil && string(fn.UID) == fnUID && fn.Generation == fnGen {
-						retain = fn.GetRetainPods()
+					if err := gpm.crClient.Get(ctx, key, &fn); err != nil || string(fn.UID) != fnUID {
+						gpm.logger.Info("cannot verify pod owner", "pod", pod.Name, "function", fnName, "namespace", fnNS, "error", err)
+						return
+					}
+				}
+				if fn.Generation == fnGen {
+					retain = fn.GetRetainPods()
+				}
+				if gpm.crClient != nil {
+					spec, err := gpm.adoptionSpec(ctx, &fn, fnGen)
+					if err != nil {
+						gpm.logger.V(1).Info("cannot verify pod generation", "pod", pod.Name, "reason", err.Error())
+						return
+					}
+					revision, err := configRevision(ctx, gpm.crClient, fnNS, spec)
+					if err != nil || revision != pod.Annotations[configRevisionAnnotation] {
+						gpm.logger.Info("skipping pod with changed or unverified configuration", "pod", pod.Name, "namespace", pod.Namespace)
+						return
 					}
 				}
 

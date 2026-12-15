@@ -43,6 +43,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `snapshotrefs.tla` | Configuration references unique to a snapshot | Executor |
 | `deployrefresh.tla` | Configuration rollout target and concurrent edits | Container and newdeploy executors |
 | `configwatch.tla` | Secret and ConfigMap changes during leader election | Executor |
+| `configadopt.tla` | Offline configuration changes during pool adoption | Executor |
 | `refreshretry.tla` | Partial failures during a configuration refresh | Executor |
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
@@ -341,6 +342,20 @@ Only the leader processes the queue and reads the latest revision.
 Deletion clears a pending key without recycling pods while the object is absent.
 An addition after the initial list must reach the leader even if the previous object was deleted.
 The model excludes changes before the initial list and reconciliation errors.
+
+## Configuration checks during pool adoption
+
+`configadopt` models one specialized pod and up to two changes to a referenced object.
+A change can occur between loading and publishing the pod or during an executor outage.
+The old generation can remain pinned when the live Function drops the reference.
+Adoption must reject a stale or unverified pod and keep a verified, unchanged pod warm.
+
+The executor records a digest of object kinds, names, UIDs and resource versions before specialization.
+It publishes the digest with the address on exclusive pods.
+The new executor checks the matching generation against its synchronized cache.
+A legacy pod with references and no digest requires a fresh cold start.
+The model assumes a consistent read at load time and at adoption.
+It does not model cache lag, concurrent cleanup, or requests routed before cleanup finishes.
 
 ## Partial configuration refresh
 
@@ -972,6 +987,10 @@ are **expected to fail** — each documents why a guard exists:
 - `configwatch-leaderonly.cfg` lets a standby refresh pods and violates `SingleWriter`.
 - `configwatch-watchadds.cfg` drops a replacement after deletion and violates `NoLostChange`.
 - `configwatch-ignoreinitial.cfg` queues the initial list and violates `NoStartupRoll`.
+- `configadopt-capturebefore.cfg` records a later revision during publication and violates `Fresh`.
+- `configadopt-comparerevision.cfg` adopts a stale pod and violates `Fresh`.
+- `configadopt-selectsnapshot.cfg` checks the wrong generation and violates `KeepWarm`.
+- `configadopt-rejectunknown.cfg` trusts a missing stamp and violates `Verified`.
 - `refreshretry-retryfailure.cfg` drops failed work and violates `Fresh`.
 - `refreshretry-remembersuccess.cfg` repeats a successful refresh and violates `Once`.
 - `refreshretry-checkrevision.cfg` skips a newer revision and violates `Fresh`.

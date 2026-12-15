@@ -113,7 +113,7 @@ func TestPublishPod(t *testing.T) {
 						return true, nil, assert.AnError
 					})
 				}
-				err := gp.publishPod(t.Context(), ref, "10.0.0.1:8888", "42", phase != "shared")
+				err := gp.publishPod(t.Context(), ref, "10.0.0.1:8888", "42", "digest", phase != "shared")
 				got, getErr := kc.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
 				require.NoError(t, getErr)
 				if phase == "drained" || phase == "replacement" || phase == "drain during retry" {
@@ -126,6 +126,9 @@ func TestPublishPod(t *testing.T) {
 				assert.Equal(t, fv1.SERVED_VALUE, got.Labels[fv1.SERVED_LABEL])
 				assert.Equal(t, "10.0.0.1:8888", got.Annotations[fv1.ANNOTATION_SVC_HOST])
 				assert.Equal(t, "42", got.Annotations[fv1.FUNCTION_RESOURCE_VERSION])
+				if phase != "shared" {
+					assert.Equal(t, "digest", got.Annotations[configRevisionAnnotation])
+				}
 				assert.NotContains(t, got.Annotations, fv1.SERVE_PENDING_ANNOTATION)
 				assert.Equal(t, pod.Annotations["unrelated"], got.Annotations["unrelated"])
 			})

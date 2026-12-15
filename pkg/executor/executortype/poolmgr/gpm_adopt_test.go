@@ -24,6 +24,7 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/fscache"
+	"github.com/fission/fission/pkg/executor/reaper"
 	fissionfake "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 	"github.com/fission/fission/pkg/utils"
 )
@@ -413,4 +414,99 @@ func TestAdoptPodReplacement(t *testing.T) {
 	idle, err := gpm.fsCache.ListOldForPool(-1, nil)
 	require.NoError(t, err)
 	require.Empty(t, idle)
+}
+
+func TestAdoptConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		pinned bool
+		keep   bool
+	}{
+		{"unchanged", false, true}, {"pinned unchanged", true, true}, {"rotated", false, false}, {"pinned rotated", true, false},
+		{"legacy", false, false}, {"replacement", false, false}, {"deleted", false, false}, {"foreign snapshot", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pod := specializedAdoptPod("warm", "default", "owner", "3")
+			pod.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] = "previous"
+			fn := liveFn("owner", 3)
+			fn.Spec.Secrets = []fv1.SecretReference{{Namespace: fn.Namespace, Name: "settings"}}
+			cache := crfake.NewClientBuilder().WithScheme(scheme())
+			secret := &apiv1.Secret{Name: "settings", Namespace: fn.Namespace, UID: "original", ResourceVersion: "rv-a"}
+			old := crfake.NewClientBuilder().WithScheme(scheme()).WithObjects(secret.DeepCopy()).Build()
+			revision, err := configRevision(t.Context(), old, fn.Namespace, &fn.Spec)
+			require.NoError(t, err)
+			require.NotEmpty(t, revision)
+			pod.Annotations[configRevisionAnnotation] = revision
+			switch tc.name {
+			case "rotated", "pinned rotated":
+				secret.ResourceVersion = "rv-b"
+			case "legacy":
+				delete(pod.Annotations, configRevisionAnnotation)
+			case "replacement":
+				secret.UID = "new"
+			}
+			if tc.name != "deleted" {
+				cache.WithObjects(secret)
+			}
+			if tc.pinned {
+				v := &fv1.FunctionVersion{Name: "fn1-v1", Namespace: fn.Namespace, Labels: map[string]string{fv1.VersionFunctionUIDLabel: string(fn.UID)}}
+				v.Spec.FunctionName, v.Spec.FunctionUID, v.Spec.FunctionGeneration = fn.Name, fn.UID, fn.Generation
+				v.Spec.Snapshot = fn.Spec
+				if tc.name == "foreign snapshot" {
+					v.Spec.FunctionUID = "other"
+				}
+				fn.Spec.Secrets = nil
+				fn.Generation++
+				cache.WithObjects(v)
+			}
+
+			gpm := &GenericPoolManager{logger: logr.Discard(), kubernetesClient: k8sfake.NewSimpleClientset(pod),
+				crClient: cache.WithObjects(fn).Build(), nsResolver: utils.DefaultNSResolver(),
+				instanceID: "new", fsCache: fscache.MakeFunctionServiceCache(logr.Discard())}
+			var wg sync.WaitGroup
+			gpm.adoptSpecializedPods(t.Context(), &wg, map[string]fv1.Environment{"default/env1": {Name: "env1", Namespace: "default"}})
+			wg.Wait()
+			_, cached := gpm.fsCache.PodToFsvc.Load(pod.Name)
+			assert.Equal(t, tc.keep, cached)
+			require.NoError(t, reaper.CleanupPods(t.Context(), gpm.logger, gpm.kubernetesClient, gpm.instanceID, metav1.ListOptions{}))
+			after, err := gpm.kubernetesClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+			if tc.keep {
+				require.NoError(t, err)
+				assert.Equal(t, "new", after.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
+			} else {
+				assert.True(t, apierrors.IsNotFound(err))
+			}
+		})
+	}
+}
+
+func TestConfigRevision(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	secret := &apiv1.Secret{Namespace: "default", Name: "settings", ResourceVersion: "a"}
+	config := &apiv1.ConfigMap{Namespace: "default", Name: "settings", ResourceVersion: "b"}
+	cache := crfake.NewClientBuilder().WithScheme(scheme()).WithObjects(secret, config).Build()
+	spec := fv1.FunctionSpec{
+		EnvFrom: []apiv1.EnvFromSource{{SecretRef: &apiv1.SecretEnvSource{Name: "settings"}}},
+		Env:     []apiv1.EnvVar{{ValueFrom: &apiv1.EnvVarSource{ConfigMapKeyRef: &apiv1.ConfigMapKeySelector{Name: "settings"}}}},
+	}
+	marker := func() string {
+		revision, err := configRevision(ctx, cache, "default", &spec)
+		require.NoError(t, err)
+		return revision
+	}
+	before := marker()
+	assert.Len(t, before, 64)
+	spec.Secrets = []fv1.SecretReference{{Name: "settings", Namespace: "default"}}
+	spec.ConfigMaps = []fv1.ConfigMapReference{{Name: "settings", Namespace: "default"}}
+	assert.Equal(t, before, marker())
+	spec.Env = nil
+	spec.EnvFrom = nil
+	assert.Equal(t, before, marker())
+	spec.ConfigMaps = nil
+	assert.NotEqual(t, before, marker())
+	spec.Secrets = nil
+	assert.Empty(t, marker())
 }

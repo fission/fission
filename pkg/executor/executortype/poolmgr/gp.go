@@ -262,6 +262,13 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 	// against an in-flight source-archive build manifests as
 	// "no such host" DNS errors. Decoupling that name from RV is
 	// follow-up work.
+	revision, revisionErr := configRevision(ctx, gp.crClient, fn.Namespace, &fn.Spec)
+	if revisionErr != nil {
+		// A failed cache read must not prevent a direct fetch. Mark the pod
+		// unverifiable so a subsequent executor cannot adopt it.
+		revision = "unknown"
+		logger.Error(revisionErr, "cannot record configuration revision", "pod", pod.Name)
+	}
 	err = gp.specializePod(ctx, pod, fn)
 	if err != nil {
 		gp.scheduleDeletePod(ctx, pod.Name, pod.UID)
@@ -353,7 +360,7 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 	// (1) Publish the address for adoption and admit the specialized pod
 	// into EndpointSlices. The first request uses the RPC response directly.
 	gp.runDetached(ctx, "patch svc-host/served label on pod "+ref.Name, func(dctx context.Context) {
-		if err := gp.publishPod(dctx, ref, svcHost, fnRV, exclusive); err != nil {
+		if err := gp.publishPod(dctx, ref, svcHost, fnRV, revision, exclusive); err != nil {
 			gp.logger.Error(err, "error publishing pod", "pod", ref.Name, "ns", ref.Namespace)
 		}
 	})
@@ -379,7 +386,7 @@ func podRuntimeAddress(ip string) string {
 // must still have the pending annotation. The API checks and removes it
 // atomically, so even a retry after a lost response cannot reverse a drain.
 // Unrelated updates (including kubelet status) leave these checks intact.
-func (gp *GenericPool) publishPod(ctx context.Context, ref apiv1.ObjectReference, svcHost, fnRV string, exclusive bool) error {
+func (gp *GenericPool) publishPod(ctx context.Context, ref apiv1.ObjectReference, svcHost, fnRV, revision string, exclusive bool) error {
 	var patch []byte
 	var err error
 	kind := k8sTypes.JSONPatchType
@@ -392,6 +399,7 @@ func (gp *GenericPool) publishPod(ctx context.Context, ref apiv1.ObjectReference
 			{"op": "remove", "path": pending},
 			{"op": "add", "path": "/metadata/annotations/" + fv1.ANNOTATION_SVC_HOST, "value": svcHost},
 			{"op": "add", "path": "/metadata/annotations/" + fv1.FUNCTION_RESOURCE_VERSION, "value": fnRV},
+			{"op": "add", "path": "/metadata/annotations/" + strings.ReplaceAll(configRevisionAnnotation, "/", "~1"), "value": revision},
 			{"op": "add", "path": served, "value": fv1.SERVED_VALUE},
 		})
 	} else {
