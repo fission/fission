@@ -665,10 +665,13 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("%s: %v", err, req.Filename), http.StatusBadRequest)
 		return
 	}
-	dstFilepath, err := utils.RootJoin(fetcher.sharedVolumePath, req.Filename+".zip")
+	if srcFilepath == filepath.Clean(fetcher.sharedVolumePath) {
+		http.Error(w, "missing artifact name", http.StatusBadRequest)
+		return
+	}
+	original, err := utils.RootStat(fetcher.sharedVolumePath, srcFilepath)
 	if err != nil {
-		logger.Error(err, "error sanitizing file path")
-		http.Error(w, fmt.Sprintf("%s: %v", err, req.Filename), http.StatusBadRequest)
+		http.Error(w, fmt.Sprintf("error locating artifact: %v", err), http.StatusInternalServerError)
 		return
 	}
 
@@ -678,10 +681,10 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 	// storage outage) from the user's build log.
 	uploadSucceeded := false
 	defer func() {
-		if !uploadSucceeded {
+		if !uploadSucceeded || filepath.Clean(fetcher.sharedVolumePath) != "/packages" {
 			return
 		}
-		errC := utils.DeleteOldPackages(srcFilepath, "DEPLOY_PKG")
+		errC := removeUploadedArtifact(fetcher.sharedVolumePath, srcFilepath, original)
 		if errC != nil {
 			m := "error deleting deploy package after upload"
 			logger.Error(errC, m)
@@ -714,7 +717,11 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 		ociPushErr = pushErr
 	}
 
+	// KeepArchive artifacts are already ready to upload. Leave their paths
+	// intact for retries. A generated zip belongs only to this attempt.
+	dstFilepath := srcFilepath
 	if req.ArchivePackage {
+		dstFilepath = filepath.Join(fetcher.sharedVolumePath, uuid.NewString()+".zip")
 		err = utils.ArchiveInRoot(ctx, fetcher.sharedVolumePath, srcFilepath, dstFilepath)
 		if err != nil {
 			e := "error archiving zip file"
@@ -722,14 +729,11 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("%s: %v", e, err), http.StatusInternalServerError)
 			return
 		}
-	} else {
-		err = utils.RootRename(fetcher.sharedVolumePath, srcFilepath, dstFilepath)
-		if err != nil {
-			e := "error renaming the archive"
-			logger.Error(err, e, "source", srcFilepath, "destination", dstFilepath)
-			http.Error(w, fmt.Sprintf("%s: %v", e, err), http.StatusInternalServerError)
-			return
-		}
+		defer func() {
+			if err := utils.RootRemove(fetcher.sharedVolumePath, dstFilepath); err != nil {
+				logger.Error(err, "error removing temporary upload archive")
+			}
+		}()
 	}
 
 	logger.Info("starting upload...")
@@ -754,7 +758,7 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("%s: %v", e, err), http.StatusInternalServerError)
 		return
 	}
-	fileID, err := ssClient.UploadReader(ctx, dstFilepath, uploadFile, uploadInfo.Size(), nil)
+	fileID, sum, err := storageSvcClient.UploadWithChecksum(ctx, ssClient, dstFilepath, uploadFile, uploadInfo.Size())
 	uploadFile.Close()
 	if err != nil {
 		e := "error uploading zip file"
@@ -763,17 +767,9 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sum, err := utils.RootFileChecksum(fetcher.sharedVolumePath, dstFilepath)
-	if err != nil {
-		e := "error calculating checksum of zip file"
-		logger.Error(err, e, "file", dstFilepath)
-		http.Error(w, fmt.Sprintf("%s: %v", e, err), http.StatusInternalServerError)
-		return
-	}
-
 	resp := &ArchiveUploadResponse{
 		ArchiveDownloadUrl: ssClient.GetUrl(fileID),
-		Checksum:           *sum,
+		Checksum:           sum,
 	}
 	if ociPushErr != nil {
 		resp.OCIPushError = ociPushErr.Error()
@@ -781,6 +777,31 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 	uploadSucceeded = true
 	logger.Info("completed upload request")
 	writeUploadResponse(logger, w, resp)
+}
+
+// Only remove the source selected for this upload. A sibling named
+// <artifact>.zip may belong to a separate build.
+func removeUploadedArtifact(base, path string, original os.FileInfo) error {
+	name, err := filepath.Rel(base, path)
+	if err != nil {
+		return err
+	}
+	if name == "." || !filepath.IsLocal(name) {
+		return errors.New("invalid deployment artifact path")
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	current, err := root.Stat(name)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(original, current) || original.Size() != current.Size() || !original.ModTime().Equal(current.ModTime()) {
+		return errors.New("deployment artifact changed during upload")
+	}
+	return root.RemoveAll(name)
 }
 
 // writeUploadResponse marshals and writes an upload response.

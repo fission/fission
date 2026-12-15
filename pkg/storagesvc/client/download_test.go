@@ -107,3 +107,15 @@ func TestS3ArchiveURL(t *testing.T) {
 		assert.NotContains(t, raw, "+")
 	}
 }
+
+func TestUploadReaderSizeChanged(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("size mismatch reached storage")
+	}))
+	defer server.Close()
+	for _, size := range []int64{2, 4} {
+		_, err := MakeClient(server.URL, nil).UploadReader(t.Context(), "file", strings.NewReader("abc"), size, nil)
+		require.ErrorContains(t, err, "archive size changed")
+	}
+}

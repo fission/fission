@@ -52,6 +52,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
 | `archiveput.tla` | Atomic local archive publication | Storage service and package CLI |
+| `uploadretry.tla` | Upload retries and checksum identity | Fetcher and package CLI |
 | `archivedownload.tla` | Download integrity and competing writers | Storage service and client |
 | `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
 | `prunescope.tla` | Archive references across tenant namespaces | Storage service |
@@ -438,6 +439,14 @@ Until publication, readers must see the previous state and temporary files must 
 Failures must remove the temporary file without replacing the destination.
 The model assumes same-directory atomic rename and successful cleanup.
 It excludes process crashes, power loss and S3 uploads.
+
+## Upload retries
+
+`uploadretry` models two attempts to send a build artifact to storage.
+An unsuccessful attempt must leave the source available and must preserve a sibling archive.
+The recorded digest must describe the bytes sent even if the source changes during acknowledgement.
+The model treats distinct contents as distinct digests.
+It excludes server-side deduplication and a lost reply after a successful upload.
 
 ## Archive downloads
 
@@ -1101,6 +1110,10 @@ are **expected to fail** — each documents why a guard exists:
 - `archiveput-checkdigest.cfg` publishes a file with a mismatched checksum and violates `Complete`.
 - `archiveput-checkclose.cfg` ignores a close error and violates `Complete`.
 - `archiveput-cleanfailure.cfg` leaks a temporary file after an error and violates `Clean`.
+- `uploadretry-keepsource.cfg` moves the only source before acknowledgement and violates `Retryable`.
+- `uploadretry-hashstream.cfg` hashes a later revision of the source and violates `Consistent`.
+- `uploadretry-ownstaging.cfg` overwrites the sibling archive and violates `Isolated`.
+- `uploadretry-checkid.cfg` accepts an empty response ID and violates `Identified`.
 - `archivedownload-abortstream.cfg` accepts a truncated HTTP response and violates `Intact`.
 - `archivedownload-checkclose.cfg` publishes after a failed file close and violates `Closed`.
 - `archivedownload-noreplace.cfg` overwrites a competing writer and violates `Preserved`.

@@ -7,6 +7,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -247,6 +249,17 @@ func (c *client) Upload(ctx context.Context, filePath string, metadata *map[stri
 	return c.UploadReader(ctx, filePath, f, fi.Size(), metadata)
 }
 
+// UploadWithChecksum hashes the exact bytes consumed by UploadReader.
+// Reopening a path after the response could hash a replacement file.
+func UploadWithChecksum(ctx context.Context, c ClientInterface, name string, r io.Reader, size int64) (string, fv1.Checksum, error) {
+	h := sha256.New()
+	id, err := c.UploadReader(ctx, name, io.TeeReader(r, h), size, nil)
+	if err != nil {
+		return "", fv1.Checksum{}, err
+	}
+	return id, fv1.Checksum{Type: fv1.ChecksumTypeSHA256, Sum: hex.EncodeToString(h.Sum(nil))}, nil
+}
+
 // UploadReader sends the contents of r (of length fileSize, named fileName in
 // the multipart form) to the storage service and returns the file ID. It is the
 // reader-based form of Upload: a caller that has already opened the file — for
@@ -260,13 +273,19 @@ func (c *client) UploadReader(ctx context.Context, fileName string, r io.Reader,
 		return "", err
 	}
 
-	_, err = transfer.Copy(ctx, fileWriter, r)
+	n, err := transfer.Copy(ctx, fileWriter, r)
 	if err != nil {
 		return "", err
 	}
 
+	if n != fileSize {
+		return "", fmt.Errorf("archive size changed: read %d bytes, expected %d", n, fileSize)
+	}
+
 	contentType := bodyWriter.FormDataContentType()
-	bodyWriter.Close()
+	if err := bodyWriter.Close(); err != nil {
+		return "", err
+	}
 
 	req, err := http.NewRequest(http.MethodPost, c.url+"/archive", buf)
 	if err != nil {
@@ -297,6 +316,9 @@ func (c *client) UploadReader(ctx context.Context, fileName string, r io.Reader,
 		return "", err
 	}
 
+	if ur.ID == "" {
+		return "", errors.New("storage response missing archive ID")
+	}
 	return ur.ID, nil
 }
 

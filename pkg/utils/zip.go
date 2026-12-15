@@ -6,6 +6,7 @@ package utils
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -120,8 +121,7 @@ func ArchiveInRoot(ctx context.Context, base, src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create archive file: %w", err)
 	}
-	err = writeZipArchive(ctx, out, src)
-	out.Close()
+	err = errors.Join(writeZipArchive(ctx, out, src), out.Close())
 	if err != nil {
 		// Don't leave a partial/empty archive behind on failure, mirroring
 		// MakeZipArchiveWithGlobs. dst is request-derived, so remove it through

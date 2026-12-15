@@ -31,16 +31,24 @@ import (
 func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespace string) (*fv1.Archive, error) {
 	var archive fv1.Archive
 
-	size, err := utils.FileSize(fileName)
+	file, err := os.Open(fileName)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
 
-	if size < fv1.ArchiveLiteralSizeLimit {
+	if info.Size() < fv1.ArchiveLiteralSizeLimit {
 		archive.Type = fv1.ArchiveTypeLiteral
-		archive.Literal, err = GetContents(fileName)
+		archive.Literal, err = io.ReadAll(io.LimitReader(file, fv1.ArchiveLiteralSizeLimit))
 		if err != nil {
 			return nil, err
+		}
+		if int64(len(archive.Literal)) != info.Size() {
+			return nil, errors.New("archive size changed while reading")
 		}
 	} else {
 		storagesvcURL, err := util.GetStorageURL(ctx, client)
@@ -58,7 +66,7 @@ func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespa
 		// master-derived/unscoped for an empty namespace.
 		storageClient := storageSvcClient.MakeClientNS(storagesvcURL.String(), hmacSecret, namespace)
 		// TODO add a progress bar
-		id, err := storageClient.Upload(ctx, fileName, nil)
+		id, sum, err := storageSvcClient.UploadWithChecksum(ctx, storageClient, fileName, file, info.Size())
 		if err != nil {
 			return nil, fmt.Errorf("error uploading to fission storage service: %w", err)
 		}
@@ -71,12 +79,7 @@ func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespa
 		archive.Type = fv1.ArchiveTypeUrl
 		archive.URL = archiveURL
 
-		csum, err := utils.GetFileChecksum(fileName)
-		if err != nil {
-			return nil, fmt.Errorf("calculate checksum for file %v: %w", fileName, err)
-		}
-
-		archive.Checksum = *csum
+		archive.Checksum = sum
 	}
 
 	return &archive, nil
@@ -112,11 +115,15 @@ func getArchiveURL(ctx context.Context, client cmd.Client, archiveID string, ser
 		return ssClient.GetUrl(archiveID), nil
 	case "s3":
 		storageBucket := resp.Header.Get("X-FISSION-BUCKET")
+		if storageBucket == "" {
+			return "", errors.New("storage response missing S3 bucket")
+		}
 		s3url := storageSvcClient.S3ArchiveURL(storageBucket, archiveID)
 		return s3url, nil
 	}
-	return "", nil
+	return "", fmt.Errorf("unknown storage type %q", storageType)
 }
+
 func GetContents(filePath string) ([]byte, error) {
 	code, err := os.ReadFile(filePath)
 	if err != nil {
