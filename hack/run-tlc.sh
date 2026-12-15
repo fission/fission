@@ -237,6 +237,7 @@ for pair in \
   "archiveput-stage:Atomic" \
   "archiveput-hidestaging:Private" \
   "archiveput-checksize:Complete" \
+  "archiveput-checkcancel:Complete" \
   "archiveput-checkclose:Complete" \
   "archiveput-cleanfailure:Clean" \
   "archivedownload-abortstream:Intact" \

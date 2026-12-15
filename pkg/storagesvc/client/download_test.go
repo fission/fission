@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -81,4 +82,14 @@ func TestDownloadPublication(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCancelledUploadReader(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r := strings.NewReader("payload")
+	_, err := MakeClient("http://storage.test", nil).UploadReader(ctx, "file", r, 7, nil)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 7, r.Len())
 }

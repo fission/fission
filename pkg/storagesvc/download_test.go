@@ -5,6 +5,7 @@
 package storagesvc
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -23,7 +24,7 @@ type interruptedStore struct {
 type brokenReader struct{}
 
 func (brokenReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
-func (s interruptedStore) open(string) (io.ReadCloser, error) {
+func (s interruptedStore) open(context.Context, string) (io.ReadCloser, error) {
 	return io.NopCloser(io.MultiReader(strings.NewReader(s.prefix), brokenReader{})), nil
 }
 

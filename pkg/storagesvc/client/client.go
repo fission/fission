@@ -28,6 +28,7 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	hmacauth "github.com/fission/fission/pkg/auth/hmac"
 	"github.com/fission/fission/pkg/storagesvc"
+	"github.com/fission/fission/pkg/storagesvc/internal/transfer"
 	"github.com/fission/fission/pkg/utils/httpx"
 )
 
@@ -259,7 +260,7 @@ func (c *client) UploadReader(ctx context.Context, fileName string, r io.Reader,
 		return "", err
 	}
 
-	_, err = io.Copy(fileWriter, r)
+	_, err = transfer.Copy(ctx, fileWriter, r)
 	if err != nil {
 		return "", err
 	}

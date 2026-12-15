@@ -174,7 +174,7 @@ func (ss *StorageService) uploadHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	id, err := ss.storageClient.putFile(file, fileSize, authNS)
+	id, err := ss.storageClient.putFile(r.Context(), file, fileSize, authNS)
 	if err != nil {
 		logger.Error(err, "error saving uploaded file", "filename", handler.Filename)
 		http.Error(w, "Error saving uploaded file", http.StatusInternalServerError)
@@ -242,7 +242,7 @@ func (ss *StorageService) deleteHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	filesize, err := ss.storageClient.getFileSize(fileId)
+	filesize, err := ss.storageClient.getFileSize(r.Context(), fileId)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -278,7 +278,7 @@ func (ss *StorageService) downloadHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	// Get the file, open it, and stream it to the response.
-	written, err := ss.storageClient.copyFileToStream(fileId, w)
+	written, err := ss.storageClient.copyFileToStream(r.Context(), fileId, w)
 	if err != nil {
 		logger.Error(err, "error getting file from storage client", "file_id", fileId)
 		switch err {
@@ -313,7 +313,7 @@ func (ss *StorageService) infoHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = ss.storageClient.exists(fileID)
+	err = ss.storageClient.exists(r.Context(), fileID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return

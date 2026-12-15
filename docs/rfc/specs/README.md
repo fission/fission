@@ -429,7 +429,7 @@ It excludes failures while writing the HTTP response.
 
 ## Local archive publication
 
-`archiveput` models two writes, a size check, close and rename.
+`archiveput` models two writes, a size check, close, cancellation and rename.
 The destination may already contain a completed archive.
 Until publication, readers must see the previous state and temporary files must stay private.
 Failures must remove the temporary file without replacing the destination.
@@ -1088,6 +1088,7 @@ are **expected to fail** — each documents why a guard exists:
 - `archiveput-stage.cfg` exposes a partial archive and violates `Atomic`.
 - `archiveput-hidestaging.cfg` exposes an internal filename and violates `Private`.
 - `archiveput-checksize.cfg` publishes an incomplete upload and violates `Complete`.
+- `archiveput-checkcancel.cfg` publishes a cancelled upload and violates `Complete`.
 - `archiveput-checkclose.cfg` ignores a close error and violates `Complete`.
 - `archiveput-cleanfailure.cfg` leaks a temporary file after an error and violates `Clean`.
 - `archivedownload-abortstream.cfg` accepts a truncated HTTP response and violates `Intact`.
