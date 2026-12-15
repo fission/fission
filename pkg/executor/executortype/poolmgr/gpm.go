@@ -528,20 +528,21 @@ func refreshSparesPod(podLabels map[string]string, f *fv1.Function, retained fun
 // everything (cms Secret/ConfigMap refresh, nil).
 func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logger logr.Logger, f fv1.Function, retained func(uid k8sTypes.UID, gen int64) bool) error {
 
-	env, err := gpm.fissionClient.CoreV1().Environments(f.Namespace).Get(ctx, f.Spec.Environment.Name, metav1.GetOptions{})
-	if err != nil {
-		return err
+	// A pinned version may still use an earlier Environment. Scope by
+	// Function UID so a same-name replacement cannot inherit this refresh.
+	if f.UID == "" {
+		return fmt.Errorf("cannot refresh pods for function %s/%s without a UID", f.Namespace, f.Name)
+	}
+	funcLabels := labels.Set{
+		fv1.EXECUTOR_TYPE:      string(fv1.ExecutorTypePoolmgr),
+		"managed":              "false",
+		fv1.FUNCTION_NAME:      f.Name,
+		fv1.FUNCTION_UID:       string(f.UID),
+		fv1.FUNCTION_NAMESPACE: f.Namespace,
 	}
 
-	// Refresh is a pod lookup. It must not start a disabled pool, and
-	// editable Environment labels must not hide an older generation.
-	funcLabels := getSpecializedPodLabels(env)
-	funcLabels[fv1.FUNCTION_NAME] = f.Name
-	funcLabels[fv1.FUNCTION_UID] = string(f.UID)
-	funcLabels[fv1.FUNCTION_NAMESPACE] = f.Namespace
-
 	podList, err := gpm.kubernetesClient.CoreV1().Pods(gpm.nsResolver.GetFunctionNS(f.Namespace)).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.Set(funcLabels).AsSelector().String(),
+		LabelSelector: funcLabels.AsSelector().String(),
 	})
 
 	if err != nil {

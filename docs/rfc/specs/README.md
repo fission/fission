@@ -40,6 +40,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
 | `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
 | `pooldefault.tla` | Default executor selection | Executor |
+| `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
@@ -309,6 +310,14 @@ The first request can start cold.
 The second can use the local index after the first one completes.
 The model checks local admission, executor dispatch, release ownership and a configuration change.
 It assumes a healthy executor, successful specialization and an enabled endpoint index.
+
+## Configuration refresh across environments
+
+`poolrotate` models an alias and a live generation that both reference a changed object.
+The two generations run in different environments.
+A pod can be replaced after the list call.
+The Function UID scopes the list and each pod UID guards its deletion.
+The model assumes a successful refresh trigger and excludes references unique to an older snapshot.
 
 ## Pool manager replay
 
@@ -889,6 +898,9 @@ are **expected to fail** — each documents why a guard exists:
 - `pooldefault-executordefault.cfg` rejects a valid cold start and violates `Accepted`.
 - `pooldefault-releasedefault.cfg` leaks an executor slot and violates `Balanced`.
 - `pooldefault-watchdefault.cfg` skips configuration refresh and violates `Rotated`.
+- `poolrotate-matchenvironment.cfg` leaves a pinned pod on the old configuration and violates `Fresh`.
+- `poolrotate-matchuid.cfg` recycles a different Function with the same name and violates `Isolated`.
+- `poolrotate-checkpoduid.cfg` deletes a replacement pod and violates `Preserved`.
 - `poolreplay-blind.cfg` refreshes on every repeat observation and violates `ReplaySafe`.
 - `asyncpin-miss.cfg` treats a route miss as deletion and violates `Pinned`.
 - `asyncpin-error.cfg` falls back after a failed read and violates `Pinned`.

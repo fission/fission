@@ -30,7 +30,7 @@ type refreshTestFixture struct {
 }
 
 // refreshTestPod builds a specialized (managed=false) pod for fn carrying the
-// exact labelsForFunction selector set — the labels RefreshFuncPods lists by —
+// labelsForFunction identity and Environment labels,
 // plus the fv1.FUNCTION_GENERATION label when generation is non-empty (the
 // shape choosePod's relabel stamps via specializedPodLabels; empty simulates a
 // pre-RFC-0002 legacy pod).
@@ -216,4 +216,36 @@ func TestRefreshEvictsAdoptedPods(t *testing.T) {
 	idle, err := fix.gpm.fsCache.ListOldForPool(-1, nil)
 	require.NoError(t, err)
 	require.Empty(t, idle)
+}
+
+func TestRefreshAcrossEnvironments(t *testing.T) {
+	t.Parallel()
+	fix := newRefreshFixture(t)
+	pods := fix.gpm.kubernetesClient.CoreV1().Pods("default")
+	pinned, err := pods.Get(t.Context(), "fn1-gen3", metav1.GetOptions{})
+	require.NoError(t, err)
+	pinned.Labels[fv1.ENVIRONMENT_NAME] = "previous"
+	pinned.Labels[fv1.ENVIRONMENT_UID] = "previous-uid"
+	_, err = pods.Update(t.Context(), pinned, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	other := pinned.DeepCopy()
+	other.Name = "replacement"
+	other.ResourceVersion = ""
+	other.Labels[fv1.FUNCTION_UID] = "replacement-uid"
+	_, err = pods.Create(t.Context(), other, metav1.CreateOptions{})
+	require.NoError(t, err)
+	fix.gpm.SetVersionRetain(func(_ k8sTypes.UID, gen int64) bool { return gen == 3 })
+	require.NoError(t, fix.gpm.refreshFuncPods(t.Context(), &fix.fn))
+	require.ElementsMatch(t, []string{"fn1-gen3", "replacement"}, fix.remainingPods(t))
+	require.NoError(t, fix.gpm.RefreshFuncPods(t.Context(), logr.Discard(), fix.fn))
+	assert.Equal(t, []string{"replacement"}, fix.remainingPods(t))
+}
+
+func TestRefreshRequiresFunctionUID(t *testing.T) {
+	t.Parallel()
+	fix := newRefreshFixture(t)
+	before := fix.remainingPods(t)
+	fix.fn.UID = ""
+	require.ErrorContains(t, fix.gpm.RefreshFuncPods(t.Context(), logr.Discard(), fix.fn), "without a UID")
+	assert.ElementsMatch(t, before, fix.remainingPods(t))
 }
