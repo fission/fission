@@ -98,6 +98,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
+| `warmhandoff.tla` | Provisioner shutdown and timer callbacks during an executor handoff | RFC-0026 |
 | `warmup.tla` | Provisioner workers across disable and re-enable | RFC-0026 |
 | `cpuscope.tla` | Pool CPU measurements after pod replacement | Pool manager |
 | `podcleanup.tla` | Delayed deletion of specialized pods | Pool manager |
@@ -956,6 +957,21 @@ The model combines a new Service UID and an updated resource version into one re
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
 
+## Provisioner leadership handoff
+
+`warmhandoff` models one outgoing executor, a timer and a warmup worker.
+The timer can fire before shutdown and reach its callback after shutdown.
+`NoLateEntry` prevents that callback from starting work.
+A callback already reading a Function must verify its schedule again under the function lock.
+`NoRevival` checks that a retired schedule cannot start another worker.
+
+`NoLateWrite` checks that a cancelled worker discards its result.
+`Drained` requires admitted callbacks and workers to finish before the old provisioner returns.
+The successor represents a process starting after a graceful shutdown.
+The model assumes cooperative cancellation and excludes lease expiry during a network partition and writes already submitted to Kubernetes.
+`TestProvisionerLeaderHandoff` runs two provisioners against shared fake clients.
+`TestProvisionerJoinsFiredCallback` delays an API response across cancellation.
+
 ## Provisioner workers during a schedule change
 
 `warmup` follows a single worker slot across two enabled intervals.
@@ -1594,6 +1610,10 @@ are **expected to fail** — each documents why a guard exists:
 - `poolplacement-reference.cfg` uses an omitted reference namespace and violates `ServicePlaced`.
 - `poolplacement-owner.cfg` ignores a new Function UID before the read and violates `KeepReplacement`.
 - `poolplacement-race.cfg` deletes a Service that changed after the read and violates `KeepReplacement`.
+- `warmhandoff-gate.cfg` admits a queued callback after shutdown and violates `NoLateEntry`.
+- `warmhandoff-retired.cfg` accepts a retired schedule after a delayed read and violates `NoRevival`.
+- `warmhandoff-cancel.cfg` publishes a late result and violates `NoLateWrite`.
+- `warmhandoff-join.cfg` returns while work is active and violates `Drained`.
 - `warmup-count.cfg` forgets an occupied slot during disable and violates `Bounded`.
 - `warmup-epoch.cfg` permits an old worker to restore a label and violates `CurrentLabel`.
 - `warmup-cache.cfg` misses a recent label during cleanup and violates `CurrentLabel`.
