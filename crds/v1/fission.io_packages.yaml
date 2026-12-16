@@ -436,6 +436,13 @@ spec:
                 format: date-time
                 nullable: true
                 type: string
+              pendingReferenceVersion:
+                description: |-
+                  PendingReferenceVersion is the Package resource version selected
+                  for Functions while ReferencesUpdating is true. Status writes
+                  advance resourceVersion without changing the deployment. Retries
+                  reuse this target within the condition's observed generation.
+                type: string
             type: object
         required:
         - metadata

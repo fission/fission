@@ -284,6 +284,8 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 			Conditions:          existingConds,
 			ContentHash:         builtHash,
 		}
+		// A build or explicit prebuilt recovery supersedes an interrupted deployment.
+		conditions.Delete(&fresh.Status.Conditions, fv1.PackageConditionReferencesUpdating)
 		conditions.SetPackageBuild(&fresh.Status, fresh.Generation)
 		setPackageOCIPublishCondition(&fresh.Status, uploadResp, fresh.Generation)
 		result, uerr := packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})

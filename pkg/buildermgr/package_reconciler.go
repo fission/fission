@@ -175,12 +175,13 @@ func (r *PackageReconciler) recoverPrebuilt(ctx context.Context, observed *fv1.P
 // at once.
 func (r *PackageReconciler) reconcileContentChange(ctx context.Context, pkg *fv1.Package) (ctrl.Result, error) {
 	current := PackageContentHash(pkg.Spec)
-	if pkg.Status.ContentHash == current {
+	interrupted := conditions.IsTrue(pkg.Status.Conditions, fv1.PackageConditionReferencesUpdating)
+	if pkg.Status.ContentHash == current && !interrupted {
 		return ctrl.Result{}, nil
 	}
 
 	logger := r.logger.WithValues("package", pkg.Name, "namespace", pkg.Namespace)
-	seeding := pkg.Status.ContentHash == ""
+	seeding := pkg.Status.ContentHash == "" && !interrupted
 	if seeding {
 		// Recorded without propagating. Logged because it is the one path that
 		// deliberately swallows a content change, and status is user-writable —
@@ -212,57 +213,96 @@ func (r *PackageReconciler) reconcileContentChange(ctx context.Context, pkg *fv1
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("error listing functions after content change: %w", err)
 		}
-		stamped, err := r.restampReferencingFunctions(ctx, pkg, fnList.Items, true)
+		// A rollback can restore the recorded hash after only some Functions
+		// were updated. Persist intent before the first write so a restart can
+		// distinguish that state from a completed deployment.
+		target, err := r.beginReferenceUpdate(ctx, pkg)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if target == nil {
+			return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
+		}
+
+		// A status write changes resourceVersion. Keep the original target
+		// across retries and skip references already updated by the CLI.
+		// Older CRDs prune the optional field, so fall back to the current
+		// package version until the schema is upgraded.
+		stamp := target.DeepCopy()
+		if version := target.Status.PendingReferenceVersion; version != "" {
+			stamp.ResourceVersion = version
+		}
+		followers := slices.DeleteFunc(fnList.Items, func(fn fv1.Function) bool {
+			return fn.Spec.Package.PackageRef.ResourceVersion == pkg.ResourceVersion
+		})
+		stamped, err := r.restampReferencingFunctions(ctx, stamp, followers, true)
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("error re-stamping functions after content change: %w", err)
 		}
-		// stamped == 0 means every referencing Function already points at this
-		// package — the CLI stamped them itself. That is the CONVERGED state,
-		// so the hash is still recorded below.
-		//
-		// The hash must be recorded on EVERY reconcile, converged or not: a
-		// hash that lags a revision behind the spec makes a revert to the
-		// previously-recorded content compare equal, silently swallowing the
-		// incident-response rollback RFC-0029 G4 exists for.
 		logger.Info("package content change reconciled", "functions_restamped", stamped)
+		pkg = target
 	}
-
-	if err := r.recordContentHash(ctx, pkg, current); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
+	return r.recordContentHash(ctx, pkg, current)
 }
 
-// recordContentHash writes the observed hash to status, re-reading the package
-// first so it never clobbers a concurrent status write (the build path writes
-// the same subresource).
-func (r *PackageReconciler) recordContentHash(ctx context.Context, pkg *fv1.Package, hash string) error {
+// beginReferenceUpdate checks the live package before changing any Functions.
+// A retry of the same generation reuses the marker and its resource version.
+func (r *PackageReconciler) beginReferenceUpdate(ctx context.Context, pkg *fv1.Package) (*fv1.Package, error) {
+	live, err := currentBuild(ctx, r.fissionClient, pkg)
+	if err != nil || live == nil {
+		return nil, err
+	}
+	if live.Generation != pkg.Generation || live.Status.ContentHash != pkg.Status.ContentHash ||
+		conditions.IsTrue(live.Status.Conditions, fv1.PackageConditionReferencesUpdating) != conditions.IsTrue(pkg.Status.Conditions, fv1.PackageConditionReferencesUpdating) {
+		return nil, nil
+	}
+	if !conditions.Set(&live.Status.Conditions, metav1.Condition{
+		Type: fv1.PackageConditionReferencesUpdating, Status: metav1.ConditionTrue,
+		Reason: "PropagatingDeployment", ObservedGeneration: live.Generation,
+		Message: "Updating function references to the deployment archive",
+	}) {
+		return live, nil
+	}
+	live.Status.PendingReferenceVersion = live.ResourceVersion
+	return r.fissionClient.CoreV1().Packages(live.Namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+}
+
+// Commit the hash and clear the marker in a single status write. If the
+// package changed during propagation, leave the marker for the next pass.
+func (r *PackageReconciler) recordContentHash(ctx context.Context, pkg *fv1.Package, hash string) (ctrl.Result, error) {
 	packages := r.fissionClient.CoreV1().Packages(pkg.Namespace)
-	// Retry rather than drop on conflict: the competing writers here are
-	// status-only (condition writes, the CLI's build-status reset), and those
-	// change neither Generation nor BuildStatus-into-pending, so the trigger
-	// predicate drops their events. Nothing would re-reconcile us, and the
-	// hash would stay empty — which makes the NEXT content change read as a
-	// seed and be swallowed.
+	var result ctrl.Result
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		latest, gerr := packages.Get(ctx, pkg.Name, metav1.GetOptions{})
-		if gerr != nil {
-			return gerr
+		latest, err := packages.Get(ctx, pkg.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
 		}
-		if latest.UID != pkg.UID || latest.DeletionTimestamp != nil || latest.Status.ContentHash == hash {
+		if latest.UID != pkg.UID || latest.DeletionTimestamp != nil {
+			return nil
+		}
+		if pkg.Status.ContentHash == "" && !conditions.IsTrue(pkg.Status.Conditions, fv1.PackageConditionReferencesUpdating) {
+			// Seed only once. A concurrent edit will compare against this
+			// original baseline, but a completed build owns its own hash.
+			if latest.Status.ContentHash != "" || conditions.IsTrue(latest.Status.Conditions, fv1.PackageConditionReferencesUpdating) {
+				return nil
+			}
+		} else if latest.Generation != pkg.Generation || PackageContentHash(latest.Spec) != hash ||
+			latest.Status.BuildStatus != pkg.Status.BuildStatus || latest.Status.ContentHash != pkg.Status.ContentHash ||
+			latest.Status.PendingReferenceVersion != pkg.Status.PendingReferenceVersion ||
+			!conditions.IsTrue(latest.Status.Conditions, fv1.PackageConditionReferencesUpdating) {
+			result.RequeueAfter = convergeRequeueInterval
 			return nil
 		}
 		latest.Status.ContentHash = hash
-		_, uerr := packages.UpdateStatus(ctx, latest, metav1.UpdateOptions{})
-		return uerr
+		latest.Status.PendingReferenceVersion = ""
+		conditions.Delete(&latest.Status.Conditions, fv1.PackageConditionReferencesUpdating)
+		_, err = packages.UpdateStatus(ctx, latest, metav1.UpdateOptions{})
+		return err
 	})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("error recording package content hash: %w", err)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, fmt.Errorf("error recording package content hash: %w", err)
 	}
-	return nil
+	return result, nil
 }
 
 // build drives a source package through the environment's builder into a

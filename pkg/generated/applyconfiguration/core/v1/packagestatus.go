@@ -43,6 +43,11 @@ type PackageStatusApplyConfiguration struct {
 	// after this ships, and treating that as a change would rebuild the
 	// whole cluster at once. The reconciler seeds it without rebuilding.
 	ContentHash *string `json:"contentHash,omitempty"`
+	// PendingReferenceVersion is the Package resource version selected
+	// for Functions while ReferencesUpdating is true. Status writes
+	// advance resourceVersion without changing the deployment. Retries
+	// reuse this target within the condition's observed generation.
+	PendingReferenceVersion *string `json:"pendingReferenceVersion,omitempty"`
 	// LastUpdateTimestamp will store the timestamp the package was last updated
 	// metav1.Time is a wrapper around time.Time which supports correct marshaling to YAML and JSON.
 	// https://github.com/kubernetes/apimachinery/blob/44bd77c24ef93cd3a5eb6fef64e514025d10d44e/pkg/apis/meta/v1/time.go#L26-L35
@@ -78,6 +83,14 @@ func (b *PackageStatusApplyConfiguration) WithBuildLog(value string) *PackageSta
 // If called multiple times, the ContentHash field is set to the value of the last call.
 func (b *PackageStatusApplyConfiguration) WithContentHash(value string) *PackageStatusApplyConfiguration {
 	b.ContentHash = &value
+	return b
+}
+
+// WithPendingReferenceVersion sets the PendingReferenceVersion field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PendingReferenceVersion field is set to the value of the last call.
+func (b *PackageStatusApplyConfiguration) WithPendingReferenceVersion(value string) *PackageStatusApplyConfiguration {
+	b.PendingReferenceVersion = &value
 	return b
 }
 

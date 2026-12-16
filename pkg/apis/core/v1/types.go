@@ -1109,6 +1109,13 @@ type (
 		// +optional
 		ContentHash string `json:"contentHash,omitempty"`
 
+		// PendingReferenceVersion is the Package resource version selected
+		// for Functions while ReferencesUpdating is true. Status writes
+		// advance resourceVersion without changing the deployment. Retries
+		// reuse this target within the condition's observed generation.
+		// +optional
+		PendingReferenceVersion string `json:"pendingReferenceVersion,omitempty"`
+
 		// LastUpdateTimestamp will store the timestamp the package was last updated
 		// metav1.Time is a wrapper around time.Time which supports correct marshaling to YAML and JSON.
 		// https://github.com/kubernetes/apimachinery/blob/44bd77c24ef93cd3a5eb6fef64e514025d10d44e/pkg/apis/meta/v1/time.go#L26-L35

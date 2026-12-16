@@ -67,6 +67,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
+| `pkgrollback.tla` | Interrupted deployment and rollback | Builder manager, RFC-0029 |
 | `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
 | `aliasresult.tla` | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
 | `canarystep.tla` | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
@@ -570,6 +571,18 @@ The CLI can also change the environment in the same request.
 The package must become ready without a build, unless a later source revision supersedes the deployment.
 The model treats a guarded status write as atomic.
 It excludes propagation to individual Functions and storage failures.
+
+## Interrupted package rollback
+
+`pkgrollback` checks two Functions, a deployment change, an optional rollback and at most one controller crash.
+The rollback has the original content and a new resource version.
+A status write can change the resource version without changing content.
+The controller records the target before it updates either Function.
+It clears the pending state and records the content hash in one status write.
+The model checks that partial updates remain recoverable and retries avoid duplicate rollouts.
+With weak fairness for controller work, TLC also checks that reconciliation eventually settles.
+The model assumes one active reconciler, the current Package CRD and eventual API availability.
+It excludes opted-out Functions, concurrent edits to the Functions and source builds.
 
 ## Package build results
 
@@ -1215,6 +1228,11 @@ are **expected to fail** — each documents why a guard exists:
 - `prebuilt-respectinput.cfg` rebuilds an explicit deployment after an environment edit and violates `NoBuild`.
 - `prebuilt-checkrevision.cfg` clears a later source build and violates `Current`.
 - `prebuilt-setready.cfg` leaves the readiness condition false and violates `Ready`.
+- `pkgrollback-intent.cfg` updates a Function without first recording the pending rollout and violates `Recoverable`.
+- `pkgrollback-resume.cfg` skips interrupted work when the rollback restores the old hash and violates `Converged`.
+- `pkgrollback-checkstart.cfg` starts a superseded rollout and violates `Current`.
+- `pkgrollback-checkfinish.cfg` commits a superseded revision and violates `Current`.
+- `pkgrollback-stabletarget.cfg` rolls a Function again after a status-only write and violates `Stable`.
 - `buildresult-input.cfg` accepts a changed source and violates `CurrentBuild`.
 - `buildresult-owner.cfg` accepts a replacement or a new build request and violates `CurrentBuild`.
 - `buildresult-conflict.cfg` commits a stale read and violates `CurrentBuild`.
