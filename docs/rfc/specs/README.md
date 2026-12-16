@@ -64,6 +64,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
 | `coldowner.tla` | Function identity after pool specialization | Executor |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
+| `fetchstage.tla` | Overlapping archive downloads and publication | Fetcher |
 | `buildfiles.tla` | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
@@ -563,10 +564,25 @@ The model excludes descendants that leave the process group, I/O errors and a bl
 `TestBuildOutput` exercises the real pipes.
 `TestCancelBuildProcessGroup` checks that cancellation also closes the child's output.
 
+## Overlapping archive downloads
+
+`fetchstage` starts after two requests miss the same destination in one fetcher.
+Both have an open file descriptor.
+A rename changes the visible path and leaves an open writer attached to the same file.
+`StableBytes` checks that a late write cannot change an already published file.
+`FirstWins` checks that the first publication remains visible.
+`Released` checks cleanup on return, including a download or extraction failure.
+`Progress` rules out a state with unfinished calls and no possible next step.
+The model assumes successful cleanup and excludes process crashes, external volume writers and removal of the published file.
+`TestFetchOverlappingDownloads` completes the retry between reads of the original response.
+`TestConcurrentFetchPublication` races eight publishers.
+`TestFetchStagingCleanup`, `TestFetchChecksumFailure` and `TestFetchOCIPublishFailure` check the volume after real file operations.
+
 ## Build files
 
 `buildfiles` checks the names used by the fetcher and builder for Package names up to 253 bytes.
 The manager keeps at most 63 bytes and appends a hyphen and a 36-byte UUID.
+The temporary sibling models older fetcher images.
 `Fits` checks both the temporary file and the deployment name at the old and new length boundaries.
 `TestBuildAttemptAPI` exercises the API server with a 253-byte Package name.
 A second attempt can stage files before, during or after cleanup.
@@ -1349,6 +1365,10 @@ are **expected to fail** — each documents why a guard exists:
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.
+- `fetchstage-shared.cfg` lets a late writer change the published file and violates `StableBytes`.
+- `fetchstage-race.cfg` allows two destination checks before either rename and violates `FirstWins`.
+- `fetchstage-blind.cfg` skips the destination check under the lock and violates `FirstWins`.
+- `fetchstage-leak.cfg` returns with temporary files and violates `Released`.
 - `buildfiles-length.cfg` retains the entire Package name and violates `Fits`.
 - `buildfiles-query.cfg` accepts ambiguous cleanup requests and violates `Rejected`.
 - `buildfiles-temp.cfg` leaves the fetcher's temporary file and violates `Clean`.
