@@ -121,6 +121,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
 | `routerexit.tla` | Terminal router Pod evidence and concurrent admission reuse | Pool manager |
+| `routerdrain.tla` | Listener drain, pending slot releases and manager deadline | Router |
 | `tapbatch.tla` | Batched router liveness updates during an executor stall | Executor client |
 | `slotconfirm.tla` | Lost address replies and confirmation timeouts | Executor and router |
 | `poolrelease.tla` | Pool admission IDs, UnTap replay and address reuse | Executor and router |
@@ -1004,6 +1005,27 @@ See TestRouterAdmissionOwner, TestRouterContainerRestart, TestRouterProcessMarke
 - The unknown variant treats incomplete evidence as proof of exit.
 - The uid variant accepts terminal status for a different Pod.
 - The reuse variant frees a later request at the same address.
+
+## Router shutdown and executor slot returns
+
+The router gives both HTTP listeners and background executor releases one drain window.
+At shutdown it starts the deadline before waiting for the listener group.
+A handler registers each release before returning.
+This includes cleanup after a failed admission confirmation.
+After the listeners return, the router waits for outstanding releases until the original deadline.
+The manager allows at least 30 seconds and reserves five seconds beyond the HTTP window for its own shutdown.
+
+The routerdrain model has two handlers and three abstract time steps.
+NoEarlyExit prevents exit while a handler or release is pending before the deadline.
+OneBudget prevents granting releases a new drain window after the listeners return.
+Terminates checks eventual exit with fair clock ticks and exit scheduling.
+The model assumes ordinary HTTP handlers and excludes hijacked connections, forced termination and network delivery guarantees.
+See TestListenerReleaseDrain, TestListenerReleaseDrainDeadline, TestRouterManagerDrainBudget and TestFailedConfirmationDrain.
+
+- The manager variant stops the manager before the HTTP deadline.
+- The untap variant fails to join ordinary slot returns.
+- The cleanup variant fails to join confirmation cleanup.
+- The reset variant starts a second timeout after the last handler returns.
 
 ## Batched router liveness updates
 
