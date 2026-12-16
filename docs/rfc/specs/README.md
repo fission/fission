@@ -1015,15 +1015,18 @@ This includes cleanup after a failed admission confirmation.
 After the listeners return, the router waits for outstanding releases until the original deadline.
 The manager allows at least 30 seconds and reserves five seconds beyond the HTTP window for its own shutdown.
 
-The routerdrain model has two handlers and three abstract time steps.
+The routerdrain model has two ordinary handlers, one upgraded connection and three abstract time steps.
+The router tracks the upgrade before the proxy hijacks the connection.
+It stops tracking the handler after it registers the slot return.
 NoEarlyExit prevents exit while a handler or release is pending before the deadline.
 OneBudget prevents granting releases a new drain window after the listeners return.
 Terminates checks eventual exit with fair clock ticks and exit scheduling.
-The model assumes ordinary HTTP handlers and excludes hijacked connections, forced termination and network delivery guarantees.
-See TestListenerReleaseDrain, TestListenerReleaseDrainDeadline, TestRouterManagerDrainBudget and TestFailedConfirmationDrain.
+The model excludes forced termination and network delivery guarantees.
+See TestWebSocketShutdownDrain, TestListenerReleaseDrain, TestListenerReleaseDrainDeadline, TestRouterManagerDrainBudget and TestFailedConfirmationDrain.
 
 - The manager variant stops the manager before the HTTP deadline.
-- The untap variant fails to join ordinary slot returns.
+- The upgrade variant ignores the hijacked connection during shutdown.
+- The untap variant fails to join slot returns.
 - The cleanup variant fails to join confirmation cleanup.
 - The reset variant starts a second timeout after the last handler returns.
 

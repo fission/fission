@@ -459,3 +459,40 @@ func TestStreamingRouterAdmittedSlotReleasedAfterDrain(t *testing.T) {
 			"keepalive taps must key on the Service address")
 	}
 }
+
+func TestWebSocketShutdownDrain(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_, _, _ = conn.Read(r.Context())
+	}))
+	defer upstream.Close()
+
+	fn := streamingFn("ws-drain", &fv1.StreamingConfig{Protocol: fv1.StreamingWebSocket})
+	exec := &countingExecutor{hostPort: upstream.Listener.Addr().String()}
+	fh := newStreamingHandler(t, fn, exec, 5, time.Minute)
+	group := eclient.ReleasesFor(exec)
+	fh.tsRoundTripperParams.releases = group
+	router := httptest.NewServer(http.HandlerFunc(fh.handler))
+	defer router.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws://"+router.Listener.Addr().String(), nil)
+	require.NoError(t, err)
+	defer func() { _ = conn.CloseNow() }()
+
+	// Shutdown ignores hijacked connections. Probe the drain without waiting.
+	require.NoError(t, router.Config.Shutdown(ctx))
+	probe, stop := context.WithCancel(ctx)
+	stop()
+	assert.ErrorIs(t, group.Wait(probe), context.Canceled)
+	assert.Zero(t, exec.untaps.Load())
+
+	require.NoError(t, conn.CloseNow())
+	require.NoError(t, group.Wait(ctx))
+	assert.Equal(t, int64(1), exec.untaps.Load())
+}

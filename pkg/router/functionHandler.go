@@ -336,6 +336,7 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 
 	start := time.Now()
 
+	var finishUpgrade func()
 	proxy := &httputil.ReverseProxy{
 		Rewrite:      directorParityRewrite,
 		Transport:    rrt,
@@ -350,6 +351,11 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 			// fallback) or any other marker consumer. Strip it from every
 			// proxied response.
 			resp.Header.Del(utils.HeaderRouteMiss)
+			// ReverseProxy calls ModifyResponse before hijacking. From that
+			// point Server.Shutdown can lose sight of the active handler.
+			if resp.StatusCode == http.StatusSwitchingProtocols && rrt.params != nil {
+				finishUpgrade = rrt.params.releases.Begin()
+			}
 			// One goroutine for metric collection + the cached-URL tap (the
 			// historical pairing — the tap is a buffered channel send and does
 			// not warrant a spawn of its own).
@@ -372,6 +378,10 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 	}
 
 	defer func() {
+		if finishUpgrade != nil {
+			// Keep the drain open until settle registers the slot return.
+			defer finishUpgrade()
+		}
 		// If the context is closed when RoundTrip returns, client may receive
 		// truncated response body due to "context canceled" error. To avoid
 		// this, we need to close request context after proxy.ServeHTTP finished.

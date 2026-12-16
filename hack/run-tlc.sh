@@ -561,6 +561,7 @@ for pair in \
   "routerexit-unknown:NoForeignRelease" \
   "routerexit-reuse:NoForeignRelease" \
   "routerdrain-manager:NoEarlyExit" \
+  "routerdrain-upgrade:NoEarlyExit" \
   "routerdrain-untap:NoEarlyExit" \
   "routerdrain-cleanup:NoEarlyExit" \
   "routerdrain-reset:OneBudget" \

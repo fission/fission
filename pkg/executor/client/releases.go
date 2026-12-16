@@ -9,7 +9,7 @@ import (
 	"sync"
 )
 
-// ReleaseGroup tracks background returns of executor slots. The router
+// ReleaseGroup tracks upgraded handlers and executor slot returns. The router
 // joins them after both listeners have stopped serving requests.
 type ReleaseGroup struct {
 	mu     sync.Mutex
@@ -32,13 +32,27 @@ func (g *ReleaseGroup) Go(release func()) {
 		go release()
 		return
 	}
-	g.mu.Lock()
-	g.active++
-	g.mu.Unlock()
+	g.add()
 	go func() {
 		defer g.done()
 		release()
 	}()
+}
+
+// Begin keeps the drain open until the caller invokes the returned function
+// exactly once. An upgraded handler can register its release before it leaves.
+func (g *ReleaseGroup) Begin() func() {
+	if g == nil {
+		return func() {}
+	}
+	g.add()
+	return g.done
+}
+
+func (g *ReleaseGroup) add() {
+	g.mu.Lock()
+	g.active++
+	g.mu.Unlock()
 }
 
 func (g *ReleaseGroup) done() {

@@ -960,7 +960,7 @@ func runListeners(rctx context.Context, logger logr.Logger, opts Options, trigge
 	err := gm.Wait()
 	if params := triggers.tsRoundTripperParams; params != nil {
 		if waitErr := params.releases.Wait(drain); waitErr != nil {
-			logger.Error(waitErr, "router drain expired with executor releases outstanding")
+			logger.Error(waitErr, "router drain expired with upgrades or executor releases outstanding")
 		}
 	}
 	return err
