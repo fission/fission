@@ -77,6 +77,11 @@ The chart grants Lease access in the release namespace.
 Standbys can pass the Deployment probe at `/replica-readyz` while `/readyz` stays restricted to the synced leader.
 The leader publishes its address in the Service's IPv4 or IPv6 EndpointSlice.
 The Service selector deliberately matches no pods in this mode.
+Each reconciliation checks both configured address families concurrently with a shared three-second deadline.
+A timeout makes the replica fail its Deployment probe until a subsequent check succeeds.
+The executor can update the two named EndpointSlices but cannot create replacements.
+If a slice is deleted, restore the missing `executor-leader-ipv4` or `executor-leader-ipv6` object from the installed Helm release manifest.
+The leader resumes publication on the next successful check.
 For debugging, port-forward directly to the pod named in the `fission-executor` Lease holder identity before the underscore.
 A leader change can briefly interrupt executor requests even after the Deployment reports a successful rollout.
 

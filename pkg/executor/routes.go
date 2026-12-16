@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -19,6 +21,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
+const routeInterval = 3 * time.Second
 const executorLease = "fission-executor"
 const holderAnnotation = "fission.io/executor-lease-holder"
 
@@ -59,28 +62,45 @@ func newExecutorRoutes(client kubernetes.Interface, ns, name, uid, ips string, p
 	return r, nil
 }
 
+// Give both families the full interval. A blocked API call must not
+// freeze the previous probe result or starve the other family's cleanup.
+func (r *executorRoutes) eachFamily(ctx context.Context, check func(context.Context, discoveryv1.AddressType) bool) bool {
+	ctx, cancel := context.WithTimeout(ctx, routeInterval)
+	defer cancel()
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for family := range r.addresses {
+		wg.Go(func() {
+			if !check(ctx, family) {
+				failed.Store(true)
+			}
+		})
+	}
+	wg.Wait()
+	return !failed.Load() && ctx.Err() == nil
+}
+
 func (r *executorRoutes) run(ctx context.Context, api *Executor) {
-	tick := time.NewTicker(3 * time.Second)
+	tick := time.NewTicker(routeInterval)
 	defer tick.Stop()
 	defer func() {
 		api.replicaReady.Store(false)
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		for family := range r.addresses {
+		r.eachFamily(context.WithoutCancel(ctx), func(cleanup context.Context, family discoveryv1.AddressType) bool {
 			if err := r.withdraw(cleanup, family); err != nil {
-				api.logger.Error(err, "withdraw executor endpoint")
+				api.logger.Error(err, "withdraw executor endpoint", "family", family)
+				return false
 			}
-		}
+			return true
+		})
 	}()
-	for {
-		ready := true
-		for family := range r.addresses {
-			ok, err := r.reconcile(ctx, api, family)
+	for ctx.Err() == nil {
+		ready := r.eachFamily(ctx, func(round context.Context, family discoveryv1.AddressType) bool {
+			ok, err := r.reconcile(round, api, family)
 			if err != nil && ctx.Err() == nil {
 				api.logger.Error(err, "reconcile executor endpoint", "family", family)
 			}
-			ready = ready && ok && err == nil
-		}
+			return ok && err == nil
+		})
 		api.replicaReady.Store(ready)
 		select {
 		case <-ctx.Done():

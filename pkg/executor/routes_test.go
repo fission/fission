@@ -5,19 +5,40 @@
 package executor
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	typed "k8s.io/client-go/kubernetes/typed/discovery/v1"
 )
+
+func routeSlice(ns string, family discoveryv1.AddressType) *discoveryv1.EndpointSlice {
+	return &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "executor-leader-" + strings.ToLower(string(family)),
+			Namespace: ns,
+			Labels: map[string]string{
+				discoveryv1.LabelServiceName: "executor",
+				discoveryv1.LabelManagedBy:   "executor.fission.io",
+			},
+		},
+		AddressType: family,
+	}
+}
 
 func TestExecutorRouteHandoff(t *testing.T) {
 	t.Parallel()
@@ -26,8 +47,8 @@ func TestExecutorRouteHandoff(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			const ns = "control"
-			name := "executor-leader-" + strings.ToLower(string(family))
-			slice := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{discoveryv1.LabelServiceName: "executor", discoveryv1.LabelManagedBy: "executor.fission.io"}}, AddressType: family}
+			slice := routeSlice(ns, family)
+			name := slice.Name
 			lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: executorLease, Namespace: ns}, Spec: coordinationv1.LeaseSpec{HolderIdentity: new("first_process")}}
 			client := fake.NewClientset(lease, slice)
 			a, err := newExecutorRoutes(client, ns, "first", "a", "10.1.0.1,fd00::1", 8888)
@@ -75,6 +96,16 @@ func TestExecutorRouteHandoff(t *testing.T) {
 			for _, action := range client.Actions() {
 				assert.Equal(t, "get", action.GetVerb(), "stable routes need no writes")
 			}
+			// Helm owns creation of a missing slice. Resume publication
+			// on the first successful check after it returns.
+			slices := client.DiscoveryV1().EndpointSlices(ns)
+			require.NoError(t, slices.Delete(ctx, name, metav1.DeleteOptions{}))
+			ready, err := a.reconcile(ctx, api, family)
+			require.True(t, apierrors.IsNotFound(err))
+			assert.False(t, ready)
+			_, err = slices.Create(ctx, routeSlice(ns, family), metav1.CreateOptions{})
+			require.NoError(t, err)
+			check(a, true)
 			check(b, false)
 			assert.True(t, a.owns(read()))
 			lease.Spec.HolderIdentity = new("second_new")
@@ -114,4 +145,70 @@ func TestStandbyRejectsExecutorRPCs(t *testing.T) {
 	}
 	e.cachesSynced.Store(true)
 	check(http.MethodGet, "/readyz", 200)
+}
+
+// Simulate an API request that only returns when its caller cancels it.
+// The other family and the Lease API remain available.
+type stalledRoutes struct {
+	kubernetes.Interface
+	typed.DiscoveryV1Interface
+	typed.EndpointSliceInterface
+	stalled atomic.Bool
+	reads   atomic.Int32
+}
+
+func (c *stalledRoutes) DiscoveryV1() typed.DiscoveryV1Interface            { return c }
+func (c *stalledRoutes) EndpointSlices(string) typed.EndpointSliceInterface { return c }
+func (c *stalledRoutes) Get(ctx context.Context, name string, opts metav1.GetOptions) (*discoveryv1.EndpointSlice, error) {
+	if name == "executor-leader-ipv6" && c.stalled.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if name == "executor-leader-ipv4" {
+		c.reads.Add(1)
+	}
+	return c.EndpointSliceInterface.Get(ctx, name, opts)
+}
+
+func TestExecutorRouteTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const ns = "control"
+		lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: executorLease, Namespace: ns}, Spec: coordinationv1.LeaseSpec{HolderIdentity: new("first_process")}}
+		base := fake.NewClientset(lease, routeSlice(ns, discoveryv1.AddressTypeIPv4), routeSlice(ns, discoveryv1.AddressTypeIPv6))
+		slices := base.DiscoveryV1().EndpointSlices(ns)
+		client := &stalledRoutes{Interface: base, DiscoveryV1Interface: base.DiscoveryV1(), EndpointSliceInterface: slices}
+		routes, err := newExecutorRoutes(client, ns, "first", "a", "10.1.0.1,fd00::1", 8888)
+		require.NoError(t, err)
+		api := &Executor{logger: logr.Discard(), leaderElection: true}
+		api.isLeader.Store(true)
+		api.cachesSynced.Store(true)
+		done := make(chan struct{})
+		go func() { defer close(done); routes.run(ctx, api) }()
+		synctest.Wait()
+		require.True(t, api.replicaReady.Load())
+		client.stalled.Store(true)
+		<-time.After(3*routeInterval + time.Second)
+		synctest.Wait()
+		assert.False(t, api.replicaReady.Load(), "a stalled API read must expire readiness")
+		assert.GreaterOrEqual(t, client.reads.Load(), int32(3), "keep checking IPv4 while IPv6 stalls")
+		client.stalled.Store(false)
+		<-time.After(2*routeInterval + time.Second)
+		synctest.Wait()
+		assert.True(t, api.replicaReady.Load(), "recheck after the API recovers")
+		client.stalled.Store(true)
+		cancel()
+		synctest.Wait()
+		assert.False(t, api.replicaReady.Load())
+		v4, err := slices.Get(t.Context(), "executor-leader-ipv4", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, v4.Endpoints, "IPv4 withdrawal must not wait for IPv6")
+		select {
+		case <-done:
+		case <-time.After(routeInterval + time.Second):
+			t.Fatal("withdrawal exceeded its deadline")
+		}
+	})
 }
