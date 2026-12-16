@@ -24,7 +24,8 @@ import (
 // terminationGracePeriodSeconds so the drain finishes before SIGKILL.
 const defaultDrainTimeout = 30 * time.Second
 
-func drainTimeout() time.Duration {
+// DrainTimeout is the configured HTTP drain window shared with server owners.
+func DrainTimeout() time.Duration {
 	if v := os.Getenv("GRACEFUL_SHUTDOWN_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			return d
@@ -117,7 +118,7 @@ func Serve(ctx context.Context, log logr.Logger, mgr *errgroup.Group, opts Serve
 	// used to bound the drain — Shutdown(ctx) would return immediately and cut
 	// in-flight requests. Use a fresh timeout context so requests get a window
 	// to complete before connections are closed.
-	timeout := drainTimeout()
+	timeout := DrainTimeout()
 	l.Info("shutting down server", "drainTimeout", timeout)
 	drainCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

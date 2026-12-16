@@ -649,8 +649,10 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 
 	metricsBind := httpserver.BindAddrFromEnv("METRICS_ADDR", svcinfo.PortMetrics)
 
+	shutdownTimeout := routerManagerTimeout()
 	crMgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme: routerScheme,
+		GracefulShutdownTimeout: &shutdownTimeout,
+		Scheme:                  routerScheme,
 		// Scope the shared cache to the Fission-watched namespaces. The
 		// reconcilers and the incremental resync read HTTPTriggers + Functions
 		// through it, and the router's RBAC is per-namespace Roles (not a ClusterRole) — a
@@ -667,6 +669,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	}
 
 	triggers, err := makeHTTPTriggerSet(logger.WithName("triggerset"), fmap, fissionClient, kubeClient, crMgr.GetClient(), executor, &tsRoundTripperParams{
+		releases:            eclient.ReleasesFor(executor),
 		timeout:             cfg.roundTripTimeout,
 		timeoutExponent:     cfg.timeoutExponent,
 		disableKeepAlive:    cfg.disableKeepAlive,
@@ -913,6 +916,15 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	return crMgr.Start(ctx)
 }
 
+// controller-runtime otherwise returns after 30s even when the HTTP
+// listeners have a longer drain. Reserve five seconds for the manager
+// to stop its other runnables, without shortening its default timeout.
+func routerManagerTimeout() time.Duration {
+	const margin = 5 * time.Second
+	const longest = time.Duration(1<<63 - 1)
+	return max(30*time.Second, min(httpserver.DrainTimeout(), longest-margin)+margin)
+}
+
 func runListeners(rctx context.Context, logger logr.Logger, opts Options, triggers *HTTPTriggerSet, waitForSync func(context.Context) bool) error {
 	// A failed listener must interrupt cache sync and drain its sibling.
 	gm, rctx := errgroup.WithContext(rctx)
@@ -941,5 +953,15 @@ func runListeners(rctx context.Context, logger logr.Logger, opts Options, trigge
 		})
 	}
 	<-rctx.Done()
-	return gm.Wait()
+	// The two listener drains run concurrently. Give releases only the
+	// remaining HTTP budget, starting the clock before joining handlers.
+	drain, cancel := context.WithTimeout(context.WithoutCancel(rctx), httpserver.DrainTimeout())
+	defer cancel()
+	err := gm.Wait()
+	if params := triggers.tsRoundTripperParams; params != nil {
+		if waitErr := params.releases.Wait(drain); waitErr != nil {
+			logger.Error(waitErr, "router drain expired with executor releases outstanding")
+		}
+	}
+	return err
 }

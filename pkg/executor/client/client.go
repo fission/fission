@@ -89,6 +89,7 @@ type (
 		// batched taps are the only liveness signal for index-admitted pods,
 		// so persistent failure must escalate (see flushTaps).
 		tapFailures atomic.Int64
+		releases    ReleaseGroup
 	}
 
 	// TapServiceRequest represents
@@ -299,13 +300,13 @@ func (c *client) acceptAddress(ctx context.Context, fn *fv1.Function, id *string
 		// Confirmation may have succeeded even if the reply was lost.
 		// Never dial after an ambiguous result. Return the ID independently
 		// of the canceled request. A duplicate release is harmless.
-		go func() {
+		c.releases.Go(func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			if releaseErr := c.postAdmission(cleanup, "unTapService", req); releaseErr != nil {
 				c.logger.Error(releaseErr, "failed to return unconfirmed admission")
 			}
-		}()
+		})
 		return "", fmt.Errorf("confirming pool admission: %w", err)
 	}
 	*id = offer.ID

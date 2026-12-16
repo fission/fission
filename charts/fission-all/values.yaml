@@ -474,8 +474,10 @@ router:
   ## drain at 30s unless this is set, so the extra grace would be spent idle
   ## while a 60s invocation is cut off at 30.
   ##
-  ## Keep terminationGracePeriodSeconds > gracefulShutdownTimeout > the longest
-  ## expected function timeout.
+  ## The router uses the remaining drain time to finish executor slot releases.
+  ## Allow time for preStopSleep and five seconds for manager shutdown
+  ## in addition to gracefulShutdownTimeout.
+  ## Set gracefulShutdownTimeout above the longest expected function timeout.
   ##
   gracefulShutdownTimeout: 75s
   ## preStopSleep delays the drain so the pod's removal from the Service

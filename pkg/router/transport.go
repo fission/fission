@@ -34,6 +34,7 @@ import (
 
 type (
 	tsRoundTripperParams struct {
+		releases         *eclient.ReleaseGroup
 		timeout          time.Duration
 		timeoutExponent  int
 		disableKeepAlive bool
@@ -162,7 +163,13 @@ func (roundTripper *RetryingRoundTripper) settle() {
 		if id != "" {
 			ctx = eclient.WithAdmission(ctx, &id)
 		}
-		go roundTripper.tapper.UnTap(ctx, fn, roundTripper.tapURL) //nolint:errcheck
+		// Capture this attempt before the retry loop moves to another pod.
+		tapper, target := roundTripper.tapper, roundTripper.tapURL
+		var releases *eclient.ReleaseGroup
+		if roundTripper.params != nil {
+			releases = roundTripper.params.releases
+		}
+		releases.Go(func() { _ = tapper.UnTap(ctx, fn, target) })
 	}
 }
 

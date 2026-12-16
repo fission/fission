@@ -167,13 +167,13 @@ func TestServeDrainsInFlightRequest(t *testing.T) {
 
 func TestDrainTimeout(t *testing.T) {
 	t.Setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "")
-	assert.Equal(t, defaultDrainTimeout, drainTimeout())
+	assert.Equal(t, defaultDrainTimeout, DrainTimeout())
 
 	t.Setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "5s")
-	assert.Equal(t, 5*time.Second, drainTimeout())
+	assert.Equal(t, 5*time.Second, DrainTimeout())
 
 	t.Setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "garbage")
-	assert.Equal(t, defaultDrainTimeout, drainTimeout())
+	assert.Equal(t, defaultDrainTimeout, DrainTimeout())
 }
 
 // TestBindAddrFromEnv pins the shared bind-address resolution every component
