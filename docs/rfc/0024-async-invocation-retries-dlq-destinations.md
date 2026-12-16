@@ -64,7 +64,13 @@ Webhook validation: destination exclusivity, backoff bounds, a destination-chain
 - Trigger: request header `X-Fission-Invoke-Mode: async`, or `httptrigger.spec.invocationMode: async` forcing it per trigger (webhooks from third parties cannot set headers).
 - The trigger works on **both** the public HTTPTrigger path and the internal direct-function path (`/fission-function/<ns>/<name>`), so a signed direct caller — notably `fission function test --async` — can enqueue too (`functionHandler.asyncRequested`).
   The one request that must never re-enqueue is the dispatcher's own delivery, which carries `X-Fission-Invocation-Id`; that header gates it back to a synchronous proxy regardless of any other header (the replay allowlist already strips `X-Fission-*`, so this is belt-and-suspenders).
-- The router handler (a thin branch where the proxy handoff happens today, after route/auth/admission resolution so async requests still respect trigger auth) serializes `{fnRef, method, path, headers-allowlist, body, enqueueTime, depth}` and calls `Queue.Enqueue("asyncinv", msg, {DedupKey: X-Fission-Dedup-Key})`, returning `202 {"invocationId": id}` or `503` if the statestore is unreachable (fail loud, never fake-accept).
+- The router handler (a thin branch where the proxy handoff happens today, after route/auth/admission resolution so async requests still respect trigger auth) serializes `{fnRef, method, path, headers-allowlist, body, enqueueTime, depth}` and calls `Queue.Enqueue("asyncinv", msg, {DedupKey: scopedKey})`, returning `202 {"invocationId": id}` or `503` if the statestore is unreachable (fail loud, never fake-accept).
+  The router scopes a nonempty `X-Fission-Dedup-Key` to the resolved namespace, function name, and pinned version (empty for unversioned calls).
+  A retry for the same target returns the existing ID while the invocation is queued or leased.
+  A different version selected by a weighted alias starts a separate invocation.
+  Requests without a key remain independent.
+  During an upgrade, older routers use raw keys.
+  A retry across router versions can enqueue again, so handlers must tolerate redelivery.
 - Body cap enforced before buffering completes (wrap with `http.MaxBytesReader`), so oversized requests cannot balloon router memory — the same concern class the #3539/#3541 spill work handled for uploads, solved here by rejection instead of spilling.
 - Async on a non-existent function 404s at enqueue time (route resolution already happened).
 

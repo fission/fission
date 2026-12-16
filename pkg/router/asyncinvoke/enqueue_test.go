@@ -105,3 +105,57 @@ func TestEnqueueDedupCollapse(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, id1, id2, "same dedup key collapses to the same invocation id")
 }
+
+func TestEnqueueDedupScope(t *testing.T) {
+	t.Parallel()
+	q := memQueue(t)
+	enqueue := func(p Params) string {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/fn", strings.NewReader("payload"))
+		id, err := Enqueue(t.Context(), q, httptest.NewRecorder(), r, p)
+		require.NoError(t, err)
+		return id
+	}
+	targets := []Params{
+		{Namespace: "team", Function: "worker", DedupKey: "job"},
+		{Namespace: "other", Function: "worker", DedupKey: "job"},
+		{Namespace: "team", Function: "other", DedupKey: "job"},
+		{Namespace: "team", Function: "worker", FunctionVersion: "1", DedupKey: "job"},
+		{Namespace: "team", Function: "worker", FunctionVersion: "2", DedupKey: "job"},
+		{Namespace: "team", Function: "worker", DedupKey: "job-2"},
+	}
+	want := make(map[string]Params)
+	for _, target := range targets {
+		id := enqueue(target)
+		assert.NotContains(t, want, id, "different targets or keys must have distinct IDs")
+		want[id] = target
+		assert.Equal(t, id, enqueue(target))
+	}
+	unkeyed := Params{Namespace: "team", Function: "worker"}
+	assert.NotEqual(t, enqueue(unkeyed), enqueue(unkeyed))
+	msgs, err := q.Lease(t.Context(), DefaultQueue, len(targets)+2, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, len(targets)+2, len(msgs))
+	for _, msg := range msgs {
+		p, keyed := want[msg.ID]
+		if !keyed {
+			continue
+		}
+		env, err := Decode(msg.Body)
+		require.NoError(t, err)
+		assert.Equal(t, p.Namespace, env.Namespace)
+		assert.Equal(t, p.Function, env.Function)
+		assert.Equal(t, p.FunctionVersion, env.FunctionVersion)
+		assert.Equal(t, msg.ID, enqueue(p))
+		delete(want, msg.ID)
+	}
+	assert.Empty(t, want)
+}
+
+func TestAsyncDedupKeyFormat(t *testing.T) {
+	t.Parallel()
+	p := Params{Namespace: "ns", Function: "fn", DedupKey: strings.Repeat("x/", 4096)}
+	key := p.scopedDedupKey()
+	assert.Contains(t, key, "\n", "must be disjoint from raw HTTP header values during an upgrade")
+	assert.Less(t, len(key), 100)
+}

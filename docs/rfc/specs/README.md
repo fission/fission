@@ -54,6 +54,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `dlqredrive.tla` | Batched dead-letter redrive and confirmed counts | CLI |
 | `asyncattempts.tla` | Function attempt limits across worker loss and redrive | Router |
 | `asynclease.tla` | Async delivery budget after a delayed lease reply | Router |
+| `asyncscope.tla` | Async deduplication across resolved targets | Router |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
 | `archiveput.tla` | Atomic local archive publication | Storage service and package CLI |
@@ -451,6 +452,17 @@ The model assumes a successful refresh trigger and covers shared references.
 It checks that a repeat observation keeps the pod warm.
 A generation change or a separate configuration refresh must recycle the pod.
 The model excludes alias retention and assumes a stable Function UID.
+
+## Async invocation keys
+
+`asyncscope` explores two requests for each of four targets on a shared queue.
+All requests have one caller key and stay unsettled.
+`RightTarget` checks that each returned ID names a stored envelope for the requested target.
+`SameID` checks that retries share that ID.
+The three failing configurations each omit one target field from the key.
+Each omission lets a request receive another target's ID.
+The model assumes atomic enqueue and distinct encodings for distinct tuples.
+The queue model below checks the atomicity assumption separately.
 
 ## Concurrent enqueue
 
