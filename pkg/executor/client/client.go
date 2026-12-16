@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,8 @@ import (
 // tapFailureEscalation is the consecutive-failure count at which flushTaps
 // switches from a V(1) note to an error log (3 failures = ~15s of lost taps).
 const tapFailureEscalation = 3
+
+const tapInterval = 5 * time.Second
 
 // executorIdleConnsPerHost sizes the RPC client's idle connection pool. The
 // router fires many concurrent RPCs (getServiceForFunction, ensureCapacity,
@@ -78,7 +81,7 @@ type (
 		logger      logr.Logger
 		executorURL string
 		tappedByURL map[string]TapServiceRequest
-		requestChan chan TapServiceRequest
+		tapMu       sync.Mutex // protects tappedByURL, nil when the worker is idle
 		httpClient  *http.Client
 		// consecutive flushTaps failures; with the RFC-0002 warm path these
 		// batched taps are the only liveness signal for index-admitted pods,
@@ -131,11 +134,8 @@ func MakeClient(logger logr.Logger, executorURL string, masterSecret []byte) Cli
 	c := &client{
 		logger:      logger.WithName("executor_client"),
 		executorURL: strings.TrimSuffix(executorURL, "/"),
-		tappedByURL: make(map[string]TapServiceRequest),
-		requestChan: make(chan TapServiceRequest, 100),
 		httpClient:  hc,
 	}
-	go c.service()
 	return c
 }
 
@@ -336,26 +336,28 @@ func (c *client) postAdmission(ctx context.Context, operation string, tapSvc Tap
 	return nil
 }
 
-// service accumulates TapService requests and flushes them to the executor in
-// a batch every 5 seconds, so taps cost one RPC per interval regardless of
-// request rate.
-func (c *client) service() {
-	ticker := time.NewTicker(time.Second * 5)
+// Drain one batch per interval. Producers fill the next map during the
+// RPC. Serial delivery keeps failure accounting in order and bounds the
+// number of outstanding requests even if the executor stops responding.
+func (c *client) service(ticker *time.Ticker) {
 	defer ticker.Stop()
-	for {
-		select {
-		case svcReq := <-c.requestChan:
-			c.tappedByURL[svcReq.ServiceURL] = svcReq
-		case <-ticker.C:
-			if len(c.tappedByURL) == 0 {
-				continue
-			}
+	for range ticker.C {
+		c.tapMu.Lock()
+		batch := c.tappedByURL
+		c.tappedByURL = make(map[string]TapServiceRequest)
+		c.tapMu.Unlock()
 
-			urls := c.tappedByURL
-			c.tappedByURL = make(map[string]TapServiceRequest)
+		c.flushTaps(batch)
 
-			go c.flushTaps(urls)
+		c.tapMu.Lock()
+		if len(c.tappedByURL) == 0 {
+			// Retire under the producer lock so a new tap either keeps this
+			// worker alive or starts another. No permanent client goroutine.
+			c.tappedByURL = nil
+			c.tapMu.Unlock()
+			return
 		}
+		c.tapMu.Unlock()
 	}
 }
 
@@ -373,7 +375,9 @@ func (c *client) flushTaps(urls map[string]TapServiceRequest) {
 		svcReqs = append(svcReqs, req)
 	}
 	c.logger.V(1).Info("tapped services in batch", "service_count", len(urls))
-	err := c._tapService(context.Background(), svcReqs)
+	ctx, cancel := context.WithTimeout(context.Background(), tapInterval)
+	defer cancel()
+	err := c._tapService(ctx, svcReqs)
 	if err == nil {
 		c.tapFailures.Store(0)
 		return
@@ -400,9 +404,9 @@ func (c *client) flushTaps(urls map[string]TapServiceRequest) {
 	}
 }
 
-// TapService sends a TapServiceRequest over the request channel.
+// TapService coalesces liveness updates by address without waiting for HTTP.
 func (c *client) TapService(fnMeta metav1.ObjectMeta, executorType fv1.ExecutorType, serviceURL url.URL) {
-	c.requestChan <- TapServiceRequest{
+	tap := TapServiceRequest{
 		FnMetadata: metav1.ObjectMeta{
 			Name:            fnMeta.Name,
 			Namespace:       fnMeta.Namespace,
@@ -414,6 +418,13 @@ func (c *client) TapService(fnMeta metav1.ObjectMeta, executorType fv1.ExecutorT
 		// pod/service is currently used to serve user function.
 		ServiceURL: serviceURL.String(),
 	}
+	c.tapMu.Lock()
+	defer c.tapMu.Unlock()
+	if c.tappedByURL == nil {
+		c.tappedByURL = make(map[string]TapServiceRequest)
+		go c.service(time.NewTicker(tapInterval))
+	}
+	c.tappedByURL[tap.ServiceURL] = tap
 }
 
 func (c *client) _tapService(ctx context.Context, tapSvcReqs []TapServiceRequest) error {

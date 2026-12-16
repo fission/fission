@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -56,8 +57,6 @@ func newTestClient(sink logr.LogSink, url string) *client {
 	return &client{
 		logger:      logr.New(sink),
 		executorURL: url,
-		tappedByURL: make(map[string]TapServiceRequest),
-		requestChan: make(chan TapServiceRequest, 100),
 		httpClient:  &http.Client{},
 	}
 }
@@ -273,4 +272,75 @@ func TestAddressConfirmation(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestTapBatchDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestClient(&errorRecordingSink{}, "http://executor")
+		c.httpClient.Transport = admissionTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			select {
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			case <-time.After(time.Minute):
+				return nil, errors.New("executor still silent")
+			}
+		})
+		start := time.Now()
+		c.flushTaps(map[string]TapServiceRequest{"pod": {ServiceURL: "http://pod:8888"}})
+		assert.LessOrEqual(t, time.Since(start), 5*time.Second, "batch was still waiting after the next tick")
+		assert.EqualValues(t, 1, c.tapFailures.Load())
+	})
+}
+
+func TestTapWorkerHandoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestClient(&errorRecordingSink{}, "http://executor")
+		fn := &fv1.Function{Name: "fn", Namespace: "default"}
+		batches := make(chan []TapServiceRequest, 4)
+		c.httpClient.Transport = admissionTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			var batch []TapServiceRequest
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&batch))
+			batches <- batch
+			if len(batch) == 1 && batch[0].ServiceURL == "http://first" {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})
+		tap := func(host string) {
+			c.TapService(fn.ObjectMeta, fn.GetExecutorType(), url.URL{Scheme: "http", Host: host})
+		}
+		tap("first")
+		time.Sleep(tapInterval)
+		synctest.Wait()
+		require.Len(t, batches, 1)
+		first := <-batches
+		require.Len(t, first, 1)
+		assert.Equal(t, "http://first", first[0].ServiceURL)
+		for range 200 {
+			go tap("next")
+		}
+		synctest.Wait()
+		assert.Empty(t, batches)
+		time.Sleep(tapInterval)
+		synctest.Wait()
+		require.Len(t, batches, 1)
+		next := <-batches
+		require.Len(t, next, 1)
+		assert.Equal(t, "http://next", next[0].ServiceURL)
+		assert.Zero(t, c.tapFailures.Load())
+		assert.Nil(t, c.tappedByURL)
+		tap("restarted")
+		time.Sleep(tapInterval)
+		synctest.Wait()
+		require.Len(t, batches, 1)
+		restarted := <-batches
+		require.Len(t, restarted, 1)
+		assert.Equal(t, "http://restarted", restarted[0].ServiceURL)
+		assert.Nil(t, c.tappedByURL)
+	})
 }
