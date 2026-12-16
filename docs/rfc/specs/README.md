@@ -125,6 +125,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `tapbatch.tla` | Batched router liveness updates during an executor stall | Executor client |
 | `slotconfirm.tla` | Lost address replies and confirmation timeouts | Executor and router |
 | `poolrelease.tla` | Pool admission IDs, UnTap replay and address reuse | Executor and router |
+| `routerescape.tla` | Escaped path boundaries across retries | Router |
 | `routerretry.tla` | Router retry, stream drain and UnTap ownership | Router |
 | `addressdelivery.tla` | Local pool slot release and router handoff | Pool manager |
 | `leaderreserve.tla` | Reservation ownership and rejection during leadership changes | Pool manager |
@@ -1098,6 +1099,18 @@ See TestDelayedUnTap, TestAddressDelivery and TestAdmissionRoundTrip.
 - The retry variant retains consumed IDs and accepts a duplicate release.
 - The reuse variant accepts an unknown ID after pod replacement or replay.
 - The legacy variant lets an unidentified release consume an identified slot.
+
+## Escaped paths on retry
+
+`routerescape` checks two attempts for every prefix of one to four decoded bytes.
+Each byte occupies one literal byte or three bytes in a percent escape.
+`ExactBoundary` checks the offset where the encoded suffix starts.
+`PreserveEscapes` checks that both attempts reach the same offset in the original path.
+The model assumes valid escapes and leaves slash normalization and URL serialization to the Go tests.
+See `TestRewriteEscapedSuffix`, `FuzzBackendSuffix` and `TestRetryPreservesFunctionPath`.
+
+- The width variant counts every byte as a literal and violates `ExactBoundary`.
+- The retry variant starts at the prior suffix and violates `PreserveEscapes`.
 
 ## Router retry accounting
 

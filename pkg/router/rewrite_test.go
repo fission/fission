@@ -256,3 +256,48 @@ func TestAddForwardedHostHeader(t *testing.T) {
 		})
 	}
 }
+
+func TestRewriteEscapedSuffix(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, path, want string
+		trigger          *fv1.HTTPTrigger
+	}{
+		{"prefix", "/api/a%2Fb", "/a%2Fb", triggerWithPrefix("/api", false)},
+		{"escaped prefix", "/%61pi/a%2fb", "/a%2fb", triggerWithPrefix("/api", false)},
+		{"unicode prefix", "/caf%C3%A9/a%2Fb", "/a%2Fb", triggerWithPrefix("/café", false)},
+		{"trailing slash", "/api/a%2Fb", "/a%2Fb", triggerWithPrefix("/api/", false)},
+		{"escaped separator", "/api%2Fa%2Fb", "/a%2Fb", triggerWithPrefix("/api", false)},
+		{"keep", "/api/a%2Fb", "/api/a%2Fb", triggerWithPrefix("/api", true)},
+		{"internal", "/fission-function/fn:prod/a%2Fb", "/a%2Fb", nil},
+		{"root", "/other/a%2Fb", "/", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const query = "?q=a%2Fb"
+			req := httptest.NewRequestWithContext(t.Context(), "GET", "http://router"+tc.path+query, nil)
+			svc := mustParseURL(t, "http://pod:8888")
+			rewriteFunctionURL(logr.Discard(), req, tc.trigger, []string{"/fission-function/fn"}, svc)
+			decoded, err := url.PathUnescape(tc.want)
+			require.NoError(t, err)
+			assert.Equal(t, decoded, req.URL.Path)
+			assert.Equal(t, tc.want+query, req.URL.RequestURI())
+		})
+	}
+}
+
+// FuzzBackendSuffix splits at a known segment boundary. Escapes in the
+// removed prefix must not shift or change the remaining segment.
+func FuzzBackendSuffix(f *testing.F) {
+	f.Add("café", "order/42")
+	f.Add("a/b", "%2F")
+	f.Add("", "")
+	f.Fuzz(func(t *testing.T, prefix, segment string) {
+		rawPrefix := "/" + url.PathEscape(prefix)
+		rawSuffix := "/" + url.PathEscape(segment)
+		u := &url.URL{Path: "/" + prefix + "/" + segment, RawPath: rawPrefix + rawSuffix}
+		setBackendSuffix(u, "/"+segment)
+		assert.Equal(t, "/"+segment, u.Path)
+		assert.Equal(t, rawSuffix, u.EscapedPath())
+	})
+}

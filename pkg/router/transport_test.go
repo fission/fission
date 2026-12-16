@@ -135,6 +135,7 @@ func TestRoundTripProxiesToResolvedAddress(t *testing.T) {
 func TestRoundTripRetriesDialErrorThenSucceeds(t *testing.T) {
 	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/item%2F42?x=a%2Fb", r.RequestURI)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
@@ -146,7 +147,7 @@ func TestRoundTripRetriesDialErrorThenSucceeds(t *testing.T) {
 
 	resolver := &scriptedResolver{answers: []*url.URL{dead, live}, fromCache: true}
 	rrt := newTestRRT(resolver, &nopTapper{}, 5, 1)
-	req := httptest.NewRequest("GET", "http://router.example/fission-function/fn", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://router.example/fission-function/fn/item%2F42?x=a%2Fb", nil)
 
 	resp, err := rrt.RoundTrip(req)
 	require.NoError(t, err)

@@ -197,7 +197,7 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 	// across the retry loop, so every re-resolve ranks the same owner AND
 	// agrees with whatever weighted pick already consumed it.
 	stickyKey := roundTripper.stickyKey
-	originalPath := req.URL.Path
+	originalPath, originalRawPath := req.URL.Path, req.URL.RawPath
 
 	// set the timeout for transport context
 	addForwardedHostHeader(req)
@@ -327,7 +327,7 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 			}
 			// A previous dial may already have stripped the trigger or
 			// function prefix. Always rewrite the original route exactly once.
-			req.URL.Path = originalPath
+			req.URL.Path, req.URL.RawPath = originalPath, originalRawPath
 			rewriteFunctionURL(logger, req, roundTripper.trigger, bases, roundTripper.serviceURL)
 		}
 

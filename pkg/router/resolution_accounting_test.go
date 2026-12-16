@@ -173,6 +173,7 @@ func TestRetryPreservesFunctionPath(t *testing.T) {
 	}{
 		{"internal", "/fission-function/fn/orders/42", "", "/orders/42"},
 		{"alias", "/fission-function/default/fn:prod/orders/42", "", "/orders/42"},
+		{"encoded suffix", "/api/order%2F42", "/api", "/order%2F42"},
 		{"repeated prefix", "/api/api/orders", "/api", "/api/orders"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -115,8 +115,8 @@ func trimFunctionPrefix(path string, bases []string) (trimmed string, ok bool) {
 //     trimFunctionPrefix;
 //  3. otherwise the request is forwarded to the root path.
 //
-// The query string (req.URL.RawQuery) is left intact; only req.URL.Path is
-// manipulated. The request host is overwritten with the service host, or the
+// The query string and escaping of the remaining path are preserved.
+// The request host is overwritten with the service host, or the
 // request would be blocked in some situations (e.g. istio-proxy).
 //
 // bases is the backend function's hoisted functionURLBases result (see
@@ -135,21 +135,17 @@ func rewriteFunctionURL(logger logr.Logger, req *http.Request, trigger *fv1.HTTP
 	case trigger != nil && trigger.Spec.Prefix != nil && *trigger.Spec.Prefix != "":
 		prefixTrim = *trigger.Spec.Prefix
 		keepPrefix = trigger.Spec.KeepPrefix
+		suffix := req.URL.Path
 		if !keepPrefix {
-			req.URL.Path = strings.TrimPrefix(req.URL.Path, prefixTrim)
+			suffix = strings.TrimPrefix(suffix, prefixTrim)
 		}
-		if !strings.HasPrefix(req.URL.Path, "/") {
-			req.URL.Path = "/" + req.URL.Path
-		}
+		setBackendSuffix(req.URL, suffix)
 	default:
 		if trimmed, ok := trimFunctionPrefix(req.URL.Path, bases); ok {
 			prefixTrim = req.URL.Path[:len(req.URL.Path)-len(trimmed)]
-			req.URL.Path = trimmed
-			if req.URL.Path == "" {
-				req.URL.Path = "/"
-			}
+			setBackendSuffix(req.URL, trimmed)
 		} else {
-			req.URL.Path = "/"
+			req.URL.Path, req.URL.RawPath = "/", ""
 		}
 	}
 
@@ -159,6 +155,35 @@ func rewriteFunctionURL(logger logr.Logger, req *http.Request, trigger *fv1.HTTP
 		"hitURL", req.URL.Path)
 
 	req.Host = serviceURL.Host
+}
+
+// setBackendSuffix keeps a decoded suffix of u.Path and ensures a literal
+// leading slash on the wire. Leaving RawPath at its original length makes
+// net/url discard it, turning embedded encoded slashes into path separators.
+func setBackendSuffix(u *url.URL, suffix string) {
+	if u.RawPath != "" {
+		// EscapedPath validates RawPath against Path before we slice it.
+		// Each percent escape accounts for one byte of the decoded prefix.
+		raw := u.EscapedPath()
+		for range len(u.Path) - len(suffix) {
+			if raw[0] == '%' {
+				raw = raw[3:]
+			} else {
+				raw = raw[1:]
+			}
+		}
+		if !strings.HasPrefix(raw, "/") {
+			if strings.HasPrefix(suffix, "/") {
+				raw = raw[3:] // The leading slash was encoded.
+			}
+			raw = "/" + raw
+		}
+		u.RawPath = raw
+	}
+	if !strings.HasPrefix(suffix, "/") {
+		suffix = "/" + suffix
+	}
+	u.Path = suffix
 }
 
 // addForwardedHostHeader add "forwarded host" to request header
