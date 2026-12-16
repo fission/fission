@@ -377,6 +377,9 @@ func (r *PackageReconciler) build(ctx context.Context, pkg *fv1.Package) (ctrl.R
 		return ctrl.Result{RequeueAfter: convergeRequeueInterval}, nil
 	}
 
+	// The spec update advances the Package version. Carry that version
+	// through both success and failure on clusters with older CRDs.
+	pkg = published
 	logger.Info("starting package info update")
 	fnList, err := r.fissionClient.CoreV1().Functions(pkg.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {

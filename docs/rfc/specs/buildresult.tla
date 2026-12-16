@@ -1,7 +1,7 @@
 --------------------------- MODULE buildresult ---------------------------
 (* One build of A. Each write represents a fresh read and conditional
    update. A conflicting write invalidates the read and forces a retry. *)
-CONSTANTS CheckInput, CheckOwner, RetryFailure, Recheck
+CONSTANTS CheckInput, CheckOwner, CheckAttempt, RetryFailure, Recheck
 VARIABLES success, live, phase, seen, stale
 vars == <<success, live, phase, seen, stale>>
 Init ==
@@ -12,7 +12,7 @@ Init ==
 Writes == {"spec", "status"}
 Edit ==
     /\ live = "A" /\ phase \in Writes
-    /\ live' \in {"B", "replacement", "pending"}
+    /\ live' \in {"B", "replacement", "pending", "resumed"}
     /\ UNCHANGED <<success, phase, seen, stale>>
 
 Read ==
@@ -24,6 +24,7 @@ Write ==
     /\ phase \in Writes /\ seen # "none"
     /\ LET valid == /\ (CheckInput => seen # "B")
                     /\ (CheckOwner => seen \notin {"replacement", "pending"})
+                    /\ (CheckAttempt => seen # "resumed")
            conflict == Recheck /\ seen # live
        IN /\ phase' = IF conflict THEN phase
                       ELSE IF valid THEN IF phase = "spec" THEN "status" ELSE "done"

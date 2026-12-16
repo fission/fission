@@ -19,6 +19,9 @@ import (
 type PackageStatusApplyConfiguration struct {
 	// BuildStatus is the package build status.
 	BuildStatus *corev1.BuildStatus `json:"buildstatus,omitempty"`
+	// BuildAttemptID identifies the manager attempt that owns a running
+	// build. A restart replaces it even when the inputs are identical.
+	BuildAttemptID *string `json:"buildAttemptID,omitempty"`
 	// BuildLog stores build log during the compilation.
 	BuildLog *string `json:"buildlog,omitempty"`
 	// ContentHash fingerprints the package's INPUT content (RFC-0029 §3):
@@ -67,6 +70,14 @@ func PackageStatus() *PackageStatusApplyConfiguration {
 // If called multiple times, the BuildStatus field is set to the value of the last call.
 func (b *PackageStatusApplyConfiguration) WithBuildStatus(value corev1.BuildStatus) *PackageStatusApplyConfiguration {
 	b.BuildStatus = &value
+	return b
+}
+
+// WithBuildAttemptID sets the BuildAttemptID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BuildAttemptID field is set to the value of the last call.
+func (b *PackageStatusApplyConfiguration) WithBuildAttemptID(value string) *PackageStatusApplyConfiguration {
+	b.BuildAttemptID = &value
 	return b
 }
 

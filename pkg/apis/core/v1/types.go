@@ -1083,6 +1083,11 @@ type (
 		// +kubebuilder:validation:Enum="";pending;running;succeeded;failed;none
 		BuildStatus BuildStatus `json:"buildstatus,omitempty"`
 
+		// BuildAttemptID identifies the manager attempt that owns a running
+		// build. A restart replaces it even when the inputs are identical.
+		// +optional
+		BuildAttemptID string `json:"buildAttemptID,omitempty"`
+
 		// BuildLog stores build log during the compilation.
 		// +optional
 		BuildLog string `json:"buildlog,omitempty"` // output of the build (errors etc)

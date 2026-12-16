@@ -679,3 +679,81 @@ func TestBuildImplicitEnvironment(t *testing.T) {
 	assert.Equal(t, fv1.BuildStatusPending, got.Status.BuildStatus, got.Status.BuildLog)
 	assert.Equal(t, r.podPollInterval, result.RequeueAfter)
 }
+
+func TestSupersededBuildAttempt(t *testing.T) {
+	t.Parallel()
+	pkg := sourcePkg("p", fv1.BuildStatusPending)
+	fc := newFissionFake(pkg)
+	ctx := t.Context()
+	logger := loggerfactory.GetLogger()
+	first, err := updatePackage(ctx, logger, fc, pkg, fv1.BuildStatusRunning, "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	// A new manager resumes the same running Package after a leadership change.
+	second, err := updatePackage(ctx, logger, fc, first, fv1.BuildStatusRunning, "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, second)
+	stale, err := publishDeployment(ctx, fc, first, &fetcher.ArchiveUploadResponse{ArchiveDownloadUrl: "http://example/old.zip"})
+	require.NoError(t, err)
+	assert.Nil(t, stale, "a retired attempt published its archive")
+	failed, err := updatePackage(ctx, logger, fc, first, fv1.BuildStatusFailed, "old failure", nil)
+	require.NoError(t, err)
+	assert.Nil(t, failed, "a retired attempt marked its successor failed")
+	live, err := fc.CoreV1().Packages(pkg.Namespace).Get(ctx, pkg.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, second, live)
+}
+
+func TestAttemptChangesDuringPublish(t *testing.T) {
+	t.Parallel()
+	for _, step := range []string{"archive", "success", "failure"} {
+		t.Run(step, func(t *testing.T) {
+			t.Parallel()
+			built := sourcePkg("p", fv1.BuildStatusRunning)
+			built.Status.BuildAttemptID = "first"
+			fc := newFissionFake(built)
+			next := built.DeepCopy()
+			next.Status.BuildAttemptID = "second"
+			writes := 0
+			fc.PrependReactor("update", "packages", func(a ktesting.Action) (bool, runtime.Object, error) {
+				writes++
+				if writes > 1 {
+					return false, nil, nil
+				}
+				require.NoError(t, fc.Tracker().Update(a.GetResource(), next, next.Namespace))
+				return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), built.Name, nil)
+			})
+			var result *fv1.Package
+			var err error
+			if step == "archive" {
+				result, err = publishDeployment(t.Context(), fc, built, &fetcher.ArchiveUploadResponse{ArchiveDownloadUrl: "http://example/result.zip"})
+			} else {
+				status := fv1.BuildStatusSucceeded
+				if step == "failure" {
+					status = fv1.BuildStatusFailed
+				}
+				result, err = updatePackage(t.Context(), loggerfactory.GetLogger(), fc, built, status, "", nil)
+			}
+			require.NoError(t, err)
+			assert.Nil(t, result)
+			assert.Equal(t, 1, writes)
+			live, err := fc.CoreV1().Packages(next.Namespace).Get(t.Context(), next.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, next, live)
+		})
+	}
+}
+
+func TestPrunedAttemptNeedsNewRevision(t *testing.T) {
+	t.Parallel()
+	pkg := sourcePkg("p", fv1.BuildStatusRunning)
+	pkg.ResourceVersion = "unchanged"
+	fc := newFissionFake(pkg)
+	fc.PrependReactor("update", "packages", func(a ktesting.Action) (bool, runtime.Object, error) {
+		require.Equal(t, "status", a.GetSubresource())
+		return true, pkg.DeepCopy(), nil
+	})
+	got, err := updatePackage(t.Context(), loggerfactory.GetLogger(), fc, pkg, fv1.BuildStatusRunning, "", nil)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}

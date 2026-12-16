@@ -624,7 +624,11 @@ It excludes opted-out Functions, concurrent edits to the Functions and source bu
 `buildresult` follows one build from completion to its final Package write.
 Success writes the archive and then the status.
 Failure writes only the status.
-A source edit, replacement UID or new build request can occur before either read or commit.
+A source edit, replacement UID, new build request or resumed attempt can occur before either read or commit.
+A resumed attempt has the same Package UID, inputs and running status.
+The manager compares the attempt ID before each write.
+With an older CRD that drops this field, any change to the running Package resource version requires a fresh reconciliation.
+A successful archive write supplies the version for the final status update.
 A resource version conflict forces a fresh read.
 `CurrentBuild` checks each write separately.
 `ChangedInputRetried` and `NoSpuriousRetry` check the choice to requeue.
@@ -1362,6 +1366,7 @@ are **expected to fail** — each documents why a guard exists:
 - `pkgrollback-checkfinish.cfg` commits a superseded revision and violates `Current`.
 - `pkgrollback-stabletarget.cfg` rolls a Function again after a status-only write and violates `Stable`.
 - `buildresult-input.cfg` accepts a changed source and violates `CurrentBuild`.
+- `buildresult-attempt.cfg` accepts a result from a previous running attempt and violates `CurrentBuild`.
 - `buildresult-owner.cfg` accepts a replacement or a new build request and violates `CurrentBuild`.
 - `buildresult-conflict.cfg` commits a stale read and violates `CurrentBuild`.
 - `buildresult-failed.cfg` drops a retry after failure and violates `ChangedInputRetried`.

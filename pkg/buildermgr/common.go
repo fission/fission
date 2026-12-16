@@ -214,6 +214,18 @@ func currentBuild(ctx context.Context, fissionClient versioned.Interface, pkg *f
 	if err != nil {
 		return nil, err
 	}
+	if pkg.Status.BuildStatus == fv1.BuildStatusRunning {
+		// A resumed build can have identical inputs and status. A conflict
+		// must never let its predecessor adopt the new attempt on retry.
+		if fresh.Status.BuildAttemptID != pkg.Status.BuildAttemptID {
+			return nil, nil
+		}
+		// Older CRDs prune the attempt ID. In that case any intervening
+		// Package write requires a new reconciliation.
+		if pkg.Status.BuildAttemptID == "" && fresh.ResourceVersion != pkg.ResourceVersion {
+			return nil, nil
+		}
+	}
 	if fresh.UID != pkg.UID || fresh.DeletionTimestamp != nil ||
 		fresh.Status.BuildStatus != pkg.Status.BuildStatus ||
 		fresh.Spec.Environment != pkg.Spec.Environment || fresh.Spec.BuildCommand != pkg.Spec.BuildCommand ||
@@ -266,6 +278,10 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 	// append upload errors after the builder applies its own limit.
 	buildLogs = builder.LimitBuildLog(buildLogs)
 	builtHash := PackageContentHash(pkg.Spec)
+	var attempt string
+	if status == fv1.BuildStatusRunning {
+		attempt = uniuri.NewLen(24)
+	}
 	var updated *fv1.Package
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fresh, gerr := currentBuild(ctx, fissionClient, pkg)
@@ -279,6 +295,7 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 		// may return an empty object.
 		fresh.Status = fv1.PackageStatus{
 			BuildStatus:         status,
+			BuildAttemptID:      attempt,
 			BuildLog:            buildLogs,
 			LastUpdateTimestamp: metav1.Time{Time: time.Now().UTC()},
 			Conditions:          existingConds,
@@ -290,6 +307,11 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 		setPackageOCIPublishCondition(&fresh.Status, uploadResp, fresh.Generation)
 		result, uerr := packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
 		if uerr == nil {
+			// With a pruning CRD two starts in one timestamp tick can
+			// produce an unchanged status. Wait for a distinct revision.
+			if attempt != "" && result.Status.BuildAttemptID == "" && result.ResourceVersion == fresh.ResourceVersion {
+				return nil
+			}
 			updated = result
 		}
 		return uerr

@@ -329,6 +329,11 @@ spec:
           status:
             description: Status indicates the build status of package.
             properties:
+              buildAttemptID:
+                description: |-
+                  BuildAttemptID identifies the manager attempt that owns a running
+                  build. A restart replaces it even when the inputs are identical.
+                type: string
               buildlog:
                 description: BuildLog stores build log during the compilation.
                 type: string
