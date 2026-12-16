@@ -28,8 +28,8 @@ import (
 )
 
 // CreateOrGetDeployment waits for a new Deployment or reconciles the current one.
-// Only the worker whose Create succeeded owns cleanup on a readiness timeout.
-func CreateOrGetDeployment(ctx context.Context, kube kubernetes.Interface, logger logr.Logger, instanceID, namespace string, desired *appsv1.Deployment, timeout int) (*appsv1.Deployment, error) {
+// A successful Create returns its UID even when the subsequent wait fails.
+func CreateOrGetDeployment(ctx context.Context, kube kubernetes.Interface, logger logr.Logger, instanceID, namespace string, desired *appsv1.Deployment, timeout int) (*appsv1.Deployment, types.UID, error) {
 	deployments := kube.AppsV1().Deployments(namespace)
 	minScale := desiredReplicas(desired)
 	current, err := deployments.Get(ctx, desired.Name, metav1.GetOptions{})
@@ -38,7 +38,8 @@ func CreateOrGetDeployment(ctx context.Context, kube kubernetes.Interface, logge
 		current, err = deployments.Create(ctx, desired, metav1.CreateOptions{})
 		if err == nil {
 			otelUtils.SpanTrackEvent(ctx, "deploymentCreated", otelUtils.GetAttributesForDeployment(current)...)
-			return WaitForDeployment(ctx, kube, logger, current, minScale, timeout)
+			latest, waitErr := WaitForDeployment(ctx, kube, logger, current, minScale, timeout)
+			return latest, current.UID, waitErr
 		}
 		if k8serrors.IsAlreadyExists(err) {
 			raceErr = err
@@ -51,11 +52,11 @@ func CreateOrGetDeployment(ctx context.Context, kube kubernetes.Interface, logge
 	if err != nil {
 		// Preserve AlreadyExists so a failed read or update cannot trigger deletion by name.
 		if raceErr != nil {
-			return nil, fmt.Errorf("%w: reconciling deployment: %w", raceErr, err)
+			return nil, "", fmt.Errorf("%w: reconciling deployment: %w", raceErr, err)
 		}
-		return nil, err
+		return nil, "", err
 	}
-	return current, nil
+	return current, "", nil
 }
 
 func reconcileDeployment(ctx context.Context, kube kubernetes.Interface, logger logr.Logger, instanceID string, current, desired *appsv1.Deployment, minScale int32, timeout int) (*appsv1.Deployment, error) {

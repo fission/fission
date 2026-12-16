@@ -11,6 +11,7 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -31,10 +32,10 @@ func (cn *Container) getSvPort(fn *fv1.Function) (port int32, err error) {
 	return fn.Spec.PodSpec.Containers[0].Ports[0].ContainerPort, nil
 }
 
-func (cn *Container) createOrGetSvc(ctx context.Context, fn *fv1.Function, deployLabels map[string]string, deployAnnotations map[string]string, svcName string, svcNamespace string) (*apiv1.Service, error) {
+func (cn *Container) createOrGetSvc(ctx context.Context, fn *fv1.Function, deployLabels map[string]string, deployAnnotations map[string]string, svcName string, svcNamespace string) (*apiv1.Service, types.UID, error) {
 	targetPort, err := cn.getSvPort(fn)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	logger := otelUtils.LoggerWithTraceID(ctx, cn.logger)
 	var ownerReferences []metav1.OwnerReference
@@ -73,12 +74,13 @@ func (cn *Container) createOrGetSvc(ctx context.Context, fn *fv1.Function, deplo
 
 	svc, created, err := util.CreateOrAdoptService(ctx, cn.kubernetesClient, logger, cn.instanceID, svcNamespace, service)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if created {
 		otelUtils.SpanTrackEvent(ctx, "svcCreated", otelUtils.GetAttributesForSvc(svc)...)
+		return svc, svc.UID, nil
 	}
-	return svc, nil
+	return svc, "", nil
 }
 
 func (cn *Container) deleteSvc(ctx context.Context, ns string, name string) error {

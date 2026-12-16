@@ -101,6 +101,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `deploymentcache.tla` | Address sharing and deletion of deployment cache entries | Newdeploy and container executors |
 | `deployhit.tla` | Cached Service and Deployment identity | Container and newdeploy executors |
 | `createrace.tla` | Concurrent creation of Services, Deployments and autoscalers | Container and newdeploy executors |
+| `createrollback.tla` | Rollback after failed specialization | Container and newdeploy executors |
 | `scalestart.tla` | Cold starts and concurrent scaling | Container and newdeploy executors |
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
@@ -907,6 +908,15 @@ Only a worker that created a Deployment can request cleanup after a readiness ti
 An autoscaler must have the requested replica limits and target before the worker returns it.
 The model abstracts the other worker into the outcome of the Kubernetes API calls.
 
+## Rollback after failed specialization
+
+`createrollback` starts when a failure requires cleanup.
+The worker can own a Service, a Deployment, both or neither.
+The autoscaler is the final operation, so a failed step never gives the worker an autoscaler to remove.
+The model allows one replacement before deletion and an expired request context.
+It assumes the API processes each delete with its UID precondition within the cleanup deadline.
+It excludes changes to an object that retains its UID and explicit function deletion.
+
 ## Deployment scale-up
 
 `scalestart` models a cold start that requests a minimum replica count and a function update that preserves the count.
@@ -1116,6 +1126,9 @@ are **expected to fail** — each documents why a guard exists:
 - `createrace-rejectdeleting.cfg` accepts a terminating object and violates `Live`.
 - `createrace-protectmissing.cfg` permits cleanup after a failed read of the winning object and violates `OwnedCleanup`.
 - `createrace-fixtarget.cfg` leaves the autoscaler pointed at the wrong Deployment and violates `Target`.
+- `createrollback-record.cfg` schedules deletion of objects the worker did not create and violates `OwnsDeletes`.
+- `createrollback-uid.cfg` deletes a replacement by name and violates `PreserveReplacement`.
+- `createrollback-context.cfg` reuses an expired context and violates `FinishCleanup`.
 - `scalestart-scaleversion.cfg` scales from a stale deployment read and violates `PreserveScale`.
 - `scalestart-specversion.cfg` writes a stale replica count with a function update and violates `PreserveScale`.
 - `scalestart-checkminimum.cfg` ignores a higher replica count after a conflict and violates `PreserveScale`.

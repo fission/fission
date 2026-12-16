@@ -422,13 +422,6 @@ func (deploy *NewDeploy) fnCreate(ctx context.Context, fn *fv1.Function) (*fscac
 			fmt.Sprintf("function %s is being deleted, not creating service", k8sCache.MetaObjectToName(fn)))
 	}
 
-	cleanupFunc := func(ctx context.Context, ns string, name string) {
-		err := deploy.cleanupNewdeploy(ctx, ns, name)
-		if err != nil {
-			deploy.logger.Error(err, "received error while cleaning function resources",
-				"namespace", ns, "name", name)
-		}
-	}
 	env, err := deploy.functionEnvironment(ctx, fn)
 	if err != nil {
 		return nil, err
@@ -449,12 +442,9 @@ func (deploy *NewDeploy) fnCreate(ctx context.Context, fn *fv1.Function) (*fscac
 	// then deployment) to take advantage of waiting time.
 	// Transient executor errors are not written to Function.Status; see
 	// the analogous note in pkg/executor/executortype/poolmgr/gp.go.
-	svc, err := deploy.createOrGetSvc(ctx, fn, deployLabels, deployAnnotations, objName, ns)
+	svc, serviceUID, err := deploy.createOrGetSvc(ctx, fn, deployLabels, deployAnnotations, objName, ns)
 	if err != nil {
 		deploy.logger.Error(err, "error creating service", "service", objName)
-		if destroyOnCreateError(err) {
-			go cleanupFunc(context.Background(), ns, objName)
-		}
 		return nil, fmt.Errorf("error creating service %s: %w", objName, err)
 	}
 	// Absolute FQDN, deliberately: the router dials this on every proxied
@@ -462,11 +452,11 @@ func (deploy *NewDeploy) fnCreate(ctx context.Context, fn *fv1.Function) (*fscac
 	// search-path walk is what melts down in-cluster DNS under load.
 	svcAddress := utils.ServiceFQDN(svc.Name, svc.Namespace)
 
-	depl, err := deploy.createOrGetDeployment(ctx, fn, env, objName, deployLabels, deployAnnotations, ns)
+	depl, deploymentUID, err := deploy.createOrGetDeployment(ctx, fn, env, objName, deployLabels, deployAnnotations, ns)
 	if err != nil {
 		deploy.logger.Error(err, "error creating deployment", "deployment", objName)
 		if destroyOnCreateError(err) {
-			go cleanupFunc(context.Background(), ns, objName)
+			go executorUtils.RollbackCreate(ctx, deploy.kubernetesClient, deploy.logger, ns, objName, serviceUID, deploymentUID)
 		}
 		return nil, fmt.Errorf("error creating deployment %s: %w", objName, err)
 	}
@@ -476,7 +466,7 @@ func (deploy *NewDeploy) fnCreate(ctx context.Context, fn *fv1.Function) (*fscac
 	mainContainerName, err := deploy.mainContainerName(env)
 	if err != nil {
 		if destroyOnCreateError(err) {
-			go cleanupFunc(context.Background(), ns, objName)
+			go executorUtils.RollbackCreate(ctx, deploy.kubernetesClient, deploy.logger, ns, objName, serviceUID, deploymentUID)
 		}
 		return nil, fmt.Errorf("error resolving main container for HPA %s: %w", objName, err)
 	}
@@ -485,7 +475,7 @@ func (deploy *NewDeploy) fnCreate(ctx context.Context, fn *fv1.Function) (*fscac
 	if err != nil {
 		deploy.logger.Error(err, "error creating HPA", "hpa", objName)
 		if destroyOnCreateError(err) {
-			go cleanupFunc(context.Background(), ns, objName)
+			go executorUtils.RollbackCreate(ctx, deploy.kubernetesClient, deploy.logger, ns, objName, serviceUID, deploymentUID)
 		}
 		return nil, fmt.Errorf("error creating HPA %s: %w", objName, err)
 	}

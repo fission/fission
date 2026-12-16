@@ -160,7 +160,7 @@ func TestServiceCreationRace(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.True(t, created)
+			assert.False(t, created, "a losing worker does not own the Service")
 			assert.Equal(t, svc.UID, got.UID)
 			assert.Equal(t, want.Spec.Selector, got.Spec.Selector)
 			assert.Equal(t, want.Annotations, got.Annotations)

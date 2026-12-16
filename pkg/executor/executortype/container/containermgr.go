@@ -312,13 +312,6 @@ func (caaf *Container) fnCreate(ctx context.Context, fn *fv1.Function) (*fscache
 			fmt.Sprintf("function %s is being deleted, not creating service", k8sCache.MetaObjectToName(fn)))
 	}
 
-	cleanupFunc := func(ns string, name string) {
-		err := caaf.cleanupContainer(ctx, ns, name)
-		if err != nil {
-			caaf.logger.Error(err, "received error while cleaning function resources",
-				"namespace", ns, "name", name)
-		}
-	}
 	objName := caaf.getObjName(fn)
 	deployLabels := caaf.getDeployLabels(fn.ObjectMeta)
 	deployAnnotations := caaf.getDeployAnnotations(fn.ObjectMeta)
@@ -334,23 +327,20 @@ func (caaf *Container) fnCreate(ctx context.Context, fn *fv1.Function) (*fscache
 	// then deployment) to take advantage of waiting time.
 	// Transient executor errors are not written to Function.Status; see
 	// the analogous note in pkg/executor/executortype/poolmgr/gp.go.
-	svc, err := caaf.createOrGetSvc(ctx, fn, deployLabels, deployAnnotations, objName, ns)
+	svc, serviceUID, err := caaf.createOrGetSvc(ctx, fn, deployLabels, deployAnnotations, objName, ns)
 	if err != nil {
 		caaf.logger.Error(err, "error creating service", "service", objName)
-		if destroyOnCreateError(err) {
-			go cleanupFunc(ns, objName)
-		}
 		return nil, fmt.Errorf("error creating service %s: %w", objName, err)
 	}
 	// Absolute FQDN — same rationale as the newdeploy site: keep the
 	// router's per-request dials off the resolv.conf search path.
 	svcAddress := utils.ServiceFQDN(svc.Name, svc.Namespace)
 
-	depl, err := caaf.createOrGetDeployment(ctx, fn, objName, deployLabels, deployAnnotations, ns)
+	depl, deploymentUID, err := caaf.createOrGetDeployment(ctx, fn, objName, deployLabels, deployAnnotations, ns)
 	if err != nil {
 		caaf.logger.Error(err, "error creating deployment", "deployment", objName)
 		if destroyOnCreateError(err) {
-			go cleanupFunc(ns, objName)
+			go executorUtils.RollbackCreate(ctx, caaf.kubernetesClient, caaf.logger, ns, objName, serviceUID, deploymentUID)
 		}
 		return nil, fmt.Errorf("error creating deployment %s: %w", objName, err)
 	}
@@ -361,7 +351,7 @@ func (caaf *Container) fnCreate(ctx context.Context, fn *fv1.Function) (*fscache
 	if err != nil {
 		caaf.logger.Error(err, "error creating HPA", "hpa", objName)
 		if destroyOnCreateError(err) {
-			go cleanupFunc(ns, objName)
+			go executorUtils.RollbackCreate(ctx, caaf.kubernetesClient, caaf.logger, ns, objName, serviceUID, deploymentUID)
 		}
 		return nil, fmt.Errorf("error creating HPA %s: %w", objName, err)
 	}

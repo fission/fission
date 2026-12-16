@@ -28,9 +28,8 @@ import (
 // desired Service is created, tolerating a racing AlreadyExists by re-reading
 // the winner.
 //
-// created reports whether the not-found/create path was taken, so the caller
-// can emit its own create span event (the newdeploy and container managers use
-// different event names). desired must be fully populated by the caller.
+// created is true only when this worker created the Service.
+// A worker that adopted or found a Service cannot roll it back.
 //
 // Shared by the newdeploy and container managers, whose per-function Service
 // adoption logic was otherwise byte-identical.
@@ -60,7 +59,7 @@ func CreateOrAdoptService(ctx context.Context, kubeClient kubernetes.Interface, 
 	}
 	if svc.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] == instanceID &&
 		svc.Labels[fv1.MANAGED_BY_LABEL] == fv1.MANAGED_BY_VALUE {
-		return svc, createPath, nil
+		return svc, false, nil
 	}
 	svc.Annotations = desired.Annotations
 	svc.Labels = desired.Labels
@@ -76,5 +75,5 @@ func CreateOrAdoptService(ctx context.Context, kubeClient kubernetes.Interface, 
 		logger.Error(err, "error adopting service", "service", desired.Name, "ns", namespace)
 		return nil, false, err
 	}
-	return svc, createPath, nil
+	return svc, false, nil
 }
