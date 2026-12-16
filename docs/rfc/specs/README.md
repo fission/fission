@@ -64,6 +64,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
 | `coldowner.tla` | Function identity after pool specialization | Executor |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
+| `specializeretry.tla` | Executor and fetcher retries during runtime startup | Fetcher |
 | `fetchrecovery.tla` | Recovery of interrupted fetches after container restart | Fetcher |
 | `fetchstage.tla` | Overlapping archive downloads and publication | Fetcher |
 | `buildfiles.tla` | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
@@ -564,6 +565,28 @@ The parent drains a shared pipe and waits for the command before returning.
 The model excludes descendants that leave the process group, I/O errors and a blocked pod log sink.
 `TestBuildOutput` exercises the real pipes.
 `TestCancelBuildProcessGroup` checks that cancellation also closes the child's output.
+
+## Runtime specialization retries
+
+`specializeretry` follows one executor request through at most two fetcher attempts.
+The runtime startup budget is two abstract ticks.
+A dial failure can consume a request body without delivering it.
+`CompleteBody` checks that the next dial receives the original payload.
+`InBudget` stops new attempts at the startup deadline.
+The deadline covers dialing and backoff.
+Once connected, the caller controls how long the runtime can load the function.
+`SingleLoad` counts a connected request as delivered, including when the client loses the reply.
+`PreparationRetry` checks that a transient preparation error still permits another attempt.
+This model excludes independent executor calls, image-volume pods that bypass the fetcher and retries by intermediaries.
+
+The fetcher returns `X-Fission-Specialize-Retry: before-load` on preparation errors.
+An updated executor retries transient responses only with this signal.
+An older fetcher cannot supply the signal, so an updated executor stops on its HTTP errors.
+Upgrade both components to retain preparation retries and prevent duplicate runtime calls.
+This change leaves archive fetch and upload retries intact.
+`TestSpecializeRuntimeRetry` checks the timer and both wire formats.
+`TestSpecializationReplay` checks client retry decisions.
+`TestSpecializeRetryProtocol` exercises both loops over HTTP.
 
 ## Fetcher restart
 
@@ -1384,6 +1407,12 @@ are **expected to fail** — each documents why a guard exists:
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.
+- `specializeretry-reader.cfg` reuses a consumed body and violates `CompleteBody`.
+- `specializeretry-late.cfg` retries after the startup budget and violates `InBudget`.
+- `specializeretry-connected.cfg` repeats a connected POST and violates `SingleLoad`.
+- `specializeretry-ambiguous.cfg` retries an uncertain response and violates `SingleLoad`.
+- `specializeretry-redirect.cfg` forwards a second load and violates `SingleLoad`.
+- `specializeretry-prepare.cfg` disables a safe preparation retry and violates `PreparationRetry`.
 - `fetchrecovery-active.cfg` ignores the lock and violates `Protected`.
 - `fetchrecovery-foreign.cfg` accepts a missing marker and violates `Protected`.
 - `fetchrecovery-swap.cfg` skips the marker identity check and violates `Protected`.
