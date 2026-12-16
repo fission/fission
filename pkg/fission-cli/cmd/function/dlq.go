@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -217,15 +218,22 @@ func (opts *dlqSubCommand) redrive(input cli.Input) error {
 	if len(ids) == 0 {
 		return errors.New("nothing to redrive")
 	}
-	body, err := json.Marshal(dlqRedriveReq{IDs: ids})
-	if err != nil {
-		return err
+	// Finish listing before any mutation. A page of store-generated IDs
+	// fits both the router's 1 MiB body limit and the SQL parameter limit.
+	var confirmed int64
+	for batch := range slices.Chunk(ids, dlqPageSize) {
+		body, err := json.Marshal(dlqRedriveReq{IDs: batch})
+		if err != nil {
+			return fmt.Errorf("encoding redrive batch after %d confirmed redrives: %w", confirmed, err)
+		}
+		var resp dlqMutateResp
+		if err := dlqCall(opts, input, http.MethodPost, dlqAPIRedrive, nil, body, &resp); err != nil {
+			return fmt.Errorf("redrive stopped after %d confirmed redrives: %w", confirmed, err)
+		}
+		// Concurrent operators can already have moved some IDs.
+		confirmed += resp.Count
 	}
-	var resp dlqMutateResp
-	if err := dlqCall(opts, input, http.MethodPost, dlqAPIRedrive, nil, body, &resp); err != nil {
-		return err
-	}
-	fmt.Printf("redrove %d dead-lettered invocation(s)\n", resp.Count)
+	fmt.Printf("redrove %d dead-lettered invocation(s)\n", confirmed)
 	return nil
 }
 

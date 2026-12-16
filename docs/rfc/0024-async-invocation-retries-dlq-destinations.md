@@ -84,7 +84,8 @@ Webhook validation: destination exclusivity, backoff bounds, a destination-chain
   If the function limit is below the queue limit, a recovery lease can exceed the function limit.
   The dispatcher then dead-letters the message without another function call.
   The queue records the recovery lease, while the failure destination reports the function attempt limit and a zero response status.
-  An explicit redrive resets the attempt count.
+  An explicit redrive resets the attempt count and preserves the original enqueue time.
+  An invocation older than MaxAge returns to the dead-letter queue without calling the function.
 - Destination envelope (Lambda-shaped):
 
 ```json
@@ -106,6 +107,9 @@ Function destinations are themselves enqueued async (depth+1); topic destination
 - **Trigger mode:** `fission route create|update --invocation-mode async` sets `httptrigger.spec.invocationMode`, forcing async for every request through that trigger (for callers that cannot set the header).
 - **DLQ:** default DLQ is the statestore dead-letter table (`Queue.DeadLetters`/`Redrive`/`Purge`), so the feature is complete with zero brokers.
   `fission function dlq list [--namespace <ns>] [--limit N]` (id, namespace, function, reason, attempts, died; pages the API so a large DLQ is fully traversed), `show --id <id>` (full envelope), `redrive --id <id>|--all` (re-enqueue with attempts reset; reports the count actually re-enqueued), `purge`.
+  The CLI lists all IDs before it sends redrive batches of up to 1,000 IDs.
+  If a batch fails, the CLI stops and reports the count confirmed by earlier batches.
+  Check the queue before retrying because the last request may have succeeded without a response.
   Served by the router admin endpoints `/v1/async/dlq/{list,show,redrive,purge}` on the **internal** listener (ClusterIP-only `svc/router-internal`), so every request is HMAC-verified (`ServiceRouterInternal`) and NetworkPolicy-gated — fail-closed by construction and independent of the public listener's optional JWT auth (which defaults off; putting the admin API on the public listener would have exposed an unauthenticated cross-namespace read/redrive/purge surface). The CLI signs with `FISSION_INTERNAL_AUTH_SECRET`, exactly as `test --async` does. Per-namespace scoping of access is a follow-up.
 
 ### Observability

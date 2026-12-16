@@ -49,6 +49,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `dlqredrive.tla` | Batched dead-letter redrive and confirmed counts | CLI |
 | `asyncattempts.tla` | Function attempt limits across worker loss and redrive | Router |
 | `asynclease.tla` | Async delivery budget after a delayed lease reply | Router |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
@@ -448,6 +449,19 @@ The model assumes a successful refresh trigger and covers shared references.
 It checks that a repeat observation keeps the pod warm.
 A generation change or a separate configuration refresh must recycle the pod.
 The model excludes alias retention and assumes a stable Function UID.
+
+## Batched dead-letter redrive
+
+`dlqredrive` models five selected IDs and a two-ID request limit.
+Another operator can remove IDs before each response.
+A failed request may have changed the queue even when the response was lost.
+`Complete` checks that successful completion leaves no selected IDs in the dead set.
+The model excludes new delivery failures that return a message to the dead set.
+See `TestDLQCLIRedriveLargeQueue` and `TestDLQCLIRedrivePartialFailure`.
+
+- The size variant submits the entire list and violates `Fits`.
+- The count variant counts submitted IDs and violates `Accurate`.
+- The continue variant sends another batch after failure and violates `NoFurtherWrites`.
 
 ## Function attempts after worker loss
 
