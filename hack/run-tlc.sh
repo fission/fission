@@ -575,6 +575,7 @@ for pair in \
   "poolrelease-reuse:NoForeignRelease" \
   "poolrelease-legacy:NoForeignRelease" \
   "routerretry-stream:NoLeak" \
+  "routerretry-headers:HeldThroughBody" \
   "routerretry-stale:ExactOwner" \
   "routerretry-cancel:NoLateLookup" \
   "addressdelivery-failure:NoLeak" \

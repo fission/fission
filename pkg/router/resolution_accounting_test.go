@@ -71,6 +71,7 @@ func TestResolutionAccounting(t *testing.T) {
 					rrt := newTestRRT(f, tapper, 2, 1)
 					rrt.fn = stale
 					rrt.policy.streaming = stream
+					rrt.handlerSettles = true
 					rrt.params.transportOnce.Do(func() {
 						rrt.params.otelTransport = slotDial(func(req *http.Request) (*http.Response, error) {
 							if req.URL.Host == "first:8888" {
@@ -91,11 +92,9 @@ func TestResolutionAccounting(t *testing.T) {
 					defer resp.Body.Close()
 					defer rrt.closeContext()
 					synctest.Wait()
-					if stream {
-						assert.Len(t, tapper.returned, 1, "release abandoned slot before drain")
-						rrt.settle()
-						synctest.Wait()
-					}
+					assert.Len(t, tapper.returned, 1, "release only the abandoned slot before drain")
+					rrt.settle()
+					synctest.Wait()
 					assert.Len(t, tapper.returned, 2, "one UnTap for each executor admission")
 					close(tapper.returned)
 					want := map[string]int64{"first:8888": 2, "second:8888": 3}

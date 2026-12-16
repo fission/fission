@@ -2,7 +2,7 @@
 EXTENDS Naturals, FiniteSets
 \* A handler starts on generation 1. Up to two lookups can independently
 \* choose index admission or an executor RPC on a refreshed generation.
-CONSTANTS ReturnAbandoned, UseSnapshot, StopOnCancel
+CONSTANTS HoldClassic, ReturnAbandoned, UseSnapshot, StopOnCancel
 VARIABLES phase, stream, attempt, held, charged, returned, late
 vars == <<phase,stream,attempt,held,charged,returned,late>>
 Init ==
@@ -26,9 +26,13 @@ Resume(cancel) ==
     /\ phase' = IF cancel /\ StopOnCancel THEN "done" ELSE "lookup"
     /\ late' = (cancel /\ ~StopOnCancel)
     /\ UNCHANGED <<stream,attempt,held,charged,returned>>
+\* An open body or upgraded connection can outlive its response headers
+\* in either mode. Only Finish ends the proxy's ownership of that slot.
 Headers ==
-    /\ phase = "dial" /\ stream /\ phase' = "drain"
-    /\ UNCHANGED <<stream,attempt,held,charged,returned,late>>
+    /\ phase = "dial" /\ phase' = "drain"
+    /\ held' = IF stream \/ HoldClassic THEN held ELSE {}
+    /\ returned' = IF stream \/ HoldClassic THEN returned ELSE returned \cup Credit
+    /\ UNCHANGED <<stream,attempt,charged,late>>
 Finish ==
     /\ phase \in {"dial","drain","lookup"}
     /\ phase' = "done" /\ held' = {} /\ returned' = returned \cup Credit
@@ -36,6 +40,7 @@ Finish ==
 Next == (\E m \in {"rpc","index"} : Lookup(m)) \/ Abandon
         \/ (\E c \in BOOLEAN : Resume(c)) \/ Headers \/ Finish
         \/ (phase = "done" /\ UNCHANGED vars)
+HeldThroughBody == phase = "drain" => Cardinality(held) = 1
 ExactOwner == returned \subseteq charged
 NoLeak == Cardinality(held) + Cardinality(returned) = Cardinality(charged)
 NoLateLookup == ~late

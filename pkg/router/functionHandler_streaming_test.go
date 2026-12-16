@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -462,6 +463,16 @@ func TestStreamingRouterAdmittedSlotReleasedAfterDrain(t *testing.T) {
 
 func TestWebSocketShutdownDrain(t *testing.T) {
 	t.Parallel()
+	t.Run("streaming", func(t *testing.T) {
+		checkWebSocketShutdown(t, &fv1.StreamingConfig{Protocol: fv1.StreamingWebSocket})
+	})
+	t.Run("classic", func(t *testing.T) {
+		checkWebSocketShutdown(t, nil)
+	})
+}
+
+func checkWebSocketShutdown(t *testing.T, config *fv1.StreamingConfig) {
+	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -472,7 +483,7 @@ func TestWebSocketShutdownDrain(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	fn := streamingFn("ws-drain", &fv1.StreamingConfig{Protocol: fv1.StreamingWebSocket})
+	fn := streamingFn("ws-drain", config)
 	exec := &countingExecutor{hostPort: upstream.Listener.Addr().String()}
 	fh := newStreamingHandler(t, fn, exec, 5, time.Minute)
 	group := eclient.ReleasesFor(exec)
@@ -495,4 +506,59 @@ func TestWebSocketShutdownDrain(t *testing.T) {
 	require.NoError(t, conn.CloseNow())
 	require.NoError(t, group.Wait(ctx))
 	assert.Equal(t, int64(1), exec.untaps.Load())
+}
+
+func TestClassicResponseHoldsSlotUntilDrain(t *testing.T) {
+	t.Parallel()
+	finish := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("first"))
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-finish:
+			_, _ = w.Write([]byte("last"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	fn := streamingFn("classic-drain", nil)
+	fh := newHandlerForUpstream(t, fn, upstream, 10)
+	resolver := &releaseTrackingResolver{answers: []*url.URL{mustParseURL(t, upstream.URL)}}
+	fh.resolver = resolver
+	tapper := &nopTapper{}
+	fh.tapper = tapper
+	returned := make(chan struct{})
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(returned)
+		fh.handler(w, r)
+	}))
+	defer router.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, router.URL, nil)
+	require.NoError(t, err)
+	resp, err := router.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	first := make([]byte, 5)
+	_, err = io.ReadFull(resp.Body, first)
+	require.NoError(t, err)
+	require.Equal(t, "first", string(first))
+	resolver.mu.Lock()
+	slots := resolver.released
+	resolver.mu.Unlock()
+	require.Len(t, slots, 1)
+	assert.Zero(t, slots[0].Load(), "the function is still writing its response")
+	close(finish)
+	last, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "last", string(last))
+	select {
+	case <-returned:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	assert.Equal(t, int64(1), slots[0].Load())
+	assert.Zero(t, tapper.untaps.Load())
 }

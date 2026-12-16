@@ -89,6 +89,9 @@ type (
 		isDebugEnv  bool
 		funcTimeout time.Duration
 		policy      proxyPolicy // resolved once in handler; drives streaming behavior
+		// handlerSettles transfers the final slot to the proxy handler, which
+		// knows when the response body or upgraded connection has closed.
+		handlerSettles bool
 		// stickyKey is the RFC-0023 sticky routing key, precomputed ONCE by
 		// functionHandler.handler() (RFC-0025 Task 5) from the route's
 		// stickySource -- before any per-request weighted pick -- and passed
@@ -238,9 +241,9 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 
 	logger := otelUtils.LoggerWithTraceID(ctx, roundTripper.logger).WithValues("function", fnMeta.Name, "namespace", fnMeta.Namespace)
 
-	// Only the final resolution survives to return. Streams keep it until
-	// the handler finishes copying the response body.
-	if !roundTripper.policy.streaming {
+	// Standalone classic callers retain their RoundTrip lifetime. The proxy
+	// owns its final resolution even when streaming is disabled.
+	if !roundTripper.handlerSettles && !roundTripper.policy.streaming {
 		defer func() {
 			if roundTripper.serviceURL != nil {
 				roundTripper.settle()

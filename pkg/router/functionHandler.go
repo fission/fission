@@ -321,17 +321,18 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 	}
 
 	rrt := &RetryingRoundTripper{
-		logger:      fh.roundTripperLogger(),
-		resolver:    fh.resolver,
-		tapper:      fh.tapper,
-		fn:          fh.function,
-		trigger:     fh.httpTrigger,
-		params:      fh.tsRoundTripperParams,
-		isDebugEnv:  fh.isDebugEnv,
-		funcTimeout: time.Duration(fnTimeout) * time.Second,
-		policy:      policy,
-		stickyKey:   stickyKey,
-		bases:       fh.basesFor(fh.function),
+		handlerSettles: true,
+		logger:         fh.roundTripperLogger(),
+		resolver:       fh.resolver,
+		tapper:         fh.tapper,
+		fn:             fh.function,
+		trigger:        fh.httpTrigger,
+		params:         fh.tsRoundTripperParams,
+		isDebugEnv:     fh.isDebugEnv,
+		funcTimeout:    time.Duration(fnTimeout) * time.Second,
+		policy:         policy,
+		stickyKey:      stickyKey,
+		bases:          fh.basesFor(fh.function),
 	}
 
 	start := time.Now()
@@ -398,11 +399,9 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 			streamCancel(nil)
 		}
 		rrt.closeContext()
-		// Streaming functions settle here — after ServeHTTP has fully drained
-		// the stream — rather than at RoundTrip return (headers). settle
-		// dispatches between the two accounting modes (local release vs RPC
-		// untap).
-		if policy.streaming && rrt.serviceURL != nil {
+		// Headers can arrive while a classic function is still writing.
+		// Keep its slot through the final copy or upgrade, including aborts.
+		if rrt.serviceURL != nil {
 			rrt.settle()
 		}
 	}()
