@@ -81,7 +81,9 @@ The chart grants Lease access in the release namespace.
 Standbys can pass the Deployment probe at `/replica-readyz` while `/readyz` stays restricted to the synced leader.
 The leader publishes its address in the Service's IPv4 or IPv6 EndpointSlice.
 The Service selector deliberately matches no pods in this mode.
-Each reconciliation checks both configured address families concurrently with a shared three-second deadline.
+Each reconciliation reads the executor Service and checks only the address families in its `spec.ipFamilies`.
+The chart grants the executor permission to read this named Service.
+Dual-stack checks run concurrently with a shared three-second deadline.
 A timeout makes the replica fail its Deployment probe until a subsequent check succeeds.
 The executor can update the two named EndpointSlices but cannot create replacements.
 If a slice is deleted, restore the missing `executor-leader-ipv4` or `executor-leader-ipv6` object from the installed Helm release manifest.

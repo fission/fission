@@ -64,14 +64,12 @@ func newExecutorRoutes(client kubernetes.Interface, ns, name, uid, ips string, p
 
 // Give both families the full interval. A blocked API call must not
 // freeze the previous probe result or starve the other family's cleanup.
-func (r *executorRoutes) eachFamily(ctx context.Context, check func(context.Context, discoveryv1.AddressType) bool) bool {
-	ctx, cancel := context.WithTimeout(ctx, routeInterval)
-	defer cancel()
+func eachRouteFamily(ctx context.Context, families []corev1.IPFamily, check func(context.Context, discoveryv1.AddressType) bool) bool {
 	var failed atomic.Bool
 	var wg sync.WaitGroup
-	for family := range r.addresses {
+	for _, family := range families {
 		wg.Go(func() {
-			if !check(ctx, family) {
+			if !check(ctx, discoveryv1.AddressType(family)) {
 				failed.Store(true)
 			}
 		})
@@ -85,7 +83,14 @@ func (r *executorRoutes) run(ctx context.Context, api *Executor) {
 	defer tick.Stop()
 	defer func() {
 		api.replicaReady.Store(false)
-		r.eachFamily(context.WithoutCancel(ctx), func(cleanup context.Context, family discoveryv1.AddressType) bool {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), routeInterval)
+		defer cancel()
+		// Cover previously published families even if the Service changed.
+		var families []corev1.IPFamily
+		for family := range r.addresses {
+			families = append(families, corev1.IPFamily(family))
+		}
+		eachRouteFamily(cleanup, families, func(cleanup context.Context, family discoveryv1.AddressType) bool {
 			if err := r.withdraw(cleanup, family); err != nil {
 				api.logger.Error(err, "withdraw executor endpoint", "family", family)
 				return false
@@ -94,20 +99,41 @@ func (r *executorRoutes) run(ctx context.Context, api *Executor) {
 		})
 	}()
 	for ctx.Err() == nil {
-		ready := r.eachFamily(ctx, func(round context.Context, family discoveryv1.AddressType) bool {
-			ok, err := r.reconcile(round, api, family)
-			if err != nil && ctx.Err() == nil {
-				api.logger.Error(err, "reconcile executor endpoint", "family", family)
-			}
-			return ok && err == nil
-		})
-		api.replicaReady.Store(ready)
+		api.replicaReady.Store(r.checkRoutes(ctx, api))
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 		}
 	}
+}
+
+// Pod addresses can include a family that the Service does not expose.
+// Read the Service each round because its IP family policy can change in place.
+func (r *executorRoutes) checkRoutes(ctx context.Context, api *Executor) bool {
+	round, cancel := context.WithTimeout(ctx, routeInterval)
+	defer cancel()
+	svc, err := r.client.CoreV1().Services(r.pod.Namespace).Get(round, "executor", metav1.GetOptions{})
+	if err != nil {
+		if ctx.Err() == nil {
+			api.logger.Error(err, "read executor Service address families")
+		}
+		return false
+	}
+	if len(svc.Spec.IPFamilies) == 0 {
+		return false
+	}
+	return eachRouteFamily(round, svc.Spec.IPFamilies, func(round context.Context, family discoveryv1.AddressType) bool {
+		if r.addresses[family] == "" {
+			api.logger.Error(fmt.Errorf("missing pod address for %s", family), "cannot publish executor endpoint")
+			return false
+		}
+		ok, err := r.reconcile(round, api, family)
+		if err != nil && ctx.Err() == nil {
+			api.logger.Error(err, "reconcile executor endpoint", "family", family)
+		}
+		return ok && err == nil
+	})
 }
 
 func (r *executorRoutes) slice(ctx context.Context, family discoveryv1.AddressType) (*discoveryv1.EndpointSlice, error) {

@@ -8,6 +8,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
 rules:
   {{- if gt (int .Values.executor.replicas) 1 }}
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: ["executor"]
+    verbs: ["get"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     resourceNames: ["executor-leader-ipv4", "executor-leader-ipv6"]

@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -177,7 +178,7 @@ func TestExecutorRouteTimeout(t *testing.T) {
 		defer cancel()
 		const ns = "control"
 		lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: executorLease, Namespace: ns}, Spec: coordinationv1.LeaseSpec{HolderIdentity: new("first_process")}}
-		base := fake.NewClientset(lease, routeSlice(ns, discoveryv1.AddressTypeIPv4), routeSlice(ns, discoveryv1.AddressTypeIPv6))
+		base := fake.NewClientset(lease, routeService(ns, corev1.IPv4Protocol, corev1.IPv6Protocol), routeSlice(ns, discoveryv1.AddressTypeIPv4), routeSlice(ns, discoveryv1.AddressTypeIPv6))
 		slices := base.DiscoveryV1().EndpointSlices(ns)
 		client := &stalledRoutes{Interface: base, DiscoveryV1Interface: base.DiscoveryV1(), EndpointSliceInterface: slices}
 		routes, err := newExecutorRoutes(client, ns, "first", "a", "10.1.0.1,fd00::1", 8888)
@@ -211,4 +212,76 @@ func TestExecutorRouteTimeout(t *testing.T) {
 			t.Fatal("withdrawal exceeded its deadline")
 		}
 	})
+}
+
+func routeService(ns string, families ...corev1.IPFamily) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "executor", Namespace: ns},
+		Spec:       corev1.ServiceSpec{IPFamilies: families},
+	}
+}
+
+func TestExecutorServiceFamilies(t *testing.T) {
+	t.Parallel()
+	for _, primary := range []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol} {
+		t.Run(string(primary), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				const ns = "control"
+				other := corev1.IPv6Protocol
+				if primary == other {
+					other = corev1.IPv4Protocol
+				}
+				lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: executorLease, Namespace: ns}, Spec: coordinationv1.LeaseSpec{HolderIdentity: new("first_process")}}
+				service := routeService(ns, primary)
+				client := fake.NewClientset(lease, service, routeSlice(ns, discoveryv1.AddressType(primary)))
+				routes, err := newExecutorRoutes(client, ns, "first", "a", "10.1.0.1,fd00::1", 8888)
+				require.NoError(t, err)
+				api := &Executor{logger: logr.Discard(), leaderElection: true}
+				api.isLeader.Store(true)
+				api.cachesSynced.Store(true)
+				go routes.run(ctx, api)
+				synctest.Wait()
+				assert.True(t, api.replicaReady.Load(), "unused family has no slice")
+				service.Spec.IPFamilies = append(service.Spec.IPFamilies, other)
+				_, err = client.CoreV1().Services(ns).Update(ctx, service, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				<-time.After(routeInterval)
+				synctest.Wait()
+				assert.False(t, api.replicaReady.Load(), "second family now required")
+				_, err = client.DiscoveryV1().EndpointSlices(ns).Create(ctx, routeSlice(ns, discoveryv1.AddressType(other)), metav1.CreateOptions{})
+				require.NoError(t, err)
+				<-time.After(routeInterval)
+				synctest.Wait()
+				assert.True(t, api.replicaReady.Load(), "restored route")
+				require.NoError(t, client.CoreV1().Services(ns).Delete(ctx, "executor", metav1.DeleteOptions{}))
+				<-time.After(routeInterval)
+				synctest.Wait()
+				assert.False(t, api.replicaReady.Load(), "missing Service must expire readiness")
+			})
+		})
+	}
+}
+
+func TestExecutorMissingPodFamily(t *testing.T) {
+	t.Parallel()
+	const ns = "control"
+	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: executorLease, Namespace: ns}, Spec: coordinationv1.LeaseSpec{HolderIdentity: new("first_process")}}
+	service := routeService(ns, corev1.IPv4Protocol, corev1.IPv6Protocol)
+	client := fake.NewClientset(lease, service, routeSlice(ns, discoveryv1.AddressTypeIPv4), routeSlice(ns, discoveryv1.AddressTypeIPv6))
+	routes, err := newExecutorRoutes(client, ns, "first", "a", "10.1.0.1", 8888)
+	require.NoError(t, err)
+	api := &Executor{logger: logr.Discard(), leaderElection: true}
+	api.isLeader.Store(true)
+	api.cachesSynced.Store(true)
+	assert.False(t, routes.checkRoutes(t.Context(), api))
+	slices := client.DiscoveryV1().EndpointSlices(ns)
+	v4, err := slices.Get(t.Context(), "executor-leader-ipv4", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, routes.owns(v4))
+	v6, err := slices.Get(t.Context(), "executor-leader-ipv6", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, v6.Endpoints)
 }
