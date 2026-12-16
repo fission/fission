@@ -1104,14 +1104,17 @@ See TestDelayedUnTap, TestAddressDelivery and TestAdmissionRoundTrip.
 `routerretry` models two address lookups for a classic or streaming request.
 Each lookup can take a router slot or request an executor slot for a refreshed Function.
 A failed dial can abandon the first address before the retry delay.
+`StablePath` checks that a second address lookup preserves the first backend path.
+The model covers a direct internal route and single and repeated trigger prefixes.
 `HeldThroughBody` requires one slot until the proxy finishes the response or the upgraded connection closes.
 `ExactOwner` checks the release mode, lookup and Function generation.
 `NoLeak` compares issued releases and held slots with admissions.
 `NoLateLookup` checks that cancellation during backoff prevents another lookup.
 The model counts an asynchronous UnTap when the router issues it.
 It excludes network delivery, executor failover and repeated dials of the same admission.
-See `TestResolutionAccounting`, `TestCanceledResolutionBackoff`, `TestClassicResponseHoldsSlotUntilDrain` and `TestWebSocketShutdownDrain`.
+See `TestRetryPreservesFunctionPath`, `TestResolutionAccounting`, `TestCanceledResolutionBackoff`, `TestClassicResponseHoldsSlotUntilDrain` and `TestWebSocketShutdownDrain`.
 
+- `routerretry-path.cfg` rewrites the previous backend path and violates `StablePath`.
 - `routerretry-headers.cfg` returns a classic slot at headers and violates `HeldThroughBody`.
 - `routerretry-stream.cfg` drops the first streaming RPC slot and violates `NoLeak`.
 - `routerretry-stale.cfg` releases against the handler snapshot and violates `ExactOwner`.

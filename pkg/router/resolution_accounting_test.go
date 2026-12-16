@@ -165,3 +165,46 @@ func TestCanceledResolutionBackoff(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryPreservesFunctionPath(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, path, prefix, want string
+	}{
+		{"internal", "/fission-function/fn/orders/42", "", "/orders/42"},
+		{"alias", "/fission-function/default/fn:prod/orders/42", "", "/orders/42"},
+		{"repeated prefix", "/api/api/orders", "/api", "/api/orders"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				first := mustParseURL(t, "http://first:8888")
+				second := mustParseURL(t, "http://second:8888")
+				resolver := &releaseTrackingResolver{answers: []*url.URL{first, second}}
+				rrt := newTestRRT(resolver, &nopTapper{}, 2, 1)
+				if tc.prefix != "" {
+					rrt.trigger = &fv1.HTTPTrigger{}
+					rrt.trigger.Spec.Prefix = &tc.prefix
+				}
+				const query = "?item=a%2Fb&item=b"
+				var attempts []string
+				rrt.params.transportOnce.Do(func() {
+					rrt.params.otelTransport = slotDial(func(req *http.Request) (*http.Response, error) {
+						attempts = append(attempts, req.URL.String())
+						assert.Equal(t, req.URL.Host, req.Host)
+						if len(attempts) == 1 {
+							return nil, &net.OpError{Op: "dial", Err: errors.New("refused")}
+						}
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					})
+				})
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://router"+tc.path+query, nil)
+				resp, err := rrt.RoundTrip(req)
+				require.NoError(t, err)
+				defer rrt.closeContext()
+				defer resp.Body.Close()
+				assert.Equal(t, []string{first.String() + tc.want + query, second.String() + tc.want + query}, attempts)
+			})
+		})
+	}
+}
