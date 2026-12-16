@@ -98,6 +98,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
+| `warmup.tla` | Provisioner workers across disable and re-enable | RFC-0026 |
 | `cpuscope.tla` | Pool CPU measurements after pod replacement | Pool manager |
 | `podcleanup.tla` | Delayed deletion of specialized pods | Pool manager |
 | `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
@@ -955,6 +956,22 @@ The model combines a new Service UID and an updated resource version into one re
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
 
+## Provisioner workers during a schedule change
+
+`warmup` follows a single worker slot across two enabled intervals.
+A job admitted in the first interval can still be running when the second interval starts.
+It keeps its slot until completion, but disabling provisioning revokes its permission to label a pod.
+The worker and cleanup serialize their writes under the same function lock.
+The cleanup action reads the live label because the informer can lag a successful write.
+
+`Bounded` limits running jobs, and `CurrentLabel` rejects a label from a previous interval.
+`KeepReplacement` checks that a late write cannot label a replacement pod.
+`CurrentStatus` checks status retries against changes in function UID or generation.
+The model assumes successful API operations and a single provisioner.
+It does not model clock skew, multiple replicas or the interval between separate Kubernetes resource writes.
+`TestProvisionerWarmupLifecycle` and `TestProvisionerStaleStatus` cover the worker and status paths.
+`TestProvisionerCleanupRetry` also injects a failed pod patch and repeats reconciliation.
+
 ## CPU measurements for pool pods
 
 `cpuscope` checks two pods with the same name in different namespaces.
@@ -1577,6 +1594,11 @@ are **expected to fail** — each documents why a guard exists:
 - `poolplacement-reference.cfg` uses an omitted reference namespace and violates `ServicePlaced`.
 - `poolplacement-owner.cfg` ignores a new Function UID before the read and violates `KeepReplacement`.
 - `poolplacement-race.cfg` deletes a Service that changed after the read and violates `KeepReplacement`.
+- `warmup-count.cfg` forgets an occupied slot during disable and violates `Bounded`.
+- `warmup-epoch.cfg` permits an old worker to restore a label and violates `CurrentLabel`.
+- `warmup-cache.cfg` misses a recent label during cleanup and violates `CurrentLabel`.
+- `warmup-pod.cfg` labels a replacement pod and violates `KeepReplacement`.
+- `warmup-status.cfg` reports readiness for another function revision and violates `CurrentStatus`.
 - `cpuscope-name.cfg` routes samples by pod name alone and violates `LatestCPU`.
 - `cpuscope-remove.cfg` lets old cleanup remove the new metrics binding and violates `LatestCPU`.
 - `cpuscope-birth.cfg` accepts a measurement from before cache admission and violates `LatestCPU`.
