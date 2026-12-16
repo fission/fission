@@ -186,11 +186,12 @@ func (r *executorResolver) coalescedResolve(ctx context.Context, fn *fv1.Functio
 // (specializing a pod / scaling up as needed).
 func (r *executorResolver) fromExecutor(ctx context.Context, fn *fv1.Function) (ResolvedEntry, error) {
 	current := r.currentFunction(ctx, fn)
-	svcURL, err := r.requestAddress(ctx, current)
+	var id string
+	svcURL, err := r.requestAddress(eclient.WithAdmission(ctx, &id), current)
 	if err != nil {
 		return ResolvedEntry{}, err
 	}
-	return ResolvedEntry{SvcURL: svcURL, executorFunction: current}, nil
+	return ResolvedEntry{SvcURL: svcURL, executorFunction: current, admissionID: id}, nil
 }
 
 // requestAddress sends exactly the snapshot selected by the caller.

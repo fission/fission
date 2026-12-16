@@ -23,6 +23,7 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	hmacauth "github.com/fission/fission/pkg/auth/hmac"
+	"github.com/fission/fission/pkg/crd"
 	ferror "github.com/fission/fission/pkg/error"
 	"github.com/fission/fission/pkg/executor/client"
 	"github.com/fission/fission/pkg/executor/executortype"
@@ -35,8 +36,22 @@ import (
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
 
+type admissionPool interface {
+	BindAdmission(*fscache.FuncSvc) string
+	ReleaseAdmission(crd.CacheKeyUG, string, string)
+}
+
+type admissionRequest struct{}
+
+func addressContext(r *http.Request) context.Context {
+	if r.Header.Get(client.AdmissionHeader) == "1" {
+		return context.WithValue(r.Context(), admissionRequest{}, true)
+	}
+	return r.Context()
+}
+
 func (executor *Executor) getServiceForFunctionAPI(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx := addressContext(r)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "Failed to read request", http.StatusInternalServerError)
@@ -156,11 +171,27 @@ func (executor *Executor) writeResponse(ctx context.Context, w http.ResponseWrit
 		http.Error(w, msg, code)
 		return
 	}
+	var id string
+	pool, ok := executor.executorTypes[fv1.ExecutorTypePoolmgr].(admissionPool)
+	if ok && fn.GetExecutorType() == fv1.ExecutorTypePoolmgr && ctx.Value(admissionRequest{}) == true {
+		id = pool.BindAdmission(svc)
+		if id == "" {
+			// The pod disappeared before handoff. A legacy address-only
+			// response here would let the router release its successor.
+			http.Error(w, "pool admission expired", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set(client.AdmissionHeader, id)
+	}
 	// An explicit length lets the router detect a truncated address.
 	w.Header().Set("Content-Length", strconv.Itoa(len(svc.Address)))
 	n, err := w.Write([]byte(svc.Address))
 	if n < len(svc.Address) {
-		executor.releaseUndelivered(ctx, fn, svc)
+		if id != "" {
+			pool.ReleaseAdmission(crd.CacheKeyUGFromMeta(svc.Function), svc.Address, id)
+		} else {
+			executor.releaseUndelivered(ctx, fn, svc)
+		}
 		if err == nil {
 			err = io.ErrShortWrite
 		}
@@ -228,7 +259,7 @@ type capacityReserver interface {
 // concurrency cap. Unlike getServiceForFunction it never serves from the
 // PoolCache: the router only calls it because the cached pods are busy.
 func (executor *Executor) ensureCapacityHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx := addressContext(r)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "Failed to read request", http.StatusInternalServerError)
@@ -397,7 +428,13 @@ func (executor *Executor) unTapService(w http.ResponseWriter, r *http.Request) {
 
 	et := executor.executorTypes[t]
 
-	et.UnTapService(ctx, &tapSvcReq.FnMetadata, tapSvcReq.ServiceURL)
+	if tapSvcReq.AdmissionID != "" {
+		if pool, ok := et.(admissionPool); ok {
+			pool.ReleaseAdmission(crd.CacheKeyUGFromMeta(&tapSvcReq.FnMetadata), tapSvcReq.ServiceURL, tapSvcReq.AdmissionID)
+		}
+	} else {
+		et.UnTapService(ctx, &tapSvcReq.FnMetadata, tapSvcReq.ServiceURL)
+	}
 
 	w.WriteHeader(http.StatusOK)
 }

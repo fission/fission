@@ -14,6 +14,7 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	ferror "github.com/fission/fission/pkg/error"
+	eclient "github.com/fission/fission/pkg/executor/client"
 	"github.com/fission/fission/pkg/router/endpointcache"
 )
 
@@ -119,14 +120,15 @@ func (f *fallbackResolver) Resolve(ctx context.Context, fn *fv1.Function, sticky
 		// inadmissible (busy or quarantined) — both counts are diagnostic-only
 		// on the executor side.
 		current := f.executor.currentFunction(ctx, fn)
-		addr, err := f.capacity.EnsureCapacity(ctx, current, ready, ready)
+		var id string
+		addr, err := f.capacity.EnsureCapacity(eclient.WithAdmission(ctx, &id), current, ready, ready)
 		if err == nil {
 			svcURL, perr := url.Parse("http://" + addr)
 			if perr != nil {
 				return ResolvedEntry{}, fmt.Errorf("error parsing ensureCapacity address %q: %w", addr, perr)
 			}
 			// Executor-side accounting (it allotted the pod) — no Release.
-			return ResolvedEntry{SvcURL: svcURL, executorFunction: current}, nil
+			return ResolvedEntry{SvcURL: svcURL, executorFunction: current, admissionID: id}, nil
 		}
 		if ferr, ok := err.(ferror.Error); ok && ferr.Code == ferror.ErrorNotFound {
 			// Old executor without /v2/ensureCapacity — degrade to the legacy

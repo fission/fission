@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"container/list"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -29,7 +30,8 @@ type (
 		websocket       bool
 		websocketAt     time.Time
 		val             *FuncSvc
-		activeRequests  int // number of requests served by function pod
+		admissions      map[string]struct{} // outstanding identified requests, a subset of activeRequests
+		activeRequests  int                 // number of requests served by function pod
 		cpuSampleAt     time.Time
 		currentCPUUsage resource.Quantity // current cpu usage of the specialized function pod
 		cpuLimit        resource.Quantity // if currentCPUUsage is more than cpuLimit cache miss occurs in getValue request
@@ -427,16 +429,45 @@ func (c *PoolCache) SetCPUUtilization(function crd.CacheKeyUG, address string, c
 
 // MarkAvailable marks the value at key [function][address] as available
 func (c *PoolCache) MarkAvailable(function crd.CacheKeyUG, address string) {
-	c.markAvailable(function, address, nil)
+	c.markAvailable(function, address, nil, "")
 }
 
 // ReleaseLocalRequest returns an executor-owned request slot. A delayed
 // write failure must not decrement a replacement pod at the same address.
 func (c *PoolCache) ReleaseLocalRequest(svc *FuncSvc) {
-	c.markAvailable(crd.CacheKeyUGFromMeta(svc.Function), svc.Address, svc)
+	c.markAvailable(crd.CacheKeyUGFromMeta(svc.Function), svc.Address, svc, "")
 }
 
-func (c *PoolCache) markAvailable(function crd.CacheKeyUG, address string, expected *FuncSvc) {
+// BindAdmission attaches a fresh ID to one already charged request.
+// The ID lives only until release or pod eviction. A replacement at the
+// same address cannot inherit the original pod's outstanding IDs.
+func (c *PoolCache) BindAdmission(svc *FuncSvc) string {
+	id := rand.Text()
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	group := c.cache[crd.CacheKeyUGFromMeta(svc.Function)]
+	if group == nil {
+		return ""
+	}
+	info := group.svcs[svc.Address]
+	if info == nil || !samePoolPod(info.val, svc) || info.activeRequests <= len(info.admissions) {
+		return ""
+	}
+	if info.admissions == nil {
+		info.admissions = make(map[string]struct{})
+	}
+	info.admissions[id] = struct{}{}
+	return id
+}
+
+// ReleaseAdmission consumes an ID at most once, including across RPC retries.
+func (c *PoolCache) ReleaseAdmission(key crd.CacheKeyUG, address, id string) {
+	if id != "" {
+		c.markAvailable(key, address, nil, id)
+	}
+}
+
+func (c *PoolCache) markAvailable(function crd.CacheKeyUG, address string, expected *FuncSvc, id string) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -446,6 +477,15 @@ func (c *PoolCache) markAvailable(function crd.CacheKeyUG, address string, expec
 	}
 	svcInfo, ok := funcSvcGroup.svcs[address]
 	if !ok || (expected != nil && !samePoolPod(svcInfo.val, expected)) {
+		return
+	}
+	if id != "" {
+		if _, ok := svcInfo.admissions[id]; !ok {
+			return
+		}
+		delete(svcInfo.admissions, id)
+	} else if len(svcInfo.admissions) > 0 && svcInfo.activeRequests <= len(svcInfo.admissions) {
+		// Local cleanup and legacy callers can only return unidentified slots.
 		return
 	}
 	if svcInfo.activeRequests > 0 {

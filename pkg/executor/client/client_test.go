@@ -6,8 +6,10 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"testing"
 
@@ -148,4 +150,49 @@ func TestFlushTapsGenuineFailureEscalates(t *testing.T) {
 	}
 	require.Positive(t, sink.errors(), "a persistent genuine failure must escalate to Error")
 	assert.Equal(t, "tap flush failing persistently; idle reaper may reap serving pods", sink.lastErrMs)
+}
+
+func TestAdmissionRoundTrip(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"getServiceForFunction", "ensureCapacity"} {
+		for mode, want := range map[string]string{"legacy": "", "identified": "server-issued"} {
+			t.Run(path+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/v2/unTapService" {
+						var body map[string]any
+						assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+						if want == "" {
+							assert.NotContains(t, body, "AdmissionID")
+						} else {
+							assert.Equal(t, want, body["AdmissionID"])
+						}
+						return
+					}
+					assert.Equal(t, "/v2/"+path, r.URL.Path)
+					assert.Equal(t, "1", r.Header.Get(AdmissionHeader))
+					if want != "" {
+						w.Header().Set(AdmissionHeader, want)
+					}
+					_, _ = w.Write([]byte("pod:8888"))
+				}))
+				t.Cleanup(srv.Close)
+				c := newTestClient(&errorRecordingSink{}, srv.URL)
+				fn := &fv1.Function{Name: "fn", Namespace: "default"}
+				id := "stale"
+				ctx := WithAdmission(t.Context(), &id)
+				var addr string
+				var err error
+				if path == "ensureCapacity" {
+					addr, err = c.EnsureCapacity(ctx, fn, 1, 1)
+				} else {
+					addr, err = c.GetServiceForFunction(ctx, fn)
+				}
+				require.NoError(t, err)
+				require.Equal(t, "pod:8888", addr)
+				require.Equal(t, want, id)
+				require.NoError(t, c.UnTapService(WithAdmission(t.Context(), &id), fn.ObjectMeta, fn.GetExecutorType(), &url.URL{Scheme: "http", Host: addr}))
+			})
+		}
+	}
 }

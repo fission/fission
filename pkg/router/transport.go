@@ -27,6 +27,7 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	ferror "github.com/fission/fission/pkg/error"
 	"github.com/fission/fission/pkg/error/network"
+	eclient "github.com/fission/fission/pkg/executor/client"
 	"github.com/fission/fission/pkg/utils/httpmux"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
@@ -107,6 +108,7 @@ type (
 		closeContextFunc *context.CancelFunc
 		serviceURL       *url.URL
 		executorFunction *fv1.Function
+		admissionID      string
 		// tapURL is the liveness-tap target for serviceURL (differs from it
 		// only for endpoint-LB entries; see ResolvedEntry.TapURL).
 		tapURL       *url.URL
@@ -155,7 +157,12 @@ func (roundTripper *RetryingRoundTripper) settle() {
 		return
 	}
 	if fn := roundTripper.accountingFunction(); roundTripper.tapURL != nil && fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
-		go roundTripper.tapper.UnTap(context.Background(), fn, roundTripper.tapURL) //nolint:errcheck
+		id := roundTripper.admissionID
+		ctx := context.Background()
+		if id != "" {
+			ctx = eclient.WithAdmission(ctx, &id)
+		}
+		go roundTripper.tapper.UnTap(ctx, fn, roundTripper.tapURL) //nolint:errcheck
 	}
 }
 
@@ -249,6 +256,7 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 			var entry ResolvedEntry
 			entry, err = roundTripper.resolver.Resolve(ctx, roundTripper.fn, stickyKey)
 			roundTripper.executorFunction = entry.executorFunction
+			roundTripper.admissionID = entry.admissionID
 			roundTripper.serviceURL, roundTripper.urlFromCache, roundTripper.release = entry.SvcURL, entry.FromCache, entry.Release
 			roundTripper.tapURL = entry.tapTarget()
 			if err != nil {
@@ -460,6 +468,7 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 			roundTripper.urlFromCache = false
 			roundTripper.release = nil
 			roundTripper.executorFunction = nil
+			roundTripper.admissionID = ""
 		}
 		logger.V(1).Info("Backing off before retrying", "backoff_time", executingTimeout, "error", err.Error())
 		if err := waitForRetry(ctx, executingTimeout); err != nil {

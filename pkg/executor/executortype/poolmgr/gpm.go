@@ -414,6 +414,16 @@ func (gpm *GenericPoolManager) ReserveCapacity(ctx context.Context, fnMeta *meta
 	return err
 }
 
+// BindAdmission identifies a pool slot for a router that supports release IDs.
+func (gpm *GenericPoolManager) BindAdmission(svc *fscache.FuncSvc) string {
+	return gpm.fsCache.BindAdmission(svc)
+}
+
+// ReleaseAdmission returns only the matching pool slot.
+func (gpm *GenericPoolManager) ReleaseAdmission(key crd.CacheKeyUG, address, id string) {
+	gpm.fsCache.ReleaseAdmission(key, address, id)
+}
+
 // ReleaseLocalRequest returns the slot if the original pod still owns the address.
 func (gpm *GenericPoolManager) ReleaseLocalRequest(svc *fscache.FuncSvc) {
 	gpm.fsCache.ReleaseLocalRequest(svc)

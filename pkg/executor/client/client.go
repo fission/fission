@@ -91,6 +91,7 @@ type (
 		FnMetadata     metav1.ObjectMeta
 		FnExecutorType fv1.ExecutorType
 		ServiceURL     string
+		AdmissionID    string `json:"AdmissionID,omitempty"`
 	}
 
 	// EnsureCapacityRequest is the body of POST /v2/ensureCapacity (RFC-0002):
@@ -147,6 +148,27 @@ func MakeClient(logger logr.Logger, executorURL string, masterSecret []byte) Cli
 // verbatim raw passthrough instead of U+FFFD substitution.
 var executorWireOpts = jsonv1.DefaultOptionsV1()
 
+// AdmissionHeader negotiates per-request release IDs without changing
+// the address body that older routers parse as a host.
+const AdmissionHeader = "X-Fission-Admission"
+
+type admissionKey struct{}
+
+// WithAdmission opts one address RPC into identified release. The client
+// fills id synchronously on success. Pass the same value to UnTapService
+// in its independent timeout context. An older executor leaves id empty.
+func WithAdmission(ctx context.Context, id *string) context.Context {
+	return context.WithValue(ctx, admissionKey{}, id)
+}
+
+func requestAdmission(req *http.Request) *string {
+	id, _ := req.Context().Value(admissionKey{}).(*string)
+	if id != nil {
+		req.Header.Set(AdmissionHeader, "1")
+	}
+	return id
+}
+
 // GetServiceForFunction returns the service name for a given function.
 func (c *client) GetServiceForFunction(ctx context.Context, fn *fv1.Function) (string, error) {
 	executorURL := c.executorURL + "/v2/getServiceForFunction"
@@ -162,6 +184,7 @@ func (c *client) GetServiceForFunction(ctx context.Context, fn *fv1.Function) (s
 	}
 	req.Header.Set("Content-Type", "application/json")
 	correlation.SetRequestIDHeader(ctx, req)
+	id := requestAdmission(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -178,6 +201,9 @@ func (c *client) GetServiceForFunction(ctx context.Context, fn *fv1.Function) (s
 		return "", fmt.Errorf("error reading response body from getting service for function: %w", err)
 	}
 
+	if id != nil {
+		*id = resp.Header.Get(AdmissionHeader)
+	}
 	return string(svcName), nil
 }
 
@@ -204,6 +230,7 @@ func (c *client) EnsureCapacity(ctx context.Context, fn *fv1.Function, observedR
 	}
 	req.Header.Set("Content-Type", "application/json")
 	correlation.SetRequestIDHeader(ctx, req)
+	id := requestAdmission(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -220,6 +247,9 @@ func (c *client) EnsureCapacity(ctx context.Context, fn *fv1.Function, observedR
 		return "", fmt.Errorf("error reading response body from ensuring capacity for function: %w", err)
 	}
 
+	if id != nil {
+		*id = resp.Header.Get(AdmissionHeader)
+	}
 	return string(svcName), nil
 }
 
@@ -232,6 +262,9 @@ func (c *client) UnTapService(ctx context.Context, fnMeta metav1.ObjectMeta, exe
 		ServiceURL:     strings.TrimPrefix(serviceURL.String(), "http://"),
 	}
 
+	if id, _ := ctx.Value(admissionKey{}).(*string); id != nil {
+		tapSvc.AdmissionID = *id
+	}
 	body, err := json.Marshal(tapSvc, executorWireOpts)
 	if err != nil {
 		return fmt.Errorf("could not marshal request body for getting service for function: %w", err)

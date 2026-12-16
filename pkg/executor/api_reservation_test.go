@@ -166,6 +166,16 @@ func TestDefaultPoolDispatch(t *testing.T) {
 	}
 }
 
+// BindAdmission identifies a pool slot for a router that supports release IDs.
+func (r *reservationExecutor) BindAdmission(svc *fscache.FuncSvc) string {
+	return r.pool.BindAdmission(svc)
+}
+
+// ReleaseAdmission returns only the matching pool slot.
+func (r *reservationExecutor) ReleaseAdmission(key crd.CacheKeyUG, address, id string) {
+	r.pool.ReleaseAdmission(key, address, id)
+}
+
 func (r *reservationExecutor) ReleaseLocalRequest(svc *fscache.FuncSvc) {
 	r.pool.ReleaseLocalRequest(svc)
 }
@@ -187,6 +197,16 @@ func (w addressWriter) Write(p []byte) (int, error) { return w.write(p) }
 
 func TestAddressDelivery(t *testing.T) {
 	t.Parallel()
+	for mode, optIn := range map[string]bool{"legacy": false, "identified": true} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			checkAddressDelivery(t, optIn)
+		})
+	}
+}
+
+func checkAddressDelivery(t *testing.T, optIn bool) {
+	t.Helper()
 	for _, route := range []string{"cache", "cold", "capacity"} {
 		for _, outcome := range []string{"failed", "short", "delivered", "replacement"} {
 			t.Run(route+"/"+outcome, func(t *testing.T) {
@@ -227,7 +247,12 @@ func TestAddressDelivery(t *testing.T) {
 					}
 					return 0, io.ErrClosedPipe
 				}}
-				e.GetHandler().ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodPost, path, body))
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, body)
+				if optIn {
+					req.Header.Set("X-Fission-Admission", "1")
+				}
+				e.GetHandler().ServeHTTP(w, req)
+				assert.Equal(t, optIn, w.Header().Get("X-Fission-Admission") != "")
 				require.Equal(t, 1, writes)
 				assert.Equal(t, "3", w.Header().Get("Content-Length"))
 				_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
@@ -283,5 +308,48 @@ func TestAddressDeliveryContext(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestDelayedUnTap(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"duplicate", "replacement", "legacy"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			e, r := reservationFixture()
+			fn := poolmgrFn("fn")
+			key := crd.CacheKeyUGFromMeta(&fn.ObjectMeta)
+			body, err := json.Marshal(fn)
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v2/getServiceForFunction", bytes.NewReader(body))
+			req.Header.Set("X-Fission-Admission", "1")
+			rec := httptest.NewRecorder()
+			e.GetHandler().ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			id := rec.Header().Get("X-Fission-Admission")
+			require.NotEmpty(t, id)
+			release := func(admission string) {
+				b, err := json.Marshal(map[string]any{"FnMetadata": fn.ObjectMeta, "FnExecutorType": fn.GetExecutorType(), "ServiceURL": "new", "AdmissionID": admission})
+				require.NoError(t, err)
+				w := httptest.NewRecorder()
+				e.GetHandler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v2/unTapService", bytes.NewReader(b)))
+				require.Equal(t, http.StatusOK, w.Code)
+			}
+			switch scenario {
+			case "duplicate":
+				release(id)
+				_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
+				require.NoError(t, err)
+			case "replacement":
+				svc := deliveryPod(fn)
+				svc.KubernetesObjects[0].UID = "replacement"
+				r.pool.SetSvcValue(t.Context(), key, svc.Address, svc, resource.Quantity{}, 1, 0)
+			case "legacy":
+				id = ""
+			}
+			release(id)
+			_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
+			assert.True(t, ferror.IsTooManyRequests(err), "an unrelated release freed the current slot")
+		})
 	}
 }
