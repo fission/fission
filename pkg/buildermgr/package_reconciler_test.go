@@ -485,6 +485,10 @@ func TestBuildResult(t *testing.T) {
 		change func(*fv1.Package)
 	}{
 		{"source edit", func(p *fv1.Package) { p.Spec.Source.URL += ".new" }},
+		{"deployment edit with unchanged source", func(p *fv1.Package) {
+			p.Generation++
+			p.Spec.Deployment = fv1.Archive{Type: fv1.ArchiveTypeUrl, URL: "http://example/replacement.zip"}
+		}},
 		{"replacement", func(p *fv1.Package) { p.UID = "next" }},
 		{"new request", func(p *fv1.Package) { p.Status.BuildStatus = fv1.BuildStatusPending }},
 		{"deployment only", func(p *fv1.Package) {

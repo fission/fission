@@ -321,6 +321,7 @@ for pair in \
   "pkgrollback-checkfinish:Current" \
   "pkgrollback-stabletarget:Stable" \
   "buildresult-input:CurrentBuild" \
+  "buildresult-generation:CurrentBuild" \
   "buildresult-attempt:CurrentBuild" \
   "buildresult-owner:CurrentBuild" \
   "buildresult-failed:ChangedInputRetried" \

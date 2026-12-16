@@ -217,7 +217,11 @@ func currentBuild(ctx context.Context, fissionClient versioned.Interface, pkg *f
 	if pkg.Status.BuildStatus == fv1.BuildStatusRunning {
 		// A resumed build can have identical inputs and status. A conflict
 		// must never let its predecessor adopt the new attempt on retry.
-		if fresh.Status.BuildAttemptID != pkg.Status.BuildAttemptID {
+		// Source builds intentionally omit the deployment archive from
+		// PackageContentHash. Compare generation too so a concurrent edit
+		// cannot replace the archive we certify. Publication returns the
+		// new generation to the caller before the final status write.
+		if fresh.Generation != pkg.Generation || fresh.Status.BuildAttemptID != pkg.Status.BuildAttemptID {
 			return nil, nil
 		}
 		// Older CRDs prune the attempt ID. In that case any intervening

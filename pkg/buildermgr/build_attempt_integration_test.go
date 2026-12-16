@@ -78,6 +78,19 @@ func TestBuildAttemptAPI(t *testing.T) {
 			assert.Empty(t, done.Status.BuildAttemptID)
 			assert.Equal(t, fv1.BuildStatusSucceeded, done.Status.BuildStatus)
 			assert.Equal(t, upload.ArchiveDownloadUrl, done.Spec.Deployment.URL)
+
+			// A deployment edit does not change PackageContentHash for
+			// source packages. It must still invalidate a pending success.
+			third, err := updatePackage(ctx, logger, fc, done, fv1.BuildStatusRunning, "", nil)
+			require.NoError(t, err)
+			require.NotNil(t, third)
+			edit := third.DeepCopy()
+			edit.Spec.Deployment.URL = "http://example/replacement.zip"
+			_, err = client.Update(ctx, edit, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			stale, err = updatePackage(ctx, logger, fc, third, fv1.BuildStatusSucceeded, "", upload)
+			require.NoError(t, err)
+			require.Nil(t, stale, "must not certify a replacement deployment")
 		})
 	}
 }
