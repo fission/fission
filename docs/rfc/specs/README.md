@@ -64,6 +64,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
 | `coldowner.tla` | Function identity after pool specialization | Executor |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
+| `wsevent.tla` | WebSocket holds across pod replacement and idle scans | Executor |
 | `specializeretry.tla` | Executor and fetcher retries during runtime startup | Fetcher |
 | `fetchrecovery.tla` | Recovery of interrupted fetches after container restart | Fetcher |
 | `fetchstage.tla` | Overlapping archive downloads and publication | Fetcher |
@@ -565,6 +566,19 @@ The parent drains a shared pipe and waits for the command before returning.
 The model excludes descendants that leave the process group, I/O errors and a blocked pod log sink.
 `TestBuildOutput` exercises the real pipes.
 `TestCancelBuildProcessGroup` checks that cancellation also closes the child's output.
+
+## WebSocket events and idle eviction
+
+`wsevent` models a cached pod and a previous pod with the same name.
+The start, close and reconnect events can arrive repeatedly and in any order.
+The model assumes distinct source times and checks the latest delivered event for the current UID.
+It does not guarantee delivery, including during executor startup.
+If two timestamps are equal, the Go implementation keeps the connection active.
+
+Closing the last WebSocket releases its hold.
+Only the idle reaper can evict the pod in this model.
+It must check both the request count and the hold again under the pool lock after the scan.
+The model abstracts other retention checks and does not cover forced deletion.
 
 ## Runtime specialization retries
 
@@ -1407,6 +1421,10 @@ are **expected to fail** — each documents why a guard exists:
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.
+- `wsevent-uid.cfg` accepts a previous pod's event and violates `CurrentPod`.
+- `wsevent-order.cfg` accepts an older transition and violates `LatestState`.
+- `wsevent-end.cfg` removes a busy pod on close and violates `NoBusyEviction`.
+- `wsevent-scan.cfg` ignores a connection after the idle scan and violates `RecheckHold`.
 - `specializeretry-reader.cfg` reuses a consumed body and violates `CompleteBody`.
 - `specializeretry-late.cfg` retries after the startup budget and violates `InBudget`.
 - `specializeretry-connected.cfg` repeats a connected POST and violates `SingleLoad`.
