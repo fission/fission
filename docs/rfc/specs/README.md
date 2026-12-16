@@ -98,6 +98,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
+| `routecheck.tla` | Dual-stack executor probe timeouts and recovery | Executor |
 | `executorha.tla` | Executor rollout readiness and leader endpoint ownership | Executor |
 | `warmhandoff.tla` | Provisioner shutdown and timer callbacks during an executor handoff | RFC-0026 |
 | `warmup.tla` | Provisioner workers across disable and re-enable | RFC-0026 |
@@ -957,6 +958,22 @@ Deletion must check the Function UID and preserve a replacement Service or a cha
 The model combines a new Service UID and an updated resource version into one replacement event.
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
+
+## Executor route checks
+
+`routecheck` starts with a ready replica and one blocked EndpointSlice request.
+It considers both choices of stalled family.
+`NoStale` requires readiness to clear when the round expires.
+`Isolated` requires the healthy family to finish its check by then.
+`RetryScheduled` requires another round to remain possible.
+With fair scheduling and eventual API recovery, `Restored` checks that a fresh round restores readiness.
+The model assumes the healthy request finishes within one interval and the transport respects cancellation.
+It abstracts each deadline as an event and excludes leadership changes.
+See `TestExecutorRouteTimeout` for the timed Go test.
+
+- `routecheck-deadline.cfg` keeps the old probe result and violates `NoStale`.
+- `routecheck-parallel.cfg` serializes checks behind the stalled call and violates `Isolated`.
+- `routecheck-retry.cfg` stops checking after timeout and violates `RetryScheduled`.
 
 ## Executor Service handoff
 
