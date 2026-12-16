@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -87,5 +88,39 @@ func TestExecutorRolloutPosture(t *testing.T) {
 		d := executor(render(t, "--set", "executor.strategy=null"))
 		assert.Equal(t, appsv1.DeploymentStrategy{}, d.Spec.Strategy,
 			"a nulled strategy must fall back to the Kubernetes default")
+	})
+}
+
+func TestExecutorLeaderElection(t *testing.T) {
+	t.Parallel()
+	t.Run("single replica", func(t *testing.T) {
+		t.Parallel()
+		docs := render(t)
+		assert.Equal(t, "false", containerEnv(t, deployment(t, docs, "executor"))["LEADER_ELECTION_ENABLED"])
+		assert.Nil(t, docs.find("Role", "fission-executor-election"))
+		assert.Nil(t, docs.find("RoleBinding", "fission-executor-election"))
+	})
+	t.Run("multiple writers rejected", func(t *testing.T) {
+		t.Parallel()
+		_, err := renderErr(t, "--set", "executor.replicas=2")
+		require.ErrorContains(t, err, "executor.leaderElection.enabled=true")
+	})
+	t.Run("lease follows the control plane", func(t *testing.T) {
+		t.Parallel()
+		docs := render(t, "--set", "executor.replicas=2", "--set", "executor.leaderElection.enabled=true", "--set", "defaultNamespace=workloads")
+		dep := deployment(t, docs, "executor")
+		require.Equal(t, int32(2), *dep.Spec.Replicas)
+		require.Equal(t, "true", containerEnv(t, dep)["LEADER_ELECTION_ENABLED"])
+		role := findAs[rbacv1.Role](t, docs, "Role", "fission-executor-election")
+		require.Equal(t, "fission", role.Namespace)
+		binding := findAs[rbacv1.RoleBinding](t, docs, "RoleBinding", role.Name)
+		assert.Equal(t, role.Namespace, binding.Namespace)
+		assert.Equal(t, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: role.Name}, binding.RoleRef)
+		assert.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: dep.Spec.Template.Spec.ServiceAccountName, Namespace: role.Namespace}}, binding.Subjects)
+		assert.ElementsMatch(t, []rbacv1.PolicyRule{
+			{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, ResourceNames: []string{"fission-executor"}, Verbs: []string{"get", "update"}},
+			{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create", "patch"}},
+		}, role.Rules)
 	})
 }

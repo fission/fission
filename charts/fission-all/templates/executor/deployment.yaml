@@ -44,7 +44,7 @@ spec:
         args: ["--executorPort", "8888"]
         env:
         - name: LEADER_ELECTION_ENABLED
-          value: {{ .Values.executor.leaderElection.enabled | default false | quote }}
+          value: {{ include "executor.leaderElection" . | quote }}
         - name: POD_NAME
           valueFrom:
             fieldRef:

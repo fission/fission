@@ -220,8 +220,8 @@ fetcher:
 ##
 executor:
   ## replicas decides how many executor pods to deploy. Defaults to 1.
-  ## To run more than one safely you MUST enable leaderElection below: the
-  ## executor is active-passive, so only the elected leader performs the
+  ## The chart rejects multiple replicas unless leaderElection.enabled is true.
+  ## The executor is active-passive, so only the elected leader performs the
   ## mutating controller/reaper work; the standbys keep warm caches and take
   ## over on failure (faster failover + zero-downtime rolling upgrades).
   ##
