@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -412,5 +413,86 @@ func TestLostAddressResponse(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestAdmissionWireContract(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"cold", "capacity", "cached"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			e, r := reservationFixture()
+			fn := poolmgrFn("fn")
+			key := crd.CacheKeyUGFromMeta(&fn.ObjectMeta)
+			srv := httptest.NewServer(e.GetHandler())
+			t.Cleanup(srv.Close)
+			c := client.MakeClient(logr.Discard(), srv.URL, nil)
+			var id, addr string
+			var err error
+			ctx := client.WithAdmission(t.Context(), &id)
+			if path == "cached" {
+				r.valid = true
+				_, err = r.GetReservedFuncSvc(ctx, fn)
+				require.NoError(t, err)
+				r.pool.MarkAvailable(key, "new")
+			}
+			if path == "capacity" {
+				addr, err = c.EnsureCapacity(ctx, fn, 1, 1)
+			} else {
+				addr, err = c.GetServiceForFunction(ctx, fn)
+			}
+			require.NoError(t, err)
+			require.NotEmpty(t, id)
+			require.Equal(t, "new", addr)
+			_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
+			require.True(t, ferror.IsTooManyRequests(err))
+			release := func() {
+				t.Helper()
+				require.NoError(t, c.UnTapService(client.WithAdmission(t.Context(), &id), fn.ObjectMeta, fn.GetExecutorType(), &url.URL{Scheme: "http", Host: addr}))
+			}
+			release()
+			_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
+			require.NoError(t, err)
+			// Replay the old release after another request has taken the slot.
+			release()
+			_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
+			require.True(t, ferror.IsTooManyRequests(err))
+		})
+	}
+}
+
+// BenchmarkAdmissionHTTP includes lookup and release over loopback.
+// The cached executor path isolates confirmation from pod startup time.
+func BenchmarkAdmissionHTTP(b *testing.B) {
+	for _, mode := range []string{"legacy", "confirmed"} {
+		b.Run(mode, func(b *testing.B) {
+			e, r := reservationFixture()
+			r.valid = true
+			fn := poolmgrFn("fn")
+			_, err := r.GetReservedFuncSvc(b.Context(), fn)
+			require.NoError(b, err)
+			r.pool.MarkAvailable(crd.CacheKeyUGFromMeta(&fn.ObjectMeta), "new")
+			srv := httptest.NewServer(e.GetHandler())
+			b.Cleanup(srv.Close)
+			c := client.MakeClient(logr.Discard(), srv.URL, nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := b.Context()
+				var id string
+				if mode == "confirmed" {
+					ctx = client.WithAdmission(ctx, &id)
+				}
+				addr, err := c.GetServiceForFunction(ctx, fn)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if mode == "confirmed" && id == "" {
+					b.Fatal("missing admission ID")
+				}
+				if err := c.UnTapService(ctx, fn.ObjectMeta, fn.GetExecutorType(), &url.URL{Scheme: "http", Host: addr}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
