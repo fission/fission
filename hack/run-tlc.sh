@@ -469,6 +469,7 @@ for pair in \
   "executorha-readiness:RolloutReady" \
   "executorha-leader:NoStandby" \
   "executorha-sync:AfterSync" \
+  "executorha-drift:RouteRepaired" \
   "executorha-version:PreserveLeader" \
   "executorha-owner:PreserveLeader" \
   "warmhandoff-gate:NoLateEntry" \
