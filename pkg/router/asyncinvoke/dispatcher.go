@@ -260,6 +260,17 @@ func (d *Dispatcher) process(ctx context.Context, msg statestore.LeasedMessage) 
 	}
 	policy := resolvePolicy(env.Policy)
 
+	// The queue applies its platform limit when reaping expired leases.
+	// A smaller function budget can already be spent if the prior worker
+	// never settled. This receipt is only for recovery, not another call.
+	if msg.Attempts > policy.MaxAttempts {
+		// Report the function budget to OnFailure. The store retains its
+		// own lease count, including this recovery lease.
+		msg.Attempts = policy.MaxAttempts
+		d.settleFail(sctx, msg, env, DeliveryResult{}, statestore.ReasonLeaseExpired, ConditionRetriesExhausted)
+		return
+	}
+
 	// Dead-letter an invocation that waited past its MaxAge before delivering it —
 	// no delivery happened, so the result envelope carries a zero response.
 	if d.now().Sub(env.EnqueueTime) > policy.MaxAge {

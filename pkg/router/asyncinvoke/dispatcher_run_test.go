@@ -6,6 +6,7 @@ package asyncinvoke
 
 import (
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -313,6 +314,78 @@ func TestLeaseReplyConsumesDeliveryBudget(t *testing.T) {
 				require.Len(t, second, 1)
 				assert.Equal(t, 2, second[0].Attempts)
 				require.NoError(t, q.Ack(t.Context(), second[0].Receipt))
+				assert.True(t, drained(t, q))
+			})
+		})
+	}
+}
+
+func TestFunctionAttemptLimitAfterLeaseExpiry(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		limit, expired int
+	}{
+		{"one attempt spent", 1, 1},
+		{"two attempts spent", 2, 2},
+		{"last attempt available", 2, 1},
+		{"platform default", 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				q := memQueue(t)
+				id := enqueueEnvelope(t, q, Envelope{
+					Version: EnvelopeVersion, Namespace: "ns", Function: "fn", EnqueueTime: time.Now(),
+					Policy:    Policy{MaxAttempts: tc.limit},
+					OnFailure: &Destination{FunctionNamespace: "ns", MQType: MQTypeStatestore, Topic: "failed"},
+				})
+				// Simulate workers that invoked the function and crashed before settlement.
+				var stale string
+				for range tc.expired {
+					msgs, err := q.Lease(t.Context(), DefaultQueue, 1, time.Minute)
+					require.NoError(t, err)
+					require.Len(t, msgs, 1)
+					stale = msgs[0].Receipt
+					synctest.Sleep(time.Minute)
+				}
+				rec := &publishRecorder{}
+				var attempts []int
+				d := New(Options{
+					Queue: q, Logger: logr.Discard(), PublishTopic: rec.publish,
+					Deliverer: delivererFunc(func(_ context.Context, _ Envelope, _ string, attempt int) DeliveryResult {
+						attempts = append(attempts, attempt)
+						return DeliveryResult{StatusCode: 200}
+					}),
+				})
+				require.Equal(t, 1, d.pollOnce(t.Context()))
+				require.ErrorIs(t, q.Ack(t.Context(), stale), statestore.ErrInvalidReceipt)
+				if tc.limit == 0 || tc.expired < tc.limit {
+					assert.Equal(t, []int{tc.expired + 1}, attempts)
+					assert.Empty(t, rec.recorded())
+					assert.True(t, drained(t, q))
+					return
+				}
+				require.Empty(t, attempts, "recovery must not invoke the function beyond its limit")
+				dead, err := q.DeadLetters(t.Context(), DefaultQueue, statestore.Page{})
+				require.NoError(t, err)
+				require.Len(t, dead, 1)
+				assert.Equal(t, id, dead[0].ID)
+				assert.Equal(t, statestore.ReasonLeaseExpired, dead[0].Reason)
+				calls := rec.recorded()
+				require.Len(t, calls, 1)
+				var result ResultEnvelope
+				require.NoError(t, json.Unmarshal(calls[0].payload, &result))
+				assert.Equal(t, ConditionRetriesExhausted, result.RequestContext.Condition)
+				assert.Equal(t, tc.limit, result.RequestContext.Attempts)
+				assert.Zero(t, result.ResponseContext.StatusCode)
+
+				count, err := q.Redrive(t.Context(), DefaultQueue, []string{id})
+				require.NoError(t, err)
+				require.Equal(t, int64(1), count)
+				require.Equal(t, 1, d.pollOnce(t.Context()))
+				assert.Equal(t, []int{1}, attempts)
+				assert.Len(t, rec.recorded(), 1)
 				assert.True(t, drained(t, q))
 			})
 		})

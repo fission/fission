@@ -49,6 +49,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `asyncattempts.tla` | Function attempt limits across worker loss and redrive | Router |
 | `asynclease.tla` | Async delivery budget after a delayed lease reply | Router |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
@@ -447,6 +448,19 @@ The model assumes a successful refresh trigger and covers shared references.
 It checks that a repeat observation keeps the pod warm.
 A generation change or a separate configuration refresh must recycle the pod.
 The model excludes alias retention and assumes a stable Function UID.
+
+## Function attempts after worker loss
+
+`asyncattempts` checks each function limit from one through the queue limit of three.
+A lease can expire before or after the function call.
+The model allows one explicit redrive and excludes concurrent stale receipts, which the queue model covers.
+`WithinLimit` checks the attempt number at dispatch.
+`BoundedCalls` checks the total calls between redrives.
+`CanLease` checks that a queued message still has a store attempt available.
+See `TestFunctionAttemptLimitAfterLeaseExpiry`.
+
+- The expiry variant ignores the function limit on dispatch and violates `BoundedCalls`.
+- The redrive variant keeps the old lease count and violates `CanLease`.
 
 ## Async lease timing
 

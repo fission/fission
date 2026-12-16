@@ -80,6 +80,11 @@ Webhook validation: destination exclusivity, backoff bounds, a destination-chain
   The dispatcher receives function redirects directly and applies its retry policy to 3xx responses.
   It does not follow the Location header.
   The dispatcher bounds delivery by the remaining lease budget.
+  Each lease consumes one attempt even when the worker crashes before it can report the outcome.
+  If the function limit is below the queue limit, a recovery lease can exceed the function limit.
+  The dispatcher then dead-letters the message without another function call.
+  The queue records the recovery lease, while the failure destination reports the function attempt limit and a zero response status.
+  An explicit redrive resets the attempt count.
 - Destination envelope (Lambda-shaped):
 
 ```json
