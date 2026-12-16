@@ -475,7 +475,10 @@ It does not bound commit or network latency.
 
 `Visible` catches a worker that skips an item already due when it acquires the connection.
 `FullWindow` checks the deadline against the time of the write.
-The four failing configurations use the request arrival time for lookup, initial delay, lease expiry or retry delay.
+Four failing configurations use the request arrival time for lookup, initial delay, lease expiry or retry delay.
+The `row` configuration starts the retry delay after acquiring a connection but before locking the leased row.
+A lock wait then consumes part of the delay and violates `FullWindow`.
+`TestPostgres_QueueWait` checks the stored deadlines against the time just before the connection or row lock becomes available.
 `TestQueueConnectionWait` holds the only SQLite connection and checks both sides of the deadline.
 
 ## Concurrent enqueue

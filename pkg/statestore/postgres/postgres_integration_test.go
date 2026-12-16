@@ -20,6 +20,7 @@ import (
 
 	"github.com/fission/fission/pkg/statestore"
 	"github.com/fission/fission/pkg/statestore/postgres"
+	"github.com/fission/fission/pkg/statestore/sqlstore"
 	"github.com/fission/fission/pkg/statestore/statestoretest"
 )
 
@@ -123,4 +124,89 @@ func TestPostgres_TimingSmoke(t *testing.T) {
 	require.Len(t, l2, 1)
 	require.ErrorIs(t, q.Ack(ctx, l1[0].Receipt), statestore.ErrInvalidReceipt, "stale-epoch settle rejected")
 	require.NoError(t, q.Ack(ctx, l2[0].Receipt))
+}
+
+// TestPostgres_QueueWait checks the persisted deadline against a lower bound
+// sampled while the operation is demonstrably blocked, without sleep margins.
+func TestPostgres_QueueWait(t *testing.T) {
+	dsn := pgDSN(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	db, err := sql.Open("pgx", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	store, err := sqlstore.Open(ctx, db, postgres.TestDialect)
+	require.NoError(t, err)
+	q, err := store.Queue()
+	require.NoError(t, err)
+	truncate(t, dsn)
+	const window = time.Minute
+	for _, op := range []string{"enqueue", "lease", "nack", "nack-row"} {
+		t.Run(op, func(t *testing.T) {
+			enqueue := func(delay time.Duration) (string, error) {
+				return q.Enqueue(ctx, op, statestore.Message{Body: []byte("work")}, statestore.EnqueueOptions{Delay: delay})
+			}
+			var id, receipt string
+			if op != "enqueue" {
+				var err error
+				id, err = enqueue(0)
+				require.NoError(t, err)
+			}
+			if op == "nack" || op == "nack-row" {
+				batch, err := q.Lease(ctx, op, 1, window)
+				require.NoError(t, err)
+				require.Len(t, batch, 1)
+				receipt = batch[0].Receipt
+			}
+
+			blocker := db
+			if op == "nack-row" {
+				// Hold the row on a separate pool so Nack can start its transaction.
+				other, err := sql.Open("pgx", dsn)
+				require.NoError(t, err)
+				defer other.Close()
+				blocker = other
+			}
+			tx, err := blocker.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }() // Release the blocker if an assertion fails.
+			if op == "nack-row" {
+				_, err = tx.ExecContext(ctx, "SELECT id FROM state_queue WHERE id = $1 FOR UPDATE", id)
+				require.NoError(t, err)
+			}
+			waits := db.Stats().WaitCount
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				switch op {
+				case "enqueue":
+					id, err = enqueue(window)
+				case "lease":
+					_, err = q.Lease(ctx, op, 1, window)
+				default:
+					err = q.Nack(ctx, receipt, window)
+				}
+				done <- err
+			}()
+			require.Eventually(t, func() bool {
+				if op != "nack-row" {
+					return db.Stats().WaitCount > waits
+				}
+				var waiting bool
+				err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+					SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
+				)`).Scan(&waiting)
+				return err == nil && waiting
+			}, 5*time.Second, 10*time.Millisecond)
+			earliest := time.Now().Add(window).UnixNano()
+			require.NoError(t, tx.Rollback())
+			require.NoError(t, <-done)
+			var deadline int64
+			require.NoError(t, db.QueryRowContext(ctx,
+				"SELECT CASE WHEN $1 = 'lease' THEN expiry ELSE visible_at END FROM state_queue WHERE id = $2",
+				op, id).Scan(&deadline))
+			require.GreaterOrEqual(t, deadline, earliest)
+		})
+	}
 }

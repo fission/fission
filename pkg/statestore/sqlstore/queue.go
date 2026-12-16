@@ -196,42 +196,32 @@ func (q *queueStore) Nack(ctx context.Context, receipt string, retryAfter time.D
 	if !ok {
 		return statestore.ErrInvalidReceipt
 	}
-	var affected int64
-	err := q.s.inTx(ctx, func(tx *sql.Tx) error {
-		dead, err := tx.ExecContext(ctx, q.s.rebind(
-			`UPDATE state_queue SET state = ?, reason = ?, died_at = ?, dedup_key = NULL
-			 WHERE id = ? AND state = ? AND epoch = ? AND attempts >= ?`),
-			stDead, statestore.ReasonRetriesExhausted, nowNanos(), id, stLeased, epoch, q.s.maxAttempts,
-		)
+	return q.s.inTx(ctx, func(tx *sql.Tx) error {
+		// Wait for the current delivery before starting the retry delay.
+		// SQLite already serializes transactions on its single connection.
+		query := `SELECT attempts FROM state_queue WHERE id = ? AND state = ? AND epoch = ?`
+		if q.s.dialect.Name == "postgres" {
+			query += " FOR UPDATE"
+		}
+		var attempts int
+		err := tx.QueryRowContext(ctx, q.s.rebind(query), id, stLeased, epoch).Scan(&attempts)
+		if errors.Is(err, sql.ErrNoRows) {
+			return statestore.ErrInvalidReceipt
+		}
 		if err != nil {
 			return err
 		}
-		requeue, err := tx.ExecContext(ctx, q.s.rebind(
+		if attempts >= q.s.maxAttempts {
+			return settleResult(q.s.execOn(ctx, tx,
+				`UPDATE state_queue SET state = ?, reason = ?, died_at = ?, dedup_key = NULL
+				 WHERE id = ? AND state = ? AND epoch = ?`,
+				stDead, statestore.ReasonRetriesExhausted, nowNanos(), id, stLeased, epoch))
+		}
+		return settleResult(q.s.execOn(ctx, tx,
 			`UPDATE state_queue SET state = ?, visible_at = ?
-			 WHERE id = ? AND state = ? AND epoch = ? AND attempts < ?`),
-			stQueued, nowNanos()+retryAfter.Nanoseconds(), id, stLeased, epoch, q.s.maxAttempts,
-		)
-		if err != nil {
-			return err
-		}
-		a, err := dead.RowsAffected()
-		if err != nil {
-			return err
-		}
-		b, err := requeue.RowsAffected()
-		if err != nil {
-			return err
-		}
-		affected = a + b
-		return nil
+			 WHERE id = ? AND state = ? AND epoch = ?`,
+			stQueued, nowNanos()+retryAfter.Nanoseconds(), id, stLeased, epoch))
 	})
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return statestore.ErrInvalidReceipt
-	}
-	return nil
 }
 
 // Kill implements statestore.Queue: dead-letter the current delivery immediately.

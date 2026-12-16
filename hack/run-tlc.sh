@@ -247,6 +247,7 @@ for pair in \
   "queuewait-enqueue:FullWindow" \
   "queuewait-lease:FullWindow" \
   "queuewait-nack:FullWindow" \
+  "queuewait-row:FullWindow" \
   "queuededup-snapshot:OneActive" \
   "dlqlookup-first:Exact" \
   "asyncattempts-redrive:CanLease" \
