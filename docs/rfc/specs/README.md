@@ -120,6 +120,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
+| `addressdelivery.tla` | Local pool slot release and router handoff | Pool manager |
 | `leaderreserve.tla` | Reservation ownership and rejection during leadership changes | Pool manager |
 
 ## Webhook certificate upgrades
@@ -960,6 +961,22 @@ Deletion must check the Function UID and preserve a replacement Service or a cha
 The model combines a new Service UID and an updated resource version into one replacement event.
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
+
+## Pool slot ownership during address delivery
+
+`addressdelivery` starts after cache admission or successful pod publication.
+A local warmup always returns its slot.
+An HTTP handler returns its slot on cancellation before the write or when the writer accepts fewer bytes than the address length.
+Once the writer accepts the full address, only the router can return that slot.
+The model permits another request on the original pod and a replacement at the same address.
+`NoLeak` and `NoForeignRelease` compare the active count to the modeled owners.
+The model ends at the local handoff.
+It excludes failures after the server buffers a full response, remote UnTap delivery and address reuse during remote release.
+See `TestAddressDelivery` and `TestAddressDeliveryContext`.
+
+- `addressdelivery-failure.cfg` leaves a failed write charged and violates `NoLeak`.
+- `addressdelivery-late.cfg` releases after transfer and violates `NoForeignRelease`.
+- `addressdelivery-reuse.cfg` releases by address alone and violates `NoForeignRelease`.
 
 ## Executor startup and orphan cleanup
 
