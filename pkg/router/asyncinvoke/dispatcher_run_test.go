@@ -243,3 +243,78 @@ func TestSettleSurvivesSlowDelivery(t *testing.T) {
 		assert.Equal(t, "receipt-x", rq.nacks[0].receipt)
 	})
 }
+
+// delayedLeaseQueue holds the reply after the store starts its lease clock.
+type delayedLeaseQueue struct {
+	statestore.Queue
+	delay time.Duration
+}
+
+func (q delayedLeaseQueue) Lease(ctx context.Context, name string, n int, duration time.Duration) ([]statestore.LeasedMessage, error) {
+	msgs, err := q.Queue.Lease(ctx, name, n, duration)
+	synctest.Sleep(q.delay)
+	return msgs, err
+}
+
+func TestLeaseReplyConsumesDeliveryBudget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                     string
+		delay, duration, wantEnd time.Duration
+		wantCalls                int32
+	}{
+		{"function limit", 2 * time.Second, DefaultLeaseDuration, 132 * time.Second, 1},
+		{"slow reply", 20 * time.Second, time.Minute, 45 * time.Second, 1},
+		{"short lease", 2 * time.Second, 8 * time.Second, 4 * time.Second, 1},
+		{"no time left", 46 * time.Second, time.Minute, 46 * time.Second, 0},
+		{"expired reply", 65 * time.Second, time.Minute, 65 * time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				q := memQueue(t)
+				start := time.Now()
+				enqueueEnvelope(t, q, Envelope{
+					Version: EnvelopeVersion, Namespace: "ns", Function: "fn",
+					EnqueueTime: start, FunctionTimeout: 120,
+					Policy: Policy{NoJitter: true, BackoffBase: time.Hour, BackoffCap: time.Hour},
+				})
+				var calls atomic.Int32
+				d := New(Options{
+					Queue:  delayedLeaseQueue{Queue: q, delay: tc.delay},
+					Logger: logr.Discard(), LeaseDuration: tc.duration,
+					Deliverer: delivererFunc(func(ctx context.Context, _ Envelope, _ string, _ int) DeliveryResult {
+						calls.Add(1)
+						<-ctx.Done()
+						return DeliveryResult{Err: ctx.Err()}
+					}),
+				})
+				done := make(chan time.Duration, 1)
+				go func() {
+					d.pollOnce(t.Context())
+					done <- time.Since(start)
+				}()
+				synctest.Wait()
+				synctest.Sleep(tc.duration)
+				second, err := q.Lease(t.Context(), DefaultQueue, 1, tc.duration)
+				require.NoError(t, err)
+				if tc.delay < tc.duration {
+					assert.Empty(t, second, "the retry should already be in backoff")
+				} else {
+					require.Len(t, second, 1)
+				}
+				assert.Equal(t, tc.wantEnd, <-done)
+				assert.Equal(t, tc.wantCalls, calls.Load())
+				if tc.delay < tc.duration {
+					synctest.Sleep(time.Hour)
+					second, err = q.Lease(t.Context(), DefaultQueue, 1, tc.duration)
+					require.NoError(t, err)
+				}
+				require.Len(t, second, 1)
+				assert.Equal(t, 2, second[0].Attempts)
+				require.NoError(t, q.Ack(t.Context(), second[0].Receipt))
+				assert.True(t, drained(t, q))
+			})
+		})
+	}
+}

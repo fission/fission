@@ -49,6 +49,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `asynclease.tla` | Async delivery budget after a delayed lease reply | Router |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
 | `archiveput.tla` | Atomic local archive publication | Storage service and package CLI |
@@ -446,6 +447,19 @@ The model assumes a successful refresh trigger and covers shared references.
 It checks that a repeat observation keeps the pod warm.
 A generation change or a separate configuration refresh must recycle the pod.
 The model excludes alias retention and assumes a stable Function UID.
+
+## Async lease timing
+
+`asynclease` models a six-tick lease with two ticks reserved for settlement.
+A reply can arrive before or after a second worker claims the message.
+Delivery honors cancellation at the deadline.
+The model stops at settlement or a skipped call.
+The queue model covers stale receipts.
+See `TestLeaseReplyConsumesDeliveryBudget` for the memory queue and delayed replies.
+
+- The reply variant restarts the delivery budget after the reply and violates `NoOverlap`.
+- The late variant starts a call with an expired deadline and violates `HasBudget`.
+- The reserve variant leaves only one tick for settlement and violates `RoomToSettle`.
 
 ## Async version pins
 

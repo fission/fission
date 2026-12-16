@@ -79,7 +79,7 @@ Webhook validation: destination exclusivity, backoff bounds, a destination-chain
 - Settle: 2xx → `Ack`, then fire `OnSuccess`; 4xx (except 408/429) → **no retry** (permanent), `Kill(reason=http_4xx)` + `OnFailure`; 5xx/timeout/dial error → `Nack(retryAfter=backoff(attempt))` until `MaxAttempts` or `MaxAge`, then `Kill` + `OnFailure`.
   The dispatcher receives function redirects directly and applies its retry policy to 3xx responses.
   It does not follow the Location header.
-  The lease duration exceeds the function timeout so a slow-but-alive delivery is not double-sent.
+  The dispatcher bounds delivery by the remaining lease budget.
 - Destination envelope (Lambda-shaped):
 
 ```json
@@ -119,11 +119,16 @@ Invocation id joins the RFC-0015 correlation story (one id from 202 through deli
 - A4 *(honest DLQ)*: a dead-lettered invocation carries the true reason — retries exhausted, MaxAge exceeded, or permanent 4xx — and reached the corresponding condition.
 - A5 *(conservation)*: enqueued = in-flight + acked + dead at all times.
 - A6 *(bounded chains)*: destination depth never exceeds the cap.
-- A7 *(lease covers work)*: lease duration strictly exceeds the function timeout — see below for why this is an invariant and not a tuning suggestion.
+- A7 *(lease covers work)*: the dispatcher measures the delivery window from the start of the lease request.
+  It reserves 15 seconds for settlement or half the lease for leases shorter than 30 seconds.
+  A late reply with no delivery time left goes through the retry policy without calling the function.
+  See [the lease timing model](specs/asynclease.tla).
 
 **Design-time model checking.** The dispatcher's lease/settle protocol is [`specs/queue.tla`](specs/queue.tla) (shared with RFC-0021): A2/A3/A4 are its I1/I2/I3, TLC-verified, with the negative model demonstrating A3's collapse without the lease-epoch settle guard.
 Model checking also surfaced the semantics behind A7: a delivery that *succeeds* slower than its lease has its ack correctly rejected as stale, and the retry can legitimately dead-letter work that already succeeded once.
-That is unavoidable in any at-least-once visibility-timeout queue (SQS behaves identically) — so the webhook enforces lease > function timeout at admission, delivery handlers must be idempotent (documented, with the `X-Fission-Invocation-Id` dedup key), and DLQ redrive must tolerate already-succeeded work.
+The deadline limits client-side delivery time.
+A function can keep working after cancellation and a settlement can still race expiry.
+Handlers must tolerate redelivery using `X-Fission-Invocation-Id`, including during DLQ redrive.
 
 **Implementation-time verification.**
 
