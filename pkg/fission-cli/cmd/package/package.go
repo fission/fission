@@ -261,7 +261,7 @@ func GetFunctionsByPackage(ctx context.Context, client cmd.Client, pkgName, pkgN
 	}
 	fns := []fv1.Function{}
 	for _, fn := range fnList.Items {
-		if fn.Spec.Package.PackageRef.Name == pkgName {
+		if ref := fn.ResolvedPackageRef(); ref.Name == pkgName && ref.Namespace == fn.Namespace {
 			fns = append(fns, fn)
 		}
 	}

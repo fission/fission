@@ -594,8 +594,7 @@ func (r *PackageReconciler) restampReferencingFunctions(ctx context.Context, pkg
 	stamped := 0
 	for i := range fns {
 		fn := &fns[i]
-		if fn.Spec.Package.PackageRef.Name != pkg.Name ||
-			fn.Spec.Package.PackageRef.Namespace != pkg.Namespace ||
+		if !fn.ReferencesPackage(pkg) ||
 			fn.Spec.Package.PackageRef.ResourceVersion == pkg.ResourceVersion {
 			continue
 		}

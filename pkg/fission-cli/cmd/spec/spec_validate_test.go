@@ -308,3 +308,14 @@ func TestLocationString(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "spec.yaml:7", Location{Path: "spec.yaml", Line: 7}.String())
 }
+
+func TestValidateImplicitPackageNamespace(t *testing.T) {
+	t.Parallel()
+	fr := newFissionResources()
+	fr.Functions = []fv1.Function{poolmgrFunction("fn", "pkg", "")}
+	fr.Packages = []fv1.Package{{Name: "pkg", Namespace: "default"}}
+	fr.Functions[0].Spec.InvokeStrategy.StrategyType = "execution"
+	fr.Packages[0].Spec.Environment = fr.Functions[0].Spec.Environment
+	_, err := validateWith(t, fr)
+	require.NoError(t, err)
+}

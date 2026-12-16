@@ -496,3 +496,22 @@ func TestPublish_ConcurrentAlreadyExistsTwiceReturnsError(t *testing.T) {
 	assert.Nil(t, res)
 	assert.True(t, apierrors.IsAlreadyExists(err), "error must surface the AlreadyExists failure: %v", err)
 }
+
+func TestPublishImplicitPackageNamespace(t *testing.T) {
+	t.Parallel()
+	fn := makeFunction("fn", "team", "pkg")
+	fn.Spec.Package.PackageRef.Namespace = ""
+	pkg := makeDeployPackage("pkg", "team")
+	other := makeDeployPackage("pkg", "default")
+	other.Status.BuildStatus = fv1.BuildStatusFailed
+	cl := fakeversioned.NewSimpleClientset(pkg, other, fn, makeEnv("env", "team", "example.com/env:v1"))
+	r := newAutopublishReconciler(t, cl)
+	requests := r.mapPackageToFunctions(t.Context(), pkg)
+	assert.Len(t, requests, 1)
+	result, err := Publish(t.Context(), cl, fn, "first")
+	require.NoError(t, err)
+	require.NotNil(t, result.Version)
+	assert.Equal(t, "team", result.Version.Namespace)
+	assert.Equal(t, "sha256:"+digest64, result.Version.Spec.PackageDigest)
+	assert.Empty(t, fn.Spec.Package.PackageRef.Namespace)
+}

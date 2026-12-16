@@ -639,3 +639,26 @@ func TestPrebuiltSuperseded(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, fn, untouched)
 }
+
+func TestRestampImplicitPackageNamespace(t *testing.T) {
+	t.Parallel()
+	pkg := ociPkg("p", digestB, "old")
+	fn := fnForPkg("local", "p", "old", nil)
+	fn.Spec.Package.PackageRef.Namespace = ""
+	other := fnForPkg("other", "p", "old", nil)
+	other.Spec.Package.PackageRef.Namespace = "different"
+	fc := newFissionFake(pkg, fn, other)
+	r := newTestPackageReconciler(t, fc)
+	_, err := r.reconcileContentChange(t.Context(), pkg)
+	require.NoError(t, err)
+	markFunctionsForPackage(t.Context(), r.logger, fc, []fv1.Function{*fn, *other}, pkg, true)
+	functions := fc.CoreV1().Functions(pkg.Namespace)
+	got, err := functions.Get(t.Context(), "local", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, pkg.ResourceVersion, got.Spec.Package.PackageRef.ResourceVersion)
+	assert.Empty(t, got.Spec.Package.PackageRef.Namespace)
+	assert.True(t, conditions.IsTrue(got.Status.Conditions, fv1.FunctionConditionPackageReady))
+	unchanged, err := functions.Get(t.Context(), "other", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, other, unchanged)
+}

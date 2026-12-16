@@ -67,6 +67,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
+| `pkgscope.tla` | Package references with an omitted namespace | Builder manager, versioning, executors and CLI |
 | `pkgrollback.tla` | Interrupted deployment and rollback | Builder manager, RFC-0029 |
 | `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
 | `aliasresult.tla` | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
@@ -571,6 +572,13 @@ The CLI can also change the environment in the same request.
 The package must become ready without a build, unless a later source revision supersedes the deployment.
 The model treats a guarded status write as atomic.
 It excludes propagation to individual Functions and storage failures.
+
+## Package reference namespaces
+
+`pkgscope` models two namespaces with a package of the same name.
+An omitted namespace must resolve to the function's namespace for reads and package events.
+An explicit foreign reference must stay distinct so validation can reject it.
+The builder checks the live reference again before it writes status.
 
 ## Interrupted package rollback
 
@@ -1228,6 +1236,10 @@ are **expected to fail** — each documents why a guard exists:
 - `prebuilt-respectinput.cfg` rebuilds an explicit deployment after an environment edit and violates `NoBuild`.
 - `prebuilt-checkrevision.cfg` clears a later source build and violates `Current`.
 - `prebuilt-setready.cfg` leaves the readiness condition false and violates `Ready`.
+- `pkgscope-defaultread.cfg` reads an omitted namespace literally and violates `Routed`.
+- `pkgscope-defaultwatch.cfg` skips the watch for an implicit reference and violates `Watched`.
+- `pkgscope-keepexplicit.cfg` redirects an explicit foreign reference and violates `Distinct`.
+- `pkgscope-recheck.cfg` writes status after a function changes its reference and violates `Current`.
 - `pkgrollback-intent.cfg` updates a Function without first recording the pending rollout and violates `Recoverable`.
 - `pkgrollback-resume.cfg` skips interrupted work when the rollback restores the old hash and violates `Converged`.
 - `pkgrollback-checkstart.cfg` starts a superseded rollout and violates `Current`.

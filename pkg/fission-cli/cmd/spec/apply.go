@@ -545,9 +545,10 @@ func applyResources(input cli.Input, fclient cmd.Client, specDir string, fr *Fis
 		if f.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypeContainer {
 			continue
 		}
+		ref := f.ResolvedPackageRef()
 		k := k8sCache.MetaObjectToName(&metav1.ObjectMeta{
-			Namespace: f.Spec.Package.PackageRef.Namespace,
-			Name:      f.Spec.Package.PackageRef.Name,
+			Namespace: ref.Namespace,
+			Name:      ref.Name,
 		}).String()
 		m, ok := pkgMeta[k]
 		if !ok {
@@ -556,7 +557,7 @@ func applyResources(input cli.Input, fclient cmd.Client, specDir string, fr *Fis
 			// that as an error, so that we encourage self-contained specs.
 			// Is there a good use case for non-self contained specs?
 			return nil, nil, fmt.Errorf("function %v/%v references package %v/%v, which doesn't exist in the specs",
-				f.Namespace, f.Name, f.Spec.Package.PackageRef.Namespace, f.Spec.Package.PackageRef.Name)
+				f.Namespace, f.Name, ref.Namespace, ref.Name)
 		}
 
 		// Default to the package's current ResourceVersion. That is right when
@@ -577,8 +578,8 @@ func applyResources(input cli.Input, fclient cmd.Client, specDir string, fr *Fis
 		// package restamping only fires when pkgB itself is written.
 		fnKey := k8sCache.MetaObjectToName(&f.ObjectMeta).String()
 		if live, isLive := liveStamps[fnKey]; !written[k] && isLive &&
-			live.Name == f.Spec.Package.PackageRef.Name &&
-			live.Namespace == f.Spec.Package.PackageRef.Namespace {
+			live.Name == ref.Name &&
+			live.Namespace == ref.Namespace {
 			rv = live.ResourceVersion
 		}
 		fr.Functions[i].Spec.Package.PackageRef.ResourceVersion = rv
@@ -784,7 +785,7 @@ func liveFunctionStamps(ctx context.Context, fclient cmd.Client) (map[string]fv1
 	out := make(map[string]fv1.PackageRef, len(list.Items))
 	for i := range list.Items {
 		fn := &list.Items[i]
-		out[k8sCache.MetaObjectToName(&fn.ObjectMeta).String()] = fn.Spec.Package.PackageRef
+		out[k8sCache.MetaObjectToName(&fn.ObjectMeta).String()] = fn.ResolvedPackageRef()
 	}
 	return out, nil
 }

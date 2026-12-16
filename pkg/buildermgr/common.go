@@ -321,7 +321,7 @@ func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionCli
 	}
 	for i := range fns {
 		fn := &fns[i]
-		if fn.Spec.Package.PackageRef.Name != pkg.Name || fn.Spec.Package.PackageRef.Namespace != pkg.Namespace {
+		if !fn.ReferencesPackage(pkg) {
 			continue
 		}
 		wantPkg := metav1.Condition{
@@ -340,8 +340,7 @@ func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionCli
 			logger.V(1).Info("function status: get failed", "name", fn.Name, "namespace", fn.Namespace, "error", err)
 			continue
 		}
-		ref := cur.Spec.Package.PackageRef
-		if cur.UID != fn.UID || cur.DeletionTimestamp != nil || ref.Name != pkg.Name || ref.Namespace != pkg.Namespace {
+		if cur.UID != fn.UID || cur.DeletionTimestamp != nil || !cur.ReferencesPackage(pkg) {
 			continue
 		}
 		wantPkg.ObservedGeneration = cur.Generation

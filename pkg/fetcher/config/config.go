@@ -200,15 +200,16 @@ func (cfg *Config) TargetFilename(fn *fv1.Function, env *fv1.Environment) string
 }
 
 func (cfg *Config) NewSpecializeRequest(fn *fv1.Function, env *fv1.Environment) fetcher.FunctionSpecializeRequest {
+	ref := fn.ResolvedPackageRef()
 	targetFilename := cfg.TargetFilename(fn, env)
 
 	return fetcher.FunctionSpecializeRequest{
 		FetchReq: fetcher.FunctionFetchRequest{
 			FetchType: fv1.FETCH_DEPLOYMENT,
 			Package: metav1.ObjectMeta{
-				Namespace:       fn.Spec.Package.PackageRef.Namespace,
-				Name:            fn.Spec.Package.PackageRef.Name,
-				ResourceVersion: fn.Spec.Package.PackageRef.ResourceVersion,
+				Namespace:       ref.Namespace,
+				Name:            ref.Name,
+				ResourceVersion: ref.ResourceVersion,
 			},
 			Filename:    targetFilename,
 			Secrets:     fn.Spec.Secrets,

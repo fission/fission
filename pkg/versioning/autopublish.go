@@ -151,7 +151,7 @@ func (r *AutoPublishReconciler) mapPackageToFunctions(ctx context.Context, obj c
 	var reqs []reconcile.Request
 	for i := range fns.Items {
 		fn := &fns.Items[i]
-		if fn.Spec.Package.PackageRef.Name != pkg.Name || fn.Spec.Package.PackageRef.Namespace != pkg.Namespace {
+		if !fn.ReferencesPackage(pkg) {
 			continue
 		}
 		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(fn)})

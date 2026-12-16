@@ -433,9 +433,10 @@ func (fr *FissionResources) Validate(input cli.Input, client cmd.Client) ([]stri
 		functions[k8sCache.MetaObjectToName(&f.ObjectMeta).String()] = false
 
 		if f.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType != fv1.ExecutorTypeContainer {
+			ref := f.ResolvedPackageRef()
 			pkgMeta := &metav1.ObjectMeta{
-				Name:      f.Spec.Package.PackageRef.Name,
-				Namespace: f.Spec.Package.PackageRef.Namespace,
+				Name:      ref.Name,
+				Namespace: ref.Namespace,
 			}
 
 			// check package ref from function
@@ -445,17 +446,13 @@ func (fr *FissionResources) Validate(input cli.Input, client cmd.Client) ([]stri
 			}
 
 			// check that the package referenced by each function is in the same ns as the function
-			packageRefInFuncNs := func(f *fv1.Function) bool {
-				return f.Spec.Package.PackageRef.Namespace == f.Namespace
-			}
-
-			if !packageRefInFuncNs(&f) {
+			if ref.Namespace != f.Namespace {
 				errs = errors.Join(errs, fmt.Errorf(
 					"%v: function '%v' references a package outside of its namespace %v/%v",
 					fr.SourceMap.Locations["Function"][f.Namespace][f.Name],
 					f.Name,
-					f.Spec.Package.PackageRef.Namespace,
-					f.Spec.Package.PackageRef.Name))
+					ref.Namespace,
+					ref.Name))
 			} else if !packageRefExists() {
 				errs = errors.Join(errs, fmt.Errorf(
 					"%v: function '%v' references unknown package %v/%v",
