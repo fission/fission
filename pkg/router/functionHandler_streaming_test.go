@@ -510,7 +510,14 @@ func checkWebSocketShutdown(t *testing.T, config *fv1.StreamingConfig) {
 
 func TestClassicResponseHoldsSlotUntilDrain(t *testing.T) {
 	t.Parallel()
+	t.Run("complete", func(t *testing.T) { checkClassicDrain(t, false) })
+	t.Run("disconnect", func(t *testing.T) { checkClassicDrain(t, true) })
+}
+
+func checkClassicDrain(t *testing.T, disconnect bool) {
+	t.Parallel()
 	finish := make(chan struct{})
+	upstreamCanceled := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("first"))
 		_ = http.NewResponseController(w).Flush()
@@ -518,6 +525,7 @@ func TestClassicResponseHoldsSlotUntilDrain(t *testing.T) {
 		case <-finish:
 			_, _ = w.Write([]byte("last"))
 		case <-r.Context().Done():
+			close(upstreamCanceled)
 		}
 	}))
 	defer upstream.Close()
@@ -536,7 +544,9 @@ func TestClassicResponseHoldsSlotUntilDrain(t *testing.T) {
 	defer router.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, router.URL, nil)
+	clientCtx, disconnectClient := context.WithCancel(ctx)
+	defer disconnectClient()
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodGet, router.URL, nil)
 	require.NoError(t, err)
 	resp, err := router.Client().Do(req)
 	require.NoError(t, err)
@@ -550,10 +560,19 @@ func TestClassicResponseHoldsSlotUntilDrain(t *testing.T) {
 	resolver.mu.Unlock()
 	require.Len(t, slots, 1)
 	assert.Zero(t, slots[0].Load(), "the function is still writing its response")
-	close(finish)
-	last, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	assert.Equal(t, "last", string(last))
+	if disconnect {
+		disconnectClient()
+		select {
+		case <-upstreamCanceled:
+		case <-ctx.Done():
+			t.Fatal("client disconnect did not cancel the upstream request")
+		}
+	} else {
+		close(finish)
+		last, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, "last", string(last))
+	}
 	select {
 	case <-returned:
 	case <-ctx.Done():
