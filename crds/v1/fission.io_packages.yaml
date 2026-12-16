@@ -189,9 +189,9 @@ spec:
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                     type: string
                   namespace:
+                    description: Namespace defaults to the namespace of the referring
+                      function or package.
                     type: string
-                required:
-                - namespace
                 type: object
               source:
                 description: |-
