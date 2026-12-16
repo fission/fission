@@ -26,6 +26,8 @@ import (
 
 type (
 	funcSvcInfo struct {
+		websocket       bool
+		websocketAt     time.Time
 		val             *FuncSvc
 		activeRequests  int               // number of requests served by function pod
 		currentCPUUsage resource.Quantity // current cpu usage of the specialized function pod
@@ -49,9 +51,10 @@ type (
 	// to completion before another can start — without the per-cache goroutine
 	// or the channel round-trip on the tap/specialization hot path.
 	PoolCache struct {
-		lock   sync.Mutex
-		cache  map[crd.CacheKeyUG]*funcSvcGroup
-		logger logr.Logger
+		byPodUID map[types.UID]*funcSvcInfo
+		lock     sync.Mutex
+		cache    map[crd.CacheKeyUG]*funcSvcGroup
+		logger   logr.Logger
 	}
 
 	svcWait struct {
@@ -64,8 +67,9 @@ type (
 // NewPoolCache create a Cache object
 func NewPoolCache(logger logr.Logger) *PoolCache {
 	return &PoolCache{
-		cache:  make(map[crd.CacheKeyUG]*funcSvcGroup),
-		logger: logger,
+		byPodUID: make(map[types.UID]*funcSvcInfo),
+		cache:    make(map[crd.CacheKeyUG]*funcSvcGroup),
+		logger:   logger,
 	}
 }
 
@@ -364,7 +368,9 @@ func (c *PoolCache) setSvcValue(ctx context.Context, function crd.CacheKeyUG, ad
 	}
 	// A reassigned address must not inherit requests or CPU measurements.
 	if existing := c.cache[function].svcs[address]; existing == nil || !samePoolPod(existing.val, value) {
-		c.cache[function].svcs[address] = &funcSvcInfo{}
+		c.unindexPod(existing)
+		c.cache[function].svcs[address] = &funcSvcInfo{val: value}
+		c.indexPod(c.cache[function].svcs[address])
 	}
 	c.cache[function].svcRetain = svcsRetain
 	c.cache[function].svcs[address].val = value
@@ -490,7 +496,7 @@ func (c *PoolCache) deleteIdle(candidate *FuncSvc, minAge time.Duration) bool {
 		return false
 	}
 	info := group.svcs[candidate.Address]
-	if info == nil || info.activeRequests != 0 {
+	if info == nil || info.activeRequests != 0 || info.websocket {
 		return false
 	}
 	current := info.val
@@ -503,6 +509,7 @@ func (c *PoolCache) deleteIdle(candidate *FuncSvc, minAge time.Duration) bool {
 
 func (c *PoolCache) deleteLocked(function crd.CacheKeyUG, address string) {
 	if group := c.cache[function]; group != nil {
+		c.unindexPod(group.svcs[address])
 		delete(group.svcs, address)
 		c.pruneDeletedLocked(function, group)
 	}

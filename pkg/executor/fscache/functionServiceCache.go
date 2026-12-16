@@ -281,6 +281,7 @@ func (fsc *FunctionServiceCache) AdoptPoolPod(svc FuncSvc, retain int) {
 	}
 	group.svcRetain = max(group.svcRetain, retain)
 	group.svcs[svc.Address] = &funcSvcInfo{val: &svc, cpuLimit: svc.CPULimit}
+	c.indexPod(group.svcs[svc.Address])
 	// Taps mutate the cached Atime. Keep the pod index snapshot independent.
 	fsc.PodToFsvc.Store(svc.Name, new(svc))
 }
@@ -441,6 +442,17 @@ func (fsc *FunctionServiceCache) DeleteFunctionSvc(_ context.Context, fsvc *Func
 
 // HasWebsocket checks the pod identity because Kubernetes can reuse names.
 func (fsc *FunctionServiceCache) HasWebsocket(fsvc *FuncSvc) bool {
+	if refs := fsvc.KubernetesObjects; len(refs) > 0 && refs[0].UID != "" {
+		c := fsc.connFunctionCache
+		c.lock.Lock()
+		info := c.byPodUID[refs[0].UID]
+		held := info != nil && info.websocket && samePoolPod(info.val, fsvc)
+		c.lock.Unlock()
+		if held {
+			return true
+		}
+	}
+	// Preserve callers that explicitly populate the legacy name index.
 	value, _ := fsc.WebsocketFsvc.Load(fsvc.Name)
 	current, ok := value.(*FuncSvc)
 	return ok && samePoolPod(current, fsvc)

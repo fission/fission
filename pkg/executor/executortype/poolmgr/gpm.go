@@ -1256,67 +1256,27 @@ func (gpm *GenericPoolManager) SetVersionRetain(retained func(uid k8sTypes.UID, 
 	gpm.retainedFn = retained
 }
 
-// WebsocketStartEventChecker checks if the pod has emitted a websocket connection start event
+// WebsocketStartEventChecker watches the first connection on each pod.
 func (gpm *GenericPoolManager) WebsocketStartEventChecker(ctx context.Context, kubeClient kubernetes.Interface) error {
-	var wg wait.Group
-	for _, informer := range utils.GetInformerEventChecker(kubeClient, "WsConnectionStarted") {
-		_, err := informer.AddEventHandler(k8sCache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj any) {
-				mObj := obj.(metav1.Object)
-				gpm.logger.Info("Websocket event detected for pod",
-					"Pod name", mObj.GetName())
-
-				podName := strings.SplitAfter(mObj.GetName(), ".")
-				if fsvc, ok := gpm.fsCache.PodToFsvc.Load(strings.TrimSuffix(podName[0], ".")); ok {
-					fsvc, ok := fsvc.(*fscache.FuncSvc)
-					if !ok {
-						gpm.logger.Error(nil, "could not convert item from PodToFsvc")
-						return
-					}
-					gpm.fsCache.WebsocketFsvc.Store(fsvc.Name, fsvc)
-				}
-			},
-		})
-		if err != nil {
-			return err
-		}
-		wg.StartWithChannel(ctx.Done(), informer.Run)
-	}
-	wg.Wait()
-	return nil
+	return gpm.watchWebsocketEvents(ctx, kubeClient, "WsConnectionStarted")
 }
 
-// NoActiveConnectionEventChecker checks if the pod has emitted an inactive event
+// NoActiveConnectionEventChecker watches the last connection close.
 func (gpm *GenericPoolManager) NoActiveConnectionEventChecker(ctx context.Context, kubeClient kubernetes.Interface) error {
+	return gpm.watchWebsocketEvents(ctx, kubeClient, "NoActiveConnections")
+}
+
+func (gpm *GenericPoolManager) watchWebsocketEvents(ctx context.Context, kubeClient kubernetes.Interface, reason string) error {
+	apply := func(obj any) {
+		if event, ok := obj.(*apiv1.Event); ok && event.Reason == reason {
+			gpm.fsCache.ApplyWebsocketEvent(event)
+		}
+	}
 	var wg wait.Group
-	for _, informer := range utils.GetInformerEventChecker(kubeClient, "NoActiveConnections") {
+	for _, informer := range utils.GetInformerEventChecker(kubeClient, reason) {
 		_, err := informer.AddEventHandler(k8sCache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj any) {
-				mObj := obj.(metav1.Object)
-				gpm.logger.Info("Inactive event detected for pod",
-					"Pod name", mObj.GetName())
-
-				podName := strings.SplitAfter(mObj.GetName(), ".")
-				if fsvc, ok := gpm.fsCache.PodToFsvc.Load(strings.TrimSuffix(podName[0], ".")); ok {
-					fsvc, ok := fsvc.(*fscache.FuncSvc)
-					if !ok {
-						gpm.logger.Error(nil, "could not convert value from PodToFsvc")
-						return
-					}
-					gpm.fsCache.DeleteFunctionSvc(ctx, fsvc)
-					for i := range fsvc.KubernetesObjects {
-						gpm.logger.Info("release idle function resources due to  inactivity",
-							"function", fsvc.Function.Name,
-							"address", fsvc.Address,
-							"executor", string(fsvc.Executor),
-							"pod", fsvc.Name,
-						)
-						reaper.CleanupKubeObject(ctx, gpm.logger, gpm.kubernetesClient, &fsvc.KubernetesObjects[i])
-						time.Sleep(50 * time.Millisecond)
-					}
-				}
-
-			},
+			AddFunc:    apply,
+			UpdateFunc: func(_, obj any) { apply(obj) },
 		})
 		if err != nil {
 			return err
