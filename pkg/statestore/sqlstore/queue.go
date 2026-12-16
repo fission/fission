@@ -57,7 +57,16 @@ func (q *queueStore) reap(ctx context.Context, e execer, queue string, now int64
 // Enqueue implements statestore.Queue, collapsing a not-yet-settled DedupKey.
 func (q *queueStore) Enqueue(ctx context.Context, queue string, msg statestore.Message, o statestore.EnqueueOptions) (string, error) {
 	if o.DedupKey == "" {
-		return q.insertMessage(ctx, q.s.db, queue, msg, o)
+		if o.Delay <= 0 {
+			return q.insertMessage(ctx, q.s.db, queue, msg, o)
+		}
+		// Start the delay after acquiring a connection, as keyed enqueues do.
+		conn, err := q.s.db.Conn(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer conn.Close()
+		return q.insertMessage(ctx, conn, queue, msg, o)
 	}
 
 	// SQLite serializes transactions on the store's single connection.
@@ -105,9 +114,9 @@ func (q *queueStore) insertMessage(ctx context.Context, e execer, queue string, 
 // Lease implements statestore.Queue: reap expirations, then lease up to n visible
 // messages, bumping each lease's epoch.
 func (q *queueStore) Lease(ctx context.Context, queue string, n int, leaseFor time.Duration) ([]statestore.LeasedMessage, error) {
-	now := nowNanos()
 	var out []statestore.LeasedMessage
 	err := q.s.inTx(ctx, func(tx *sql.Tx) error {
+		now := nowNanos()
 		if err := q.reap(ctx, tx, queue, now); err != nil {
 			return err
 		}
@@ -141,7 +150,8 @@ func (q *queueStore) Lease(ctx context.Context, queue string, n int, leaseFor ti
 		}
 		_ = rows.Close()
 
-		expiry := now + leaseFor.Nanoseconds()
+		// Pool waits, reaping and reading the batch must not consume the lease.
+		expiry := nowNanos() + leaseFor.Nanoseconds()
 		leaseSQL := q.s.rebind(`UPDATE state_queue SET state = ?, epoch = ?, attempts = ?, expiry = ? WHERE id = ?`)
 		for _, c := range cands {
 			newEpoch := c.epoch + 1
@@ -186,13 +196,12 @@ func (q *queueStore) Nack(ctx context.Context, receipt string, retryAfter time.D
 	if !ok {
 		return statestore.ErrInvalidReceipt
 	}
-	now := nowNanos()
 	var affected int64
 	err := q.s.inTx(ctx, func(tx *sql.Tx) error {
 		dead, err := tx.ExecContext(ctx, q.s.rebind(
 			`UPDATE state_queue SET state = ?, reason = ?, died_at = ?, dedup_key = NULL
 			 WHERE id = ? AND state = ? AND epoch = ? AND attempts >= ?`),
-			stDead, statestore.ReasonRetriesExhausted, now, id, stLeased, epoch, q.s.maxAttempts,
+			stDead, statestore.ReasonRetriesExhausted, nowNanos(), id, stLeased, epoch, q.s.maxAttempts,
 		)
 		if err != nil {
 			return err
@@ -200,7 +209,7 @@ func (q *queueStore) Nack(ctx context.Context, receipt string, retryAfter time.D
 		requeue, err := tx.ExecContext(ctx, q.s.rebind(
 			`UPDATE state_queue SET state = ?, visible_at = ?
 			 WHERE id = ? AND state = ? AND epoch = ? AND attempts < ?`),
-			stQueued, now+retryAfter.Nanoseconds(), id, stLeased, epoch, q.s.maxAttempts,
+			stQueued, nowNanos()+retryAfter.Nanoseconds(), id, stLeased, epoch, q.s.maxAttempts,
 		)
 		if err != nil {
 			return err

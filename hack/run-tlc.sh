@@ -117,7 +117,7 @@ for cfg in \
   endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg deployhit.cfg createrace.cfg createrollback.cfg objectteardown.cfg scalestart.cfg idlescale.cfg \
   poolhandoff.cfg pooladopt.cfg pooldeployment.cfg poolselector.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
   poollifecycle.cfg funcdispatch.cfg envdispatch.cfg imageadoption.cfg poolownership.cfg versionservice.cfg serviceadoption.cfg executorsweep.cfg \
-  pooldefault.cfg snapshotrefs.cfg deployrefresh.cfg deploymarker.cfg configwatch.cfg configadopt.cfg refreshretry.cfg streamstart.cfg poolrotate.cfg poolreplay.cfg asyncpin.cfg asyncscope.cfg asynclease.cfg asyncattempts.cfg dlqredrive.cfg dlqlookup.cfg queuededup.cfg archivelist.cfg archiveput.cfg uploadretry.cfg specfiles.cfg specpaths.cfg zippublish.cfg archivereuse.cfg archivedownload.cfg archiveprune.cfg prunescope.cfg archiveref.cfg s3scan.cfg coldowner.cfg buildlog.cfg buildpipe.cfg buildfiles.cfg fetchstage.cfg fetchrecovery.cfg wsevent.cfg specializeretry.cfg pkgcommand.cfg prebuilt.cfg envroll.cfg envscope.cfg pkgscope.cfg pkgrollback.cfg buildresult.cfg aliasresult.cfg canarystep.cfg addressowner.cfg toolstatus.cfg kafkaack.cfg watchlife.cfg cronowner.cfg publisher.cfg tenantreplay.cfg tenantrefresh.cfg routetenant.cfg bundle.cfg tooltenant.cfg toolname.cfg triggerowner.cfg aliasrefresh.cfg aliasowner.cfg aliasdrift.cfg toolqueue.cfg toolalias.cfg routeowner.cfg claimcleanup.cfg podaddress.cfg podpublish.cfg idledrain.cfg servicepublish.cfg poolplacement.cfg executorha.cfg adoptpass.cfg routefamily.cfg routecheck.cfg warmhandoff.cfg warmup.cfg cpuscope.cfg podcleanup.cfg poolreap.cfg poolwait.cfg routerexit.cfg routerdrain.cfg tapbatch.cfg slotconfirm.cfg poolrelease.cfg routerretry.cfg routerescape.cfg routerprefix.cfg addressdelivery.cfg leaderreserve.cfg; do
+  pooldefault.cfg snapshotrefs.cfg deployrefresh.cfg deploymarker.cfg configwatch.cfg configadopt.cfg refreshretry.cfg streamstart.cfg poolrotate.cfg poolreplay.cfg asyncpin.cfg asyncscope.cfg asynclease.cfg asyncattempts.cfg dlqredrive.cfg dlqlookup.cfg queuededup.cfg queuewait.cfg archivelist.cfg archiveput.cfg uploadretry.cfg specfiles.cfg specpaths.cfg zippublish.cfg archivereuse.cfg archivedownload.cfg archiveprune.cfg prunescope.cfg archiveref.cfg s3scan.cfg coldowner.cfg buildlog.cfg buildpipe.cfg buildfiles.cfg fetchstage.cfg fetchrecovery.cfg wsevent.cfg specializeretry.cfg pkgcommand.cfg prebuilt.cfg envroll.cfg envscope.cfg pkgscope.cfg pkgrollback.cfg buildresult.cfg aliasresult.cfg canarystep.cfg addressowner.cfg toolstatus.cfg kafkaack.cfg watchlife.cfg cronowner.cfg publisher.cfg tenantreplay.cfg tenantrefresh.cfg routetenant.cfg bundle.cfg tooltenant.cfg toolname.cfg triggerowner.cfg aliasrefresh.cfg aliasowner.cfg aliasdrift.cfg toolqueue.cfg toolalias.cfg routeowner.cfg claimcleanup.cfg podaddress.cfg podpublish.cfg idledrain.cfg servicepublish.cfg poolplacement.cfg executorha.cfg adoptpass.cfg routefamily.cfg routecheck.cfg warmhandoff.cfg warmup.cfg cpuscope.cfg podcleanup.cfg poolreap.cfg poolwait.cfg routerexit.cfg routerdrain.cfg tapbatch.cfg slotconfirm.cfg poolrelease.cfg routerretry.cfg routerescape.cfg routerprefix.cfg addressdelivery.cfg leaderreserve.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
@@ -243,6 +243,10 @@ for pair in \
   "dlqredrive-size:Fits" \
   "dlqlookup-scan:Reachable" \
   "queuededup-race:OneActive" \
+  "queuewait-lookup:Visible" \
+  "queuewait-enqueue:FullWindow" \
+  "queuewait-lease:FullWindow" \
+  "queuewait-nack:FullWindow" \
   "queuededup-snapshot:OneActive" \
   "dlqlookup-first:Exact" \
   "asyncattempts-redrive:CanLease" \

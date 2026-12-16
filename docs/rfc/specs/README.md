@@ -49,6 +49,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `queuewait.tla` | Queue visibility during SQL connection waits | Statestore |
 | `queuededup.tla` | Concurrent enqueue with one queue and key | Statestore |
 | `dlqlookup.tla` | Dead-letter lookup during a store upgrade | Router |
 | `dlqredrive.tla` | Batched dead-letter redrive and confirmed counts | CLI |
@@ -463,6 +464,19 @@ The three failing configurations each omit one target field from the key.
 Each omission lets a request receive another target's ID.
 The model assumes atomic enqueue and distinct encodings for distinct tuples.
 The queue model below checks the atomicity assumption separately.
+
+## Queue visibility during SQL connection waits
+
+`queuewait` models one operation, a one-tick delay and up to three ticks of waiting.
+The lookup uses the time when a worker acquires the connection.
+The lease deadline starts after the batch read.
+The model treats writing the batch and committing as one step.
+It does not bound commit or network latency.
+
+`Visible` catches a worker that skips an item already due when it acquires the connection.
+`FullWindow` checks the deadline against the time of the write.
+The four failing configurations use the request arrival time for lookup, initial delay, lease expiry or retry delay.
+`TestQueueConnectionWait` holds the only SQLite connection and checks both sides of the deadline.
 
 ## Concurrent enqueue
 
