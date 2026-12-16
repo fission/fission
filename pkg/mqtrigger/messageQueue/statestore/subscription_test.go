@@ -378,7 +378,7 @@ func TestIdleCursorRecovery(t *testing.T) {
 			require.Eventually(t, func() bool { return sub.committed.Load() == 1 },
 				time.Second, 5*time.Millisecond, "idle topic must recover without another publish")
 			require.NoError(t, sub.Stop())
-			v, err := kv.Get(t.Context(), cursorScope(tr), cursorKey)
+			v, err := kv.Get(t.Context(), cursorScope(tr), cursorKey(tr))
 			require.NoError(t, err)
 			assert.Equal(t, "1", string(v.Data))
 			assert.Equal(t, int64(2), v.Version)
@@ -391,4 +391,115 @@ func TestIdleCursorRecovery(t *testing.T) {
 			assert.Equal(t, "two", got[1].Body)
 		})
 	}
+}
+
+func TestCursorIdentity(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"topic", "uid"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			s := newTestProvider(t, "")
+			ctx := t.Context()
+			tr := testTrigger("consumer", "orders", nil)
+			tr.UID = "first"
+			old := newSubscription(s, tr)
+			publish(t, s, "orders", "", "before")
+			c, v, err := old.loadOrInitCursor(ctx)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), c)
+			next := tr.DeepCopy()
+			if change == "topic" {
+				next.Spec.Topic = "payments"
+			} else {
+				next.UID = "second"
+				publish(t, s, "orders", "", "pending")
+			}
+			current := newSubscription(s, next)
+			head, err := s.el.Head(ctx, current.stream)
+			require.NoError(t, err)
+			start, ver, err := current.loadOrInitCursor(ctx)
+			require.NoError(t, err)
+			require.Equal(t, head, start, "a different subscription starts at its own head")
+			publish(t, s, next.Spec.Topic, "", "new")
+			current.commit(ctx, start+1, ver)
+			publish(t, s, tr.Spec.Topic, "", "late")
+			// A delayed commit by the original consumer cannot change the new record.
+			old.commit(ctx, c+1, v)
+			resumed, _, err := newSubscription(s, next).loadOrInitCursor(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, start+1, resumed)
+			previous, _, err := newSubscription(s, tr).loadOrInitCursor(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, c+1, previous)
+		})
+	}
+}
+
+func TestLegacyCursorClaim(t *testing.T) {
+	t.Parallel()
+	s := newTestProvider(t, "")
+	ctx := t.Context()
+	tr := testTrigger("consumer", "orders", nil)
+	tr.UID = "first"
+	for _, topic := range []string{"orders", "payments"} {
+		publish(t, s, topic, "", "one")
+		publish(t, s, topic, "", "two")
+	}
+	require.NoError(t, s.kv.Set(ctx, cursorScope(tr), "cursor", []byte("1"), statestore.SetOptions{}))
+	c, _, err := newSubscription(s, tr).loadOrInitCursor(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), c, "the upgrade must retain the pending event")
+	next := tr.DeepCopy()
+	next.Spec.Topic = "payments"
+	c, _, err = newSubscription(s, next).loadOrInitCursor(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), c, "a legacy cursor can seed only one subscription")
+}
+
+func TestLegacyCursorRace(t *testing.T) {
+	t.Parallel()
+	s := newTestProvider(t, "")
+	ctx := t.Context()
+	tr := testTrigger("consumer", "orders", nil)
+	tr.UID = "first"
+	other := tr.DeepCopy()
+	other.UID = "second"
+	publish(t, s, "orders", "", "pending")
+	require.NoError(t, s.kv.Set(ctx, cursorScope(tr), legacyCursorKey, []byte("0"), statestore.SetOptions{}))
+	var positions [2]int64
+	var errs [2]error
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, trigger := range []*fv1.MessageQueueTrigger{tr, other} {
+		wg.Go(func() {
+			<-start
+			positions[i], _, errs[i] = newSubscription(s, trigger).loadOrInitCursor(ctx)
+		})
+	}
+	close(start)
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	assert.ElementsMatch(t, []int64{0, 1}, positions[:])
+}
+
+func TestLegacyCursorAheadOfHead(t *testing.T) {
+	t.Parallel()
+	s := newTestProvider(t, "")
+	ctx := t.Context()
+	tr := testTrigger("consumer", "orders", nil)
+	tr.UID = "first"
+	require.NoError(t, s.kv.Set(ctx, cursorScope(tr), legacyCursorKey, []byte("9"), statestore.SetOptions{}))
+	// Simulate restart between claiming the legacy value and creating the new key.
+	require.NoError(t, s.kv.Set(ctx, cursorScope(tr), legacyOwnerKey, []byte(cursorKey(tr)), statestore.SetOptions{}))
+	sub := newSubscription(s, tr)
+	c, _, err := sub.loadOrInitCursor(ctx)
+	require.NoError(t, err)
+	require.Zero(t, c)
+	publish(t, s, "orders", "", "first")
+	events, err := s.el.Read(ctx, sub.stream, c, 1)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	assert.Equal(t, int64(1), events[0].Seq)
 }

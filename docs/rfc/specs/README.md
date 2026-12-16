@@ -17,6 +17,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
+| `cursoridentity.tla` | Topic cursor ownership during an upgrade | MQ trigger |
 | `cursorretry.tla` | Topic cursor recovery after the last delivery | MQ trigger |
 | `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
 | `quota.tla` | Keyspace quota under concurrent writers: check-then-act vs atomic reserve+commit against a `MaxKeys` budget | RFC-0023 `statesvc` scoped KV quota (invariant S3) |
@@ -468,6 +469,21 @@ The three failing configurations each omit one target field from the key.
 Each omission lets a request receive another target's ID.
 The model assumes atomic enqueue and distinct encodings for distinct tuples.
 The queue model below checks the atomicity assumption separately.
+
+## Topic cursor ownership
+
+`cursoridentity` models two identities with the same trigger name and different stream heads.
+Both can attempt to claim a legacy cursor before either creates a scoped record.
+Zero denotes a missing record in this model.
+The legacy sequence is positive and either below both heads or above both heads.
+
+`OneOwner` limits migration to one identity.
+`NoSkip` prevents a starting position beyond the stream head.
+`Independent` checks that other identities start at their own heads.
+`Backlog` preserves a valid legacy position.
+The failing configurations share a key, reuse the legacy position, or accept an impossible position.
+The model covers initialization with fixed heads.
+`TestCursorIdentity` also checks late writes from a previous subscriber.
 
 ## Topic cursor recovery
 

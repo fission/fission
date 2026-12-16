@@ -34,7 +34,61 @@ func cursorScope(trigger *fv1.MessageQueueTrigger) statestore.Scope {
 	}
 }
 
-const cursorKey = "cursor"
+// The scope identifies the trigger name. A replacement object or a different
+// stream needs an independent CAS version, including during leader overlap.
+func cursorKey(trigger *fv1.MessageQueueTrigger) string {
+	return "cursor/" + string(trigger.UID) + "/" + trigger.Spec.Topic
+}
+
+const (
+	legacyCursorKey = "cursor"
+	legacyOwnerKey  = "legacy-owner"
+)
+
+func parseCursor(val statestore.Value) (int64, int64, error) {
+	c, err := strconv.ParseInt(string(val.Data), 10, 64)
+	if err != nil || c < 0 {
+		return 0, 0, fmt.Errorf("corrupt cursor record %q", val.Data)
+	}
+	return c, val.Version, nil
+}
+
+// initialCursor preserves a pre-upgrade backlog for one identity only.
+// Claiming the legacy record separately makes a crash before cursor creation
+// recoverable. A racing subscriber must read the winning claim.
+func (sub *subscription) initialCursor(ctx context.Context, scope statestore.Scope, key string) (int64, error) {
+	kv := sub.s.kv
+	legacy, err := kv.Get(ctx, scope, legacyCursorKey)
+	if errors.Is(err, statestore.ErrNotFound) {
+		return sub.s.el.Head(ctx, sub.stream)
+	}
+	if err != nil {
+		return 0, err
+	}
+	err = kv.Set(ctx, scope, legacyOwnerKey, []byte(key), statestore.SetOptions{IfVersion: new(int64)})
+	if errors.Is(err, statestore.ErrVersionConflict) {
+		owner, err := kv.Get(ctx, scope, legacyOwnerKey)
+		if err != nil {
+			return 0, err
+		}
+		if string(owner.Data) != key {
+			return sub.s.el.Head(ctx, sub.stream)
+		}
+	} else if err != nil {
+		return 0, err
+	}
+	c, _, err := parseCursor(legacy)
+	if err != nil {
+		return 0, err
+	}
+	head, err := sub.s.el.Head(ctx, sub.stream)
+	if err != nil {
+		return 0, err
+	}
+	// A legacy position beyond the stream head cannot belong to this
+	// stream. Start at its head so future events are never skipped.
+	return min(c, head), nil
+}
 
 // subscription is one trigger's consumer loop over its topic stream: read from
 // the durable cursor, deliver in order, publish ResponseTopic/ErrorTopic, and
@@ -162,39 +216,28 @@ func (sub *subscription) run(ctx context.Context) {
 // head (start-at-head subscription) with a CAS create so racing instances
 // converge on one record.
 func (sub *subscription) loadOrInitCursor(ctx context.Context) (cursor, version int64, err error) {
-	val, err := sub.s.kv.Get(ctx, cursorScope(sub.trigger), cursorKey)
+	scope, key := cursorScope(sub.trigger), cursorKey(sub.trigger)
+	val, err := sub.s.kv.Get(ctx, scope, key)
 	if err == nil {
-		c, perr := strconv.ParseInt(string(val.Data), 10, 64)
-		if perr != nil {
-			// A corrupt cursor record is unrecoverable ambiguity: fail loud and
-			// keep retrying rather than guessing a position.
-			return 0, 0, fmt.Errorf("corrupt cursor record %q: %w", string(val.Data), perr)
-		}
-		return c, val.Version, nil
+		return parseCursor(val)
 	}
 	if !errors.Is(err, statestore.ErrNotFound) {
 		return 0, 0, err
 	}
-	head, err := sub.s.el.Head(ctx, sub.stream)
+	start, err := sub.initialCursor(ctx, scope, key)
 	if err != nil {
 		return 0, 0, err
 	}
-	// CAS create (absent key = version 0): the loser of a racing create re-reads
-	// the winner's record.
-	err = sub.s.kv.Set(ctx, cursorScope(sub.trigger), cursorKey,
-		[]byte(strconv.FormatInt(head, 10)), statestore.SetOptions{IfVersion: new(int64(0))})
+	err = sub.s.kv.Set(ctx, scope, key,
+		[]byte(strconv.FormatInt(start, 10)), statestore.SetOptions{IfVersion: new(int64)})
 	if err != nil && !errors.Is(err, statestore.ErrVersionConflict) {
 		return 0, 0, err
 	}
-	val, err = sub.s.kv.Get(ctx, cursorScope(sub.trigger), cursorKey)
+	val, err = sub.s.kv.Get(ctx, scope, key)
 	if err != nil {
 		return 0, 0, err
 	}
-	c, perr := strconv.ParseInt(string(val.Data), 10, 64)
-	if perr != nil {
-		return 0, 0, fmt.Errorf("corrupt cursor record %q: %w", string(val.Data), perr)
-	}
-	return c, val.Version, nil
+	return parseCursor(val)
 }
 
 // commit CAS-persists the cursor. On a version conflict (an overlapping
@@ -202,7 +245,7 @@ func (sub *subscription) loadOrInitCursor(ctx context.Context) (cursor, version 
 // and resumes from there: the cursor never regresses (CursorMonotonic), and any
 // re-read tail is at-least-once redelivery.
 func (sub *subscription) commit(ctx context.Context, cursor, version int64) (int64, int64) {
-	err := sub.s.kv.Set(ctx, cursorScope(sub.trigger), cursorKey,
+	err := sub.s.kv.Set(ctx, cursorScope(sub.trigger), cursorKey(sub.trigger),
 		[]byte(strconv.FormatInt(cursor, 10)), statestore.SetOptions{IfVersion: new(version)})
 	if err == nil {
 		sub.committed.Store(cursor)
