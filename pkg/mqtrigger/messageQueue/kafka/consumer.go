@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -61,7 +62,8 @@ type MqtConsumerGroupHandler struct {
 	fissionHeaders map[string]string
 	producer       sarama.SyncProducer
 	fnUrl          string
-	ready          chan bool
+	ready          chan struct{}
+	signalReady    func()
 	// httpClient invokes the function via the router. It signs each
 	// request when FISSION_INTERNAL_AUTH_SECRET is set, so the
 	// router's internal-listener HMAC verifier accepts it.
@@ -73,20 +75,15 @@ func NewMqtConsumerGroupHandler(version sarama.KafkaVersion,
 	trigger *fv1.MessageQueueTrigger,
 	producer sarama.SyncProducer,
 	routerUrl string) MqtConsumerGroupHandler {
+	ready := make(chan struct{})
 	ch := MqtConsumerGroupHandler{
-		version:    version,
-		logger:     logger,
-		trigger:    trigger,
-		producer:   producer,
-		ready:      make(chan bool),
-		httpClient: newKafkaHTTPClient(),
-	}
-	// Support other function ref types
-	if ch.trigger.Spec.FunctionReference.Type != fv1.FunctionReferenceTypeFunctionName {
-		ch.logger.Info("unsupported function reference type for trigger",
-			"function_reference_type", ch.trigger.Spec.FunctionReference.Type,
-			"trigger", ch.trigger.Name)
-		os.Exit(1)
+		version:     version,
+		logger:      logger,
+		trigger:     trigger,
+		producer:    producer,
+		ready:       ready,
+		signalReady: sync.OnceFunc(func() { close(ready) }),
+		httpClient:  newKafkaHTTPClient(),
 	}
 	// Generate the Headers
 	ch.fissionHeaders = map[string]string{
@@ -115,8 +112,8 @@ func (ch MqtConsumerGroupHandler) Setup(session sarama.ConsumerGroupSession) err
 		"generationID", session.GenerationID(),
 		"claims", fmt.Sprintf("%v", session.Claims()),
 	).Info("consumer group session setup")
-	// Mark the consumer as ready
-	close(ch.ready)
+	// Sarama calls Setup again after each rebalance.
+	ch.signalReady()
 	return nil
 }
 

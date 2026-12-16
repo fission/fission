@@ -12,8 +12,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,35 +187,94 @@ func TestGetTLSConfig(t *testing.T) {
 	})
 }
 
-// fakeConsumerGroup is a no-op sarama.ConsumerGroup for subscription lifecycle tests.
-type fakeConsumerGroup struct{ closed bool }
-
-func (f *fakeConsumerGroup) Consume(context.Context, []string, sarama.ConsumerGroupHandler) error {
-	return nil
+type lifecycleGroup struct {
+	sarama.ConsumerGroup
+	consume func(context.Context, sarama.ConsumerGroupHandler) error
+	closed  atomic.Int32
 }
-func (f *fakeConsumerGroup) Errors() <-chan error      { return nil }
-func (f *fakeConsumerGroup) Close() error              { f.closed = true; return nil }
-func (f *fakeConsumerGroup) Pause(map[string][]int32)  {}
-func (f *fakeConsumerGroup) Resume(map[string][]int32) {}
-func (f *fakeConsumerGroup) PauseAll()                 {}
-func (f *fakeConsumerGroup) ResumeAll()                {}
+
+func (g *lifecycleGroup) Errors() <-chan error { return nil }
+func (g *lifecycleGroup) Close() error         { g.closed.Add(1); return nil }
+func (g *lifecycleGroup) Consume(ctx context.Context, _ []string, ch sarama.ConsumerGroupHandler) error {
+	return g.consume(ctx, ch)
+}
+
+type lifecycleProducer struct {
+	sarama.SyncProducer
+	closed atomic.Int32
+}
+
+func (p *lifecycleProducer) Close() error { p.closed.Add(1); return nil }
+
+type lifecycleSession struct{ sarama.ConsumerGroupSession }
+
+func (lifecycleSession) MemberID() string           { return "test" }
+func (lifecycleSession) GenerationID() int32        { return 1 }
+func (lifecycleSession) Claims() map[string][]int32 { return nil }
 
 func TestKafkaSubscription(t *testing.T) {
 	t.Parallel()
-	cg := &fakeConsumerGroup{}
-	_, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	sub := &KafkaSubscription{cancel: cancel, consumer: cg, done: done}
+	for _, scenario := range []string{"startup cancellation", "setup error", "rebalance", "leader loss"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			producer := &lifecycleProducer{}
+			group := &lifecycleGroup{}
+			setupErr := errors.New("setup failed")
+			group.consume = func(ctx context.Context, handler sarama.ConsumerGroupHandler) error {
+				switch scenario {
+				case "startup cancellation":
+					cancel()
+					return ctx.Err()
+				case "setup error":
+					return setupErr
+				}
+				session := lifecycleSession{}
+				for range 2 {
+					if err := handler.Setup(session); err != nil {
+						return err
+					}
+					if err := handler.Cleanup(session); err != nil {
+						return err
+					}
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
+			sub, err := k.startSubscription(ctx, nameRefTrigger(), group, producer)
+			switch scenario {
+			case "startup cancellation":
+				require.ErrorIs(t, err, context.Canceled)
+				require.Nil(t, sub)
+			case "setup error":
+				require.ErrorIs(t, err, setupErr)
+				require.Nil(t, sub)
+			default:
+				require.NoError(t, err)
+				require.NotNil(t, sub)
+				if scenario == "leader loss" {
+					cancel()
+					<-sub.Done()
+				}
+				var wg sync.WaitGroup
+				for range 4 {
+					wg.Go(func() { assert.NoError(t, k.Unsubscribe(sub)) })
+				}
+				wg.Wait()
+				<-sub.Done()
+			}
+			assert.Equal(t, int32(1), group.closed.Load())
+			assert.Equal(t, int32(1), producer.closed.Load())
+		})
+	}
+}
 
-	assert.Equal(t, (<-chan struct{})(done), sub.Done())
-
-	require.NoError(t, sub.Stop())
-	assert.True(t, cg.closed, "Stop should close the consumer group")
-
-	// Kafka.Unsubscribe delegates to Subscription.Stop.
-	cg2 := &fakeConsumerGroup{}
-	_, cancel2 := context.WithCancel(t.Context())
-	sub2 := &KafkaSubscription{cancel: cancel2, consumer: cg2, done: make(chan struct{})}
-	require.NoError(t, Kafka{}.Unsubscribe(sub2))
-	assert.True(t, cg2.closed)
+func TestKafkaSubscriptionInvalidReference(t *testing.T) {
+	t.Parallel()
+	tr := nameRefTrigger()
+	tr.Spec.FunctionReference.Type = "invalid"
+	_, err := (Kafka{}).Subscribe(t.Context(), tr)
+	require.ErrorContains(t, err, "unsupported function reference")
 }

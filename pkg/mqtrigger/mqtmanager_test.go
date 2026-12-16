@@ -7,6 +7,7 @@ package mqtrigger
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -405,4 +406,91 @@ func TestTriggerStatusConflict(t *testing.T) {
 			assert.True(t, meta.IsStatusConditionTrue(cur.Status.Conditions, fv1.MessageQueueTriggerConditionReady))
 		})
 	}
+}
+
+type shutdownQueue struct {
+	fakeMessageQueue
+	stopped atomic.Int32
+}
+
+func (q *shutdownQueue) Unsubscribe(sub messageQueue.Subscription) error {
+	q.stopped.Add(1)
+	return sub.Stop()
+}
+
+func TestManagerLeadershipLoss(t *testing.T) {
+	t.Parallel()
+	queue := &shutdownQueue{}
+	mgr := MakeMessageQueueTriggerManager(loggerfactory.GetLogger(), nil, fv1.MessageQueueTypeKafka, queue)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	require.NoError(t, mgr.waitReady(ctx))
+	tr := &fv1.MessageQueueTrigger{Name: "orders", Namespace: "ns"}
+	require.NoError(t, mgr.RegisterTrigger(tr))
+	cancel()
+	require.NoError(t, <-done)
+	assert.Equal(t, int32(1), queue.stopped.Load(), "shutdown must release the registered consumer")
+	assert.ErrorIs(t, mgr.waitReady(t.Context()), context.Canceled)
+	assert.ErrorIs(t, mgr.RegisterTrigger(tr), context.Canceled, "a stopped manager cannot subscribe")
+	assert.False(t, mgr.checkTriggerSubscription(tr))
+}
+
+type delayedQueue struct {
+	shutdownQueue
+	entered chan struct{}
+}
+
+func (q *delayedQueue) Subscribe(ctx context.Context, tr *fv1.MessageQueueTrigger) (messageQueue.Subscription, error) {
+	close(q.entered)
+	<-ctx.Done()
+	return newFakeSubscription(ctx), nil
+}
+
+func TestManagerLateSubscription(t *testing.T) {
+	t.Parallel()
+	q := &delayedQueue{entered: make(chan struct{})}
+	mgr := MakeMessageQueueTriggerManager(loggerfactory.GetLogger(), nil, fv1.MessageQueueTypeKafka, q)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	require.NoError(t, mgr.waitReady(ctx))
+	result := make(chan error, 1)
+	go func() {
+		result <- mgr.RegisterTrigger(&fv1.MessageQueueTrigger{Name: "orders", Namespace: "ns"})
+	}()
+	<-q.entered
+	cancel()
+	require.NoError(t, <-done)
+	require.ErrorIs(t, <-result, context.Canceled)
+	assert.Equal(t, int32(1), q.stopped.Load())
+}
+
+type cleanupErrorQueue struct{ fakeMessageQueue }
+
+func (q cleanupErrorQueue) Unsubscribe(sub messageQueue.Subscription) error {
+	if err := sub.Stop(); err != nil {
+		return err
+	}
+	<-sub.Done()
+	return errors.New("client closed with a cleanup error")
+}
+
+func TestManagerCompletedCloseError(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mgr := MakeMessageQueueTriggerManager(loggerfactory.GetLogger(), nil, fv1.MessageQueueTypeKafka, cleanupErrorQueue{})
+	mgr.bind(ctx)
+	tr := &fv1.MessageQueueTrigger{Name: "orders", Namespace: "ns"}
+	require.NoError(t, mgr.RegisterTrigger(tr))
+	tr.Spec.Topic = "replacement"
+	require.NoError(t, mgr.RegisterTrigger(tr))
+	current := mgr.getTriggerSubscription(tr)
+	require.NotNil(t, current)
+	assert.Equal(t, tr.Spec.Topic, current.trigger.Spec.Topic)
+	cancel()
+	<-mgr.stopped
 }

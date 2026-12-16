@@ -17,6 +17,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
+| `mqshutdown.tla` | MQ consumer startup and shutdown during leadership loss | MQ trigger |
 | `mqstatus.tla` | Subscription status during provider handoff | MQ trigger |
 | `cursoridentity.tla` | Topic cursor ownership during an upgrade | MQ trigger |
 | `cursorretry.tla` | Topic cursor recovery after the last delivery | MQ trigger |
@@ -470,6 +471,19 @@ The three failing configurations each omit one target field from the key.
 Each omission lets a request receive another target's ID.
 The model assumes atomic enqueue and distinct encodings for distinct tuples.
 The queue model below checks the atomicity assumption separately.
+
+## MQ shutdown
+
+`mqshutdown` models one consumer, two Kafka clients and one registration request.
+Cancellation can precede setup, interrupt registration or follow a successful reply.
+`NoStrandedReply` requires the manager to answer an accepted request before stopping.
+`NoLostWakeup` checks that a cancelled startup can still return without a ready signal.
+`Released` requires both clients of a registered consumer to close before the manager returns.
+Each failing configuration removes one of these protections.
+
+The model assumes that the Kafka library returns from consumption and client cleanup.
+It does not bound network time or prove scheduling fairness.
+The Go tests also cover concurrent stops, repeated session setup and a late subscription result.
 
 ## Subscription status during provider handoff
 

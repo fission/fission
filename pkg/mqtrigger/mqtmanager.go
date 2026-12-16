@@ -52,7 +52,8 @@ type (
 		// ready is closed once ctx is bound and the actor is serving, so a
 		// reconcile that races ahead of Start blocks instead of subscribing
 		// with a nil context.
-		ready chan struct{}
+		ready   chan struct{}
+		stopped chan struct{}
 	}
 
 	triggerSubscription struct {
@@ -86,6 +87,7 @@ func MakeMessageQueueTriggerManager(logger logr.Logger,
 		messageQueueType: mqType,
 		messageQueue:     messageQueue,
 		ready:            make(chan struct{}),
+		stopped:          make(chan struct{}),
 	}
 }
 
@@ -95,7 +97,7 @@ func MakeMessageQueueTriggerManager(logger logr.Logger,
 func (mqt *MessageQueueTriggerManager) Start(ctx context.Context) error {
 	mqt.logger.Info("starting message queue trigger manager")
 	mqt.bind(ctx)
-	<-ctx.Done()
+	<-mqt.stopped
 	mqt.logger.Info("shutting down message queue trigger manager")
 	return nil
 }
@@ -115,15 +117,36 @@ func (mqt *MessageQueueTriggerManager) bind(ctx context.Context) {
 func (mqt *MessageQueueTriggerManager) waitReady(ctx context.Context) error {
 	select {
 	case <-mqt.ready:
-		return nil
+		return mqt.ctx.Err()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
 func (mqt *MessageQueueTriggerManager) service() {
+	defer close(mqt.stopped)
+	defer func() {
+		for key, entry := range mqt.triggers {
+			if err := mqt.messageQueue.Unsubscribe(entry.subscription); err != nil {
+				mqt.logger.Error(err, "releasing subscription on shutdown", "key", key)
+			}
+			delete(mqt.triggers, key)
+			DecreaseSubscriptionCount()
+		}
+	}()
 	for {
-		req := <-mqt.reqChan
+		var req request
+		select {
+		case <-mqt.ctx.Done():
+			return
+		case req = <-mqt.reqChan:
+		}
+		// Cancellation may race the receive. Every accepted request gets
+		// exactly one reply, including requests rejected during shutdown.
+		if err := mqt.ctx.Err(); err != nil {
+			req.respChan <- response{err: err}
+			return
+		}
 		resp := response{triggerSub: nil, err: nil}
 		k, err := k8sCache.MetaNamespaceKeyFunc(&req.triggerSub.trigger)
 		if err != nil {
@@ -158,9 +181,11 @@ func (mqt *MessageQueueTriggerManager) service() {
 			}
 			req.respChan <- resp
 		case DELETE_TRIGGER:
-			delete(mqt.triggers, k)
-			mqt.logger.V(1).Info("delete trigger", "key", k)
-			DecreaseSubscriptionCount()
+			if _, ok := mqt.triggers[k]; ok {
+				delete(mqt.triggers, k)
+				mqt.logger.V(1).Info("delete trigger", "key", k)
+				DecreaseSubscriptionCount()
+			}
 			req.respChan <- resp
 		}
 	}
@@ -168,8 +193,14 @@ func (mqt *MessageQueueTriggerManager) service() {
 
 func (mqt *MessageQueueTriggerManager) makeRequest(requestType requestType, triggerSub *triggerSubscription) response {
 	respChan := make(chan response)
-	mqt.reqChan <- request{requestType, triggerSub, respChan}
-	return <-respChan
+	select {
+	case <-mqt.ctx.Done():
+		return response{err: mqt.ctx.Err()}
+	case mqt.reqChan <- request{requestType, triggerSub, respChan}:
+		// Once accepted, observe the result even if leadership ends.
+		// Otherwise both sides might try to release the same subscription.
+		return <-respChan
+	}
 }
 
 func (mqt *MessageQueueTriggerManager) addTrigger(triggerSub *triggerSubscription) error {
@@ -212,8 +243,11 @@ func (mqt *MessageQueueTriggerManager) Owns(trigger *fv1.MessageQueueTrigger) bo
 // manager-wide ctx so they survive the reconcile that created them.
 func (mqt *MessageQueueTriggerManager) RegisterTrigger(trigger *fv1.MessageQueueTrigger) error {
 	previous := mqt.getTriggerSubscription(trigger)
+	if err := mqt.ctx.Err(); err != nil {
+		return err
+	}
 	if previous != nil {
-		if err := mqt.messageQueue.Unsubscribe(previous.subscription); err != nil {
+		if err := mqt.stopSubscription(previous.subscription); err != nil {
 			return err
 		}
 	}
@@ -245,6 +279,21 @@ func (mqt *MessageQueueTriggerManager) RegisterTrigger(trigger *fv1.MessageQueue
 	return nil
 }
 
+// A client close can report an error after the consumer has fully stopped.
+// Retrying that same close cannot restore it and would block its replacement.
+func (mqt *MessageQueueTriggerManager) stopSubscription(sub messageQueue.Subscription) error {
+	err := mqt.messageQueue.Unsubscribe(sub)
+	if err != nil {
+		select {
+		case <-sub.Done():
+			mqt.logger.Error(err, "subscription stopped with a cleanup error")
+			return nil
+		default:
+		}
+	}
+	return err
+}
+
 // unsubscribe tears down the subscription for a deleted (or no-longer-owned)
 // MessageQueueTrigger, identified by name (a delete reconcile only has the
 // NamespacedName). It reports whether a subscription was actually removed —
@@ -255,7 +304,7 @@ func (mqt *MessageQueueTriggerManager) unsubscribe(key types.NamespacedName) (bo
 	if sub == nil {
 		return false, nil
 	}
-	if err := mqt.messageQueue.Unsubscribe(sub.subscription); err != nil {
+	if err := mqt.stopSubscription(sub.subscription); err != nil {
 		mqt.logger.Error(err, "failed to unsubscribe from message queue trigger", "trigger_name", key.Name)
 		return false, err
 	}
