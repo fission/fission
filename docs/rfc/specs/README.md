@@ -98,6 +98,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
+| `adoptpass.tla` | Executor adoption, orphan cleanup and startup cancellation | Executor |
 | `routecheck.tla` | Dual-stack executor probe timeouts and recovery | Executor |
 | `executorha.tla` | Executor rollout readiness and leader endpoint ownership | Executor |
 | `warmhandoff.tla` | Provisioner shutdown and timer callbacks during an executor handoff | RFC-0026 |
@@ -958,6 +959,23 @@ Deletion must check the Function UID and preserve a replacement Service or a cha
 The model combines a new Service UID and an updated resource version into one replacement event.
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
+
+## Executor startup and orphan cleanup
+
+`adoptpass` models two independent executor types with adoption enabled.
+Each has a live object and an orphan with the previous instance ID.
+A failed list or update leaves both objects with that ID.
+`KeepLive` checks that the sweep preserves the live object.
+`NoLateCleanup` prevents a new sweep after cancellation.
+`NoLateReady` checks that shutdown clears readiness even if cache sync finishes late.
+`Independent` requires a successful type to reach cleanup under fair scheduling while leadership lasts.
+The model treats cancellation and cleanup admission as atomic events.
+It excludes API requests already in flight, individual delete failures and subsequent restarts.
+See `TestIncompleteAdoption`, `TestPoolAdoptionCompleteness` and `TestExecutorStartupCancellation`.
+
+- `adoptpass-partial.cfg` sweeps after incomplete adoption and violates `KeepLive`.
+- `adoptpass-cancel.cfg` starts cleanup after cancellation and violates `NoLateCleanup`.
+- `adoptpass-sync.cfg` leaves readiness set after shutdown and violates `NoLateReady`.
 
 ## Executor route checks
 
