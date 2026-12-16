@@ -792,43 +792,38 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestProvisioner_fireEagerSpecializations_pacing(t *testing.T) {
-	const uid = "u1"
-	fn := provisionedFnWithUID("fn", uid, 10)
+	synctest.Test(t, func(t *testing.T) {
+		const uid = "u1"
+		fn := provisionedFnWithUID("fn", uid, 10)
 
-	// fakeGPM blocks every call until we close the channel. This lets us
-	// observe peak concurrency while delta goroutines are launched.
-	block := make(chan struct{})
-	gpm := &fakeGPM{
-		block: block,
-		svc: &fscache.FuncSvc{
-			KubernetesObjects: []corev1.ObjectReference{podRef("p", "default")},
-		},
-	}
+		// fakeGPM blocks every call until we close the channel. This lets us
+		// observe peak concurrency while delta goroutines are launched.
+		block := make(chan struct{})
+		gpm := &fakeGPM{
+			block: block,
+			svc: &fscache.FuncSvc{
+				KubernetesObjects: []corev1.ObjectReference{podRef("p", "default")},
+			},
+		}
 
-	p := newTestProvisionerWithGPM(t, gpm, fn)
-	p.config.MaxInflightPerFunction = 2
+		p := newTestProvisionerWithGPM(t, gpm, fn)
+		p.config.MaxInflightPerFunction = 2
 
-	// delta=5 but MaxInflight=2: only 2 calls should be in-flight at once.
-	p.fireEagerSpecializations(t.Context(), fn, 5)
+		// delta=5 but MaxInflight=2: only 2 calls should be in-flight at once.
+		p.fireEagerSpecializations(t.Context(), fn, 5)
 
-	// Wait long enough for the 2 admitted goroutines to enter GetFuncSvc.
-	// tryAcquire is synchronous in fireEagerSpecializations' loop, so the
-	// 3rd acquire fails immediately and the loop breaks — only 2 calls
-	// reach GetFuncSvc.
-	require.Eventually(t, func() bool {
-		return gpm.calls.Load() == 2
-	}, 2*time.Second, 10*time.Millisecond, "exactly MaxInflight calls admitted")
-	assert.Equal(t, int64(2), gpm.peakConc.Load(),
-		"peak concurrency must not exceed MaxInflightPerFunction")
+		// The fake increments calls before it records peak concurrency.
+		// Wait until all admitted workers are blocked inside GetFuncSvc.
+		synctest.Wait()
+		assert.Equal(t, int64(2), gpm.calls.Load())
+		assert.Equal(t, int64(2), gpm.concurrent.Load())
+		assert.Equal(t, int64(2), gpm.peakConc.Load())
 
-	// Release the blocked calls; the remaining 3 are NOT queued (the loop
-	// broke on the 3rd rejected tryAcquire). Verify no further calls.
-	close(block)
-	require.Eventually(t, func() bool {
-		return gpm.concurrent.Load() == 0
-	}, 2*time.Second, 10*time.Millisecond, "all admitted calls drain")
-	assert.Equal(t, int64(2), gpm.calls.Load(),
-		"rejected acquires must not retry — only MaxInflight calls total")
+		close(block)
+		synctest.Wait()
+		assert.Zero(t, gpm.concurrent.Load())
+		assert.Equal(t, int64(2), gpm.calls.Load(), "rejected acquires must not retry")
+	})
 }
 
 // ---------------------------------------------------------------------------
