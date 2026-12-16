@@ -70,7 +70,7 @@ func (executor *Executor) getServiceForFunctionAPI(w http.ResponseWriter, r *htt
 		}
 	}
 
-	serviceName, err := executor.getServiceForFunction(ctx, fn, result == cacheReserved)
+	svc, err := executor.getServiceForFunction(ctx, fn, result == cacheReserved)
 	if err != nil {
 		code, msg := ferror.GetHTTPError(err)
 		logger.Error(err, "error getting service for function", "function", fn.Name,
@@ -78,7 +78,7 @@ func (executor *Executor) getServiceForFunctionAPI(w http.ResponseWriter, r *htt
 		http.Error(w, msg, code)
 		return
 	}
-	executor.writeResponse(w, serviceName, fn.Name)
+	executor.writeResponse(ctx, w, fn, svc)
 }
 
 type cacheResult uint8
@@ -113,7 +113,7 @@ func (executor *Executor) serveFromCache(ctx context.Context, w http.ResponseWri
 	if et.IsValid(ctx, fsvc) {
 		// Cached, return svc address
 		logger.V(1).Info("served from cache", "name", fsvc.Name, "address", fsvc.Address)
-		executor.writeResponse(w, fsvc.Address, fn.Name)
+		executor.writeResponse(ctx, w, fn, fsvc)
 		return cacheResponded
 	}
 	logger.V(1).Info("deleting cache entry for invalid address",
@@ -135,24 +135,59 @@ func (executor *Executor) serveFromCache(ctx context.Context, w http.ResponseWri
 	return cacheReserved
 }
 
-func (executor *Executor) writeResponse(w http.ResponseWriter, serviceName string, fnName string) {
-	_, err := w.Write([]byte(serviceName))
-	if err != nil {
-		executor.logger.Error(err,
-			"error writing HTTP response", "function", fnName,
-		)
+// Before delivery the executor still owns the active pool slot. Local
+// cleanup can check pod identity, unlike a remote UnTap by address.
+func (executor *Executor) releaseUndelivered(ctx context.Context, fn *fv1.Function, svc *fscache.FuncSvc) {
+	if fn.GetExecutorType() != fv1.ExecutorTypePoolmgr {
+		return
 	}
+	et := executor.executorTypes[fv1.ExecutorTypePoolmgr]
+	if pool, ok := et.(interface{ ReleaseLocalRequest(*fscache.FuncSvc) }); ok {
+		pool.ReleaseLocalRequest(svc)
+		return
+	}
+	et.UnTapService(ctx, svc.Function, svc.Address)
+}
+
+func (executor *Executor) writeResponse(ctx context.Context, w http.ResponseWriter, fn *fv1.Function, svc *fscache.FuncSvc) {
+	if err := ctx.Err(); err != nil {
+		executor.releaseUndelivered(ctx, fn, svc)
+		code, msg := ferror.GetHTTPError(addressContextError(err))
+		http.Error(w, msg, code)
+		return
+	}
+	// An explicit length lets the router detect a truncated address.
+	w.Header().Set("Content-Length", strconv.Itoa(len(svc.Address)))
+	n, err := w.Write([]byte(svc.Address))
+	if n < len(svc.Address) {
+		executor.releaseUndelivered(ctx, fn, svc)
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	// Once the writer accepts the entire address the router may already
+	// be using it. Do not release again on a late cancellation.
+	if err != nil {
+		executor.logger.Error(err, "error writing HTTP response", "function", fn.Name)
+	}
+}
+
+func addressContextError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ferror.MakeError(ferror.ErrorRequestTimeout, "service request deadline exceeded")
+	}
+	return ferror.MakeError(ferror.ErrorClientClosedRequest, "client canceled the service request")
 }
 
 // getServiceForFunction dispatches the creation of a service for the function
 // (deduplicated per function for newdeploy/container, independent runs for
-// poolmgr — see dispatchCreateFuncService) and returns its address.
-func (executor *Executor) getServiceForFunction(ctx context.Context, fn *fv1.Function, reserved bool) (string, error) {
+// poolmgr — see dispatchCreateFuncService) and returns the service for delivery.
+func (executor *Executor) getServiceForFunction(ctx context.Context, fn *fv1.Function, reserved bool) (*fscache.FuncSvc, error) {
 	et := executor.executorTypes[fn.GetExecutorType()]
 	cleanUp := func(svc *fscache.FuncSvc) {
 		if svc != nil {
 			// Publication already settled the pending reservation.
-			et.UnTapService(ctx, svc.Function, svc.Address)
+			executor.releaseUndelivered(ctx, fn, svc)
 		} else if reserved {
 			et.MarkSpecializationFailure(ctx, &fn.ObjectMeta)
 		}
@@ -161,18 +196,18 @@ func (executor *Executor) getServiceForFunction(ctx context.Context, fn *fv1.Fun
 	// capacity. Settle that reservation even when dispatch never starts.
 	if executor.leaderElection && !executor.isLeader.Load() {
 		cleanUp(nil)
-		return "", ferror.MakeError(ferror.ErrorServiceUnavailable, "not the leader; retry against the executor service")
+		return nil, ferror.MakeError(ferror.ErrorServiceUnavailable, "not the leader; retry against the executor service")
 	}
 	fsvc, err := executor.dispatchCreateFuncService(ctx, fn, reserved)
-	if errors.Is(ctx.Err(), context.Canceled) {
+	if cause := ctx.Err(); cause != nil {
 		cleanUp(fsvc)
-		return "", ferror.MakeError(ferror.ErrorClientClosedRequest, "client canceled the service request")
+		return nil, addressContextError(cause)
 	}
 	if err != nil {
 		cleanUp(fsvc)
-		return "", err
+		return nil, err
 	}
-	return fsvc.Address, nil
+	return fsvc, nil
 }
 
 // capacityReserver is the optional executor-type facet ensureCapacity uses to
@@ -229,7 +264,7 @@ func (executor *Executor) ensureCapacityHandler(w http.ResponseWriter, r *http.R
 		}
 	}
 
-	serviceName, err := executor.getServiceForFunction(ctx, fn, reserved)
+	svc, err := executor.getServiceForFunction(ctx, fn, reserved)
 	if err != nil {
 		code, msg := ferror.GetHTTPError(err)
 		logger.Error(err, "error ensuring capacity for function", "function", fn.Name,
@@ -237,7 +272,7 @@ func (executor *Executor) ensureCapacityHandler(w http.ResponseWriter, r *http.R
 		http.Error(w, msg, code)
 		return
 	}
-	executor.writeResponse(w, serviceName, fn.Name)
+	executor.writeResponse(ctx, w, fn, svc)
 }
 
 // find funcSvc and update its atime

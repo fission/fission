@@ -345,6 +345,11 @@ func (fsc *FunctionServiceCache) RetirePoolPod(uid types.UID) {
 	}
 }
 
+// ReleaseLocalRequest returns the slot if the original pod still owns the address.
+func (fsc *FunctionServiceCache) ReleaseLocalRequest(svc *FuncSvc) {
+	fsc.connFunctionCache.ReleaseLocalRequest(svc)
+}
+
 // MarkAvailable marks the value at key [function][address] as available.
 func (fsc *FunctionServiceCache) MarkAvailable(key crd.CacheKeyUG, svcHost string) {
 	fsc.connFunctionCache.MarkAvailable(key, svcHost)

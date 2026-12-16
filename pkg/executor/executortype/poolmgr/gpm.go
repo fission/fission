@@ -414,6 +414,11 @@ func (gpm *GenericPoolManager) ReserveCapacity(ctx context.Context, fnMeta *meta
 	return err
 }
 
+// ReleaseLocalRequest returns the slot if the original pod still owns the address.
+func (gpm *GenericPoolManager) ReleaseLocalRequest(svc *fscache.FuncSvc) {
+	gpm.fsCache.ReleaseLocalRequest(svc)
+}
+
 func (gpm *GenericPoolManager) UnTapService(ctx context.Context, fnMeta *metav1.ObjectMeta, svcHost string) {
 	key := crd.CacheKeyUGFromMeta(fnMeta)
 	otelUtils.SpanTrackEvent(ctx, "UnTapService",

@@ -8,13 +8,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -32,6 +36,8 @@ type reservationExecutor struct {
 	executortype.ExecutorType
 	pool         *fscache.PoolCache
 	afterReserve func()
+	valid        bool
+	afterPublish func()
 }
 
 func (r *reservationExecutor) ReserveCapacity(_ context.Context, m *metav1.ObjectMeta, _ int) error {
@@ -106,12 +112,15 @@ func TestL2NoForeignRelease(t *testing.T) {
 }
 
 func (r *reservationExecutor) GetReservedFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
-	svc := &fscache.FuncSvc{Function: &fn.ObjectMeta, Address: "new"}
+	svc := deliveryPod(fn)
 	r.pool.SetSvcValue(ctx, crd.CacheKeyUGFromMeta(svc.Function), svc.Address, svc, resource.Quantity{}, 1, 0)
+	if r.afterPublish != nil {
+		r.afterPublish()
+	}
 	return svc, nil
 }
 
-func (r *reservationExecutor) IsValid(context.Context, *fscache.FuncSvc) bool { return false }
+func (r *reservationExecutor) IsValid(context.Context, *fscache.FuncSvc) bool { return r.valid }
 
 func (r *reservationExecutor) DeleteFuncSvcFromCache(ctx context.Context, svc *fscache.FuncSvc) {
 	_ = r.pool.DeleteValue(ctx, crd.CacheKeyUGFromMeta(svc.Function), svc.Address)
@@ -154,5 +163,125 @@ func TestDefaultPoolDispatch(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			assert.Equal(t, "new", rec.Body.String())
 		})
+	}
+}
+
+func (r *reservationExecutor) ReleaseLocalRequest(svc *fscache.FuncSvc) {
+	r.pool.ReleaseLocalRequest(svc)
+}
+
+func (r *reservationExecutor) UnTapService(_ context.Context, m *metav1.ObjectMeta, addr string) {
+	r.pool.MarkAvailable(crd.CacheKeyUGFromMeta(m), addr)
+}
+
+func deliveryPod(fn *fv1.Function) *fscache.FuncSvc {
+	return &fscache.FuncSvc{Name: "pod", Function: &fn.ObjectMeta, Address: "new", KubernetesObjects: []corev1.ObjectReference{{Kind: "Pod", UID: "original"}}}
+}
+
+type addressWriter struct {
+	*httptest.ResponseRecorder
+	write func([]byte) (int, error)
+}
+
+func (w addressWriter) Write(p []byte) (int, error) { return w.write(p) }
+
+func TestAddressDelivery(t *testing.T) {
+	t.Parallel()
+	for _, route := range []string{"cache", "cold", "capacity"} {
+		for _, outcome := range []string{"failed", "short", "delivered", "replacement"} {
+			t.Run(route+"/"+outcome, func(t *testing.T) {
+				t.Parallel()
+				e, r := reservationFixture()
+				fn := poolmgrFn("fn")
+				key := crd.CacheKeyUGFromMeta(&fn.ObjectMeta)
+				path := "/v2/getServiceForFunction"
+				b, err := json.Marshal(fn)
+				require.NoError(t, err)
+				body := bytes.NewBuffer(b)
+				if route == "capacity" {
+					path = "/v2/ensureCapacity"
+					body = capacityBody(t, fn)
+				}
+				if route == "cache" {
+					r.valid = true
+					svc := deliveryPod(fn)
+					r.pool.SetSvcValue(t.Context(), key, svc.Address, svc, resource.Quantity{}, 1, 0)
+					r.pool.MarkAvailable(key, svc.Address)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				writes := 0
+				w := addressWriter{ResponseRecorder: httptest.NewRecorder(), write: func(p []byte) (int, error) {
+					writes++
+					require.Equal(t, "new", string(p))
+					switch outcome {
+					case "delivered":
+						cancel() // Once accepted, the router owns the release.
+						return len(p), nil
+					case "short":
+						return 1, nil
+					case "replacement":
+						svc := deliveryPod(fn)
+						svc.KubernetesObjects[0].UID = "replacement"
+						r.pool.SetSvcValue(t.Context(), key, svc.Address, svc, resource.Quantity{}, 1, 0)
+					}
+					return 0, io.ErrClosedPipe
+				}}
+				e.GetHandler().ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodPost, path, body))
+				require.Equal(t, 1, writes)
+				assert.Equal(t, "3", w.Header().Get("Content-Length"))
+				_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
+				if outcome == "delivered" || outcome == "replacement" {
+					assert.True(t, ferror.IsTooManyRequests(err), "the current slot still has an owner")
+				} else {
+					assert.NoError(t, err, "undelivered address must not leave the only slot busy")
+				}
+			})
+		}
+	}
+}
+
+func TestAddressDeliveryContext(t *testing.T) {
+	t.Parallel()
+	for _, cached := range []bool{true, false} {
+		for scenario, status := range map[string]int{"canceled": 499, "deadline": http.StatusRequestTimeout} {
+			path := "cold"
+			if cached {
+				path = "cache"
+			}
+			t.Run(path+"/"+scenario, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					e, r := reservationFixture()
+					fn := poolmgrFn("fn")
+					key := crd.CacheKeyUGFromMeta(&fn.ObjectMeta)
+					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+					defer cancel()
+					interrupt := func() {
+						if scenario == "deadline" {
+							<-ctx.Done()
+						} else {
+							cancel()
+						}
+					}
+					if cached {
+						r.valid = true
+						svc := deliveryPod(fn)
+						r.pool.SetSvcValue(t.Context(), key, svc.Address, svc, resource.Quantity{}, 1, 0)
+						r.pool.MarkAvailable(key, svc.Address)
+						r.afterReserve = interrupt
+					} else {
+						r.afterPublish = interrupt
+					}
+					b, err := json.Marshal(fn)
+					require.NoError(t, err)
+					rec := httptest.NewRecorder()
+					e.GetHandler().ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v2/getServiceForFunction", bytes.NewReader(b)))
+					assert.Equal(t, status, rec.Code)
+					_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
+					assert.NoError(t, err)
+				})
+			})
+		}
 	}
 }

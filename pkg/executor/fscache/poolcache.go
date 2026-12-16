@@ -427,6 +427,16 @@ func (c *PoolCache) SetCPUUtilization(function crd.CacheKeyUG, address string, c
 
 // MarkAvailable marks the value at key [function][address] as available
 func (c *PoolCache) MarkAvailable(function crd.CacheKeyUG, address string) {
+	c.markAvailable(function, address, nil)
+}
+
+// ReleaseLocalRequest returns an executor-owned request slot. A delayed
+// write failure must not decrement a replacement pod at the same address.
+func (c *PoolCache) ReleaseLocalRequest(svc *FuncSvc) {
+	c.markAvailable(crd.CacheKeyUGFromMeta(svc.Function), svc.Address, svc)
+}
+
+func (c *PoolCache) markAvailable(function crd.CacheKeyUG, address string, expected *FuncSvc) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -435,7 +445,7 @@ func (c *PoolCache) MarkAvailable(function crd.CacheKeyUG, address string) {
 		return
 	}
 	svcInfo, ok := funcSvcGroup.svcs[address]
-	if !ok {
+	if !ok || (expected != nil && !samePoolPod(svcInfo.val, expected)) {
 		return
 	}
 	if svcInfo.activeRequests > 0 {
