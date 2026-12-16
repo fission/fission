@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -111,17 +113,20 @@ func (c *client) getUploadUrl() string {
 }
 
 func (c *client) Specialize(ctx context.Context, req *fetcher.FunctionSpecializeRequest) error {
-	_, err := sendRequest(c.logger, ctx, c.httpClient, req, c.getSpecializeUrl())
+	// Following a 307 or 308 would send a second load without a retry decision.
+	client := *c.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	_, err := sendRequest(c.logger, ctx, &client, req, c.getSpecializeUrl(), specializeOnce)
 	return err
 }
 
 func (c *client) Fetch(ctx context.Context, fr *fetcher.FunctionFetchRequest) error {
-	_, err := sendRequest(c.logger, ctx, c.httpClient, fr, c.getFetchUrl())
+	_, err := sendRequest(c.logger, ctx, c.httpClient, fr, c.getFetchUrl(), retryTransient)
 	return err
 }
 
 func (c *client) Upload(ctx context.Context, fr *fetcher.ArchiveUploadRequest) (*fetcher.ArchiveUploadResponse, error) {
-	body, err := sendRequest(c.logger, ctx, c.httpClient, fr, c.getUploadUrl())
+	body, err := sendRequest(c.logger, ctx, c.httpClient, fr, c.getUploadUrl(), retryTransient)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +140,14 @@ func (c *client) Upload(ctx context.Context, fr *fetcher.ArchiveUploadRequest) (
 	return &uploadResp, nil
 }
 
-func sendRequest[Req any](logger logr.Logger, ctx context.Context, httpClient *http.Client, req Req, url string) ([]byte, error) {
+type retryPolicy int
+
+const (
+	retryTransient retryPolicy = iota
+	specializeOnce
+)
+
+func sendRequest[Req any](logger logr.Logger, ctx context.Context, httpClient *http.Client, req Req, url string, policy retryPolicy) ([]byte, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -156,7 +168,14 @@ func sendRequest[Req any](logger logr.Logger, ctx context.Context, httpClient *h
 			return nil, ctx.Err()
 		}
 
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		attemptCtx := ctx
+		var connected atomic.Bool
+		if policy == specializeOnce {
+			attemptCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+			})
+		}
+		httpReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
@@ -178,14 +197,21 @@ func sendRequest[Req any](logger logr.Logger, ctx context.Context, httpClient *h
 				return respBody, nil
 			}
 
-			lastErr = ferror.MakeErrorFromHTTP(resp)
-			resp.Body.Close()
+			lastErr = ferror.MakeErrorFromHTTP(resp) // closes non-200 responses
+			if policy == specializeOnce && resp.Header.Get(fetcher.SpecializeRetryHeader) != fetcher.RetryBeforeLoad {
+				// A proxy or an older fetcher cannot confirm whether the
+				// runtime has already loaded the function.
+				return nil, lastErr
+			}
 
 			// Don't retry on client errors (4xx), except 429 Too Many Requests
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 429 {
 				return nil, lastErr
 			}
 		} else {
+			if policy == specializeOnce && (connected.Load() || !fetcher.SpecializationDialFailure(err)) {
+				return nil, err
+			}
 			lastErr = err
 		}
 

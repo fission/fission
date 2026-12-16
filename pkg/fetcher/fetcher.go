@@ -13,12 +13,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -352,8 +354,11 @@ func (fetcher *Fetcher) SpecializeHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	code, err := fetcher.SpecializePod(ctx, req.FetchReq, req.LoadReq)
+	code, beforeLoad, err := fetcher.specializePod(ctx, req.FetchReq, req.LoadReq)
 	if err != nil {
+		if beforeLoad {
+			w.Header().Set(SpecializeRetryHeader, RetryBeforeLoad)
+		}
 		logger.Error(err, "error specializing pod", "statusCode", code)
 		http.Error(w, err.Error(), code)
 		return
@@ -907,7 +912,19 @@ func (fetcher *Fetcher) getPkgInformation(ctx context.Context, req FunctionFetch
 	}
 }
 
+// The executor may retry a transient preparation error only when the
+// fetcher confirms the runtime has not been called.
+const (
+	SpecializeRetryHeader = "X-Fission-Specialize-Retry"
+	RetryBeforeLoad       = "before-load"
+)
+
 func (fetcher *Fetcher) SpecializePod(ctx context.Context, fetchReq FunctionFetchRequest, loadReq FunctionLoadRequest) (int, error) {
+	code, _, err := fetcher.specializePod(ctx, fetchReq, loadReq)
+	return code, err
+}
+
+func (fetcher *Fetcher) specializePod(ctx context.Context, fetchReq FunctionFetchRequest, loadReq FunctionLoadRequest) (code int, beforeLoad bool, err error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
 	startTime := time.Now()
 	defer func() {
@@ -917,17 +934,17 @@ func (fetcher *Fetcher) SpecializePod(ctx context.Context, fetchReq FunctionFetc
 
 	pkg, err := fetcher.getPkgInformation(ctx, fetchReq)
 	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("error getting package information: %w", err)
+		return http.StatusInternalServerError, true, fmt.Errorf("error getting package information: %w", err)
 	}
 
-	code, err := fetcher.Fetch(ctx, pkg, fetchReq)
+	code, err = fetcher.Fetch(ctx, pkg, fetchReq)
 	if err != nil {
-		return code, fmt.Errorf("error fetching deploy package: %w", err)
+		return code, true, fmt.Errorf("error fetching deploy package: %w", err)
 	}
 
 	code, err = fetcher.FetchSecretsAndCfgMaps(ctx, fetchReq.Secrets, fetchReq.ConfigMaps)
 	if err != nil {
-		return code, fmt.Errorf("error fetching secrets/configs: %w", err)
+		return code, true, fmt.Errorf("error fetching secrets/configs: %w", err)
 	}
 
 	// RFC-0023: materialize the scoped state token BEFORE specializing, so
@@ -936,15 +953,18 @@ func (fetcher *Fetcher) SpecializePod(ctx context.Context, fetchReq FunctionFetc
 	// ride the (pod-visible) specialize request.
 	if loadReq.StateKeyspace != "" {
 		if err := fetcher.writeStateTokenFile(loadReq); err != nil {
-			return http.StatusInternalServerError, fmt.Errorf("error writing state token file: %w", err)
+			return http.StatusInternalServerError, true, fmt.Errorf("error writing state token file: %w", err)
 		}
 	}
 
-	// Specialize the pod
+	code, err = fetcher.loadRuntime(ctx, loadReq)
+	return code, false, err
+}
 
+func (fetcher *Fetcher) loadRuntime(ctx context.Context, loadReq FunctionLoadRequest) (int, error) {
+	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
 	var contentType string
 	var specializeURL string
-	var reader *bytes.Reader
 
 	// This POST goes straight to the env runtime container (a per-language
 	// server, possibly an old env image, non-Go) — same non-Go-reader
@@ -961,53 +981,60 @@ func (fetcher *Fetcher) SpecializePod(ctx context.Context, fetchReq FunctionFetc
 	if loadReq.EnvVersion >= 2 {
 		contentType = "application/json"
 		specializeURL = fmt.Sprintf("http://127.0.0.1:%d/v2/specialize", svcinfo.PortEnvRuntime)
-		reader = bytes.NewReader(loadPayload)
 		logger.Info("calling environment v2 specialization endpoint")
 	} else {
 		contentType = "text/plain"
 		specializeURL = fmt.Sprintf("http://127.0.0.1:%d/specialize", svcinfo.PortEnvRuntime)
-		reader = bytes.NewReader([]byte{})
+		loadPayload = nil
 		logger.Info("calling environment v1 specialization endpoint")
 	}
 
+	// Bound only startup. Once the runtime accepts a connection it may
+	// legitimately spend longer loading the function under the caller's context.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	deadline := time.Now().Add(envSpecializeWaitBudget)
+	timer := time.AfterFunc(envSpecializeWaitBudget, func() { cancel(context.DeadlineExceeded) })
+	defer timer.Stop()
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			connected.Store(true)
+			timer.Stop()
+		},
+	})
+	client := *fetcher.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for attempt := 0; ; attempt++ {
+		if cause := context.Cause(ctx); cause != nil {
+			return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", cause)
+		}
+		if !time.Now().Before(deadline) {
+			return http.StatusInternalServerError, fmt.Errorf("waiting for runtime: %w", context.DeadlineExceeded)
+		}
 		otelUtils.SpanTrackEvent(ctx, "specializeCall", otelUtils.MapToAttributes(map[string]string{
 			"url": specializeURL,
 		})...)
-		resp, err := ctxhttp.Post(ctx, fetcher.httpClient, specializeURL, contentType, reader)
-		if err == nil && resp.StatusCode < 300 {
-			// Success
-			resp.Body.Close()
-			return resp.StatusCode, nil
-		}
-
-		netErr := network.Adapter(err)
-		// Only retry for the specific case of a connection error.
-		if netErr != nil && (netErr.IsConnRefusedError() || netErr.IsDialError()) {
-			if ctx.Err() == nil && time.Now().Before(deadline) {
-				// Retries are frequent now, so log the wait once per ~10s of
-				// capped delay instead of once per attempt.
-				if attempt%20 == 0 {
-					logger.Error(netErr, "error connecting to function environment pod for specialization request, retrying")
-				}
-				if !sleepCtx(ctx, envSpecializeRetryDelay(attempt)) {
-					return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", ctx.Err())
-				}
-				continue
-			}
-		}
-
-		// for 4xx, 5xx
+		resp, err := ctxhttp.Post(ctx, &client, specializeURL, contentType, bytes.NewReader(loadPayload))
 		if err == nil {
-			err = ferror.MakeErrorFromHTTP(resp)
+			if resp.StatusCode < 300 {
+				resp.Body.Close()
+				return resp.StatusCode, nil
+			}
+			return resp.StatusCode, fmt.Errorf("error specializing function pod: %w", ferror.MakeErrorFromHTTP(resp))
 		}
-
-		statusCode := http.StatusInternalServerError
-		if resp != nil {
-			statusCode = resp.StatusCode
+		if cause := context.Cause(ctx); cause != nil {
+			return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", cause)
 		}
-		return statusCode, fmt.Errorf("error specializing function pod: %w", err)
+		if connected.Load() || !SpecializationDialFailure(err) {
+			return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", err)
+		}
+		if attempt%20 == 0 {
+			logger.Error(err, "error connecting to function environment pod for specialization request, retrying")
+		}
+		if !sleepCtx(ctx, envSpecializeRetryDelay(attempt)) {
+			return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", context.Cause(ctx))
+		}
 	}
 }
 
