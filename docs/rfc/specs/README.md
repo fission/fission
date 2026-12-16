@@ -67,6 +67,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
+| `envscope.tla` | Environment references and runtime image changes | Builder manager, newdeploy and CLI |
 | `pkgscope.tla` | Package references with an omitted namespace | Builder manager, versioning, executors and CLI |
 | `pkgrollback.tla` | Interrupted deployment and rollback | Builder manager, RFC-0029 |
 | `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
@@ -572,6 +573,15 @@ The CLI can also change the environment in the same request.
 The package must become ready without a build, unless a later source revision supersedes the deployment.
 The model treats a guarded status write as atomic.
 It excludes propagation to individual Functions and storage failures.
+
+## Environment reference namespaces
+
+`envscope` models a package and a function that reference the same environment.
+The builder, the CLI deletion check and the newdeploy image update must agree on the namespace.
+The model allows one failed list and one edit between the list and the live function read.
+An image update must skip a replacement, a function pending deletion, or a function that changed executor or environment.
+The deletion check covers references visible at list time.
+It cannot prevent a new reference after the list.
 
 ## Package reference namespaces
 
@@ -1236,6 +1246,11 @@ are **expected to fail** — each documents why a guard exists:
 - `prebuilt-respectinput.cfg` rebuilds an explicit deployment after an environment edit and violates `NoBuild`.
 - `prebuilt-checkrevision.cfg` clears a later source build and violates `Current`.
 - `prebuilt-setready.cfg` leaves the readiness condition false and violates `Ready`.
+- `envscope-resolvebuild.cfg` looks up the environment with an empty namespace and violates `BuildScope`.
+- `envscope-resolvedelete.cfg` allows deletion despite a local reference and violates `InUse`.
+- `envscope-resolvewatch.cfg` skips a local function during an image update and violates `Coverage`.
+- `envscope-checklive.cfg` updates a function that changed after the list and violates `Current`.
+- `envscope-retrylist.cfg` treats a failed list as a successful update and violates `Coverage`.
 - `pkgscope-defaultread.cfg` reads an omitted namespace literally and violates `Routed`.
 - `pkgscope-defaultwatch.cfg` skips the watch for an implicit reference and violates `Watched`.
 - `pkgscope-keepexplicit.cfg` redirects an explicit foreign reference and violates `Distinct`.

@@ -324,7 +324,7 @@ func (r *PackageReconciler) build(ctx context.Context, pkg *fv1.Package) (ctrl.R
 		return r.failBuild(ctx, logger, pkg, msg)
 	}
 
-	env, err := r.fissionClient.CoreV1().Environments(pkg.Spec.Environment.Namespace).Get(ctx, pkg.Spec.Environment.Name, metav1.GetOptions{})
+	env, err := r.fissionClient.CoreV1().Environments(pkg.Namespace).Get(ctx, pkg.Spec.Environment.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		logger.Info("environment does not exist", "environment", pkg.Spec.Environment.Name)
 		return r.failBuild(ctx, logger, pkg, fmt.Sprintf("environment does not exist: %q", pkg.Spec.Environment.Name))

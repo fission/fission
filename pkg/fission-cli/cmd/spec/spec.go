@@ -588,7 +588,8 @@ func (fr *FissionResources) Validate(input cli.Input, client cmd.Client) ([]stri
 	}
 
 	for _, f := range fr.Functions {
-		if _, ok := environments[fmt.Sprintf("%s:%s", f.Spec.Environment.Name, f.Spec.Environment.Namespace)]; !ok {
+		ref := f.Spec.Environment.WithDefaultNamespace(f.Namespace)
+		if _, ok := environments[fmt.Sprintf("%s:%s", ref.Name, ref.Namespace)]; !ok {
 			warnings = append(warnings, fmt.Sprintf("Environment %s is referenced in function %s but not declared in specs", f.Spec.Environment.Name, f.Name))
 		}
 		strategy := f.Spec.InvokeStrategy.ExecutionStrategy

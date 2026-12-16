@@ -239,15 +239,20 @@ func (deploy *NewDeploy) IsValid(ctx context.Context, fsvc *fscache.FuncSvc) boo
 	return true
 }
 
+// functionEnvironment checks the namespace even for objects admitted before
+// the webhook enforced local references.
+func (deploy *NewDeploy) functionEnvironment(ctx context.Context, fn *fv1.Function) (*fv1.Environment, error) {
+	ref := fn.Spec.Environment.WithDefaultNamespace(fn.Namespace)
+	if ref.Namespace != fn.Namespace {
+		return nil, fmt.Errorf("cross-namespace environment reference is not allowed: fn.namespace=%s env.namespace=%s",
+			fn.Namespace, ref.Namespace)
+	}
+	return deploy.fissionClient.CoreV1().Environments(fn.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+}
+
 // RefreshFuncPods rolls the deployment when a referenced object changes.
 func (deploy *NewDeploy) RefreshFuncPods(ctx context.Context, logger logr.Logger, f fv1.Function) error {
-	// Defence in depth for GHSA-cvw6-gfvv-953q — see fnCreate for context.
-	if envNs := f.Spec.Environment.Namespace; envNs != "" && envNs != f.Namespace {
-		return fmt.Errorf("cross-namespace environment reference is not allowed: fn.namespace=%s env.namespace=%s",
-			f.Namespace, envNs)
-	}
-
-	env, err := deploy.fissionClient.CoreV1().Environments(f.Namespace).Get(ctx, f.Spec.Environment.Name, metav1.GetOptions{})
+	env, err := deploy.functionEnvironment(ctx, &f)
 	if err != nil {
 		return err
 	}
@@ -283,18 +288,25 @@ func (deploy *NewDeploy) CleanupOldExecutorObjects(ctx context.Context) {
 	reaper.CleanupExecutorObjects(ctx, deploy.logger, deploy.kubernetesClient, deploy.instanceID, fv1.ExecutorTypeNewdeploy)
 }
 
-func (deploy *NewDeploy) getEnvFunctions(ctx context.Context, m *metav1.ObjectMeta) []fv1.Function {
+func usesNewDeployEnvironment(fn *fv1.Function, env *metav1.ObjectMeta) bool {
+	return fn.DeletionTimestamp == nil &&
+		fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypeNewdeploy &&
+		fn.ReferencesEnvironment(env.Namespace, env.Name)
+}
+
+func (deploy *NewDeploy) getEnvFunctions(ctx context.Context, m *metav1.ObjectMeta) ([]fv1.Function, error) {
 	funcList, err := deploy.fissionClient.CoreV1().Functions(m.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		deploy.logger.Error(err, "Error getting functions for env", "environment", m)
+		return nil, fmt.Errorf("listing functions for environment %s/%s: %w", m.Namespace, m.Name, err)
 	}
-	relatedFunctions := make([]fv1.Function, 0)
-	for _, f := range funcList.Items {
-		if (f.Spec.Environment.Name == m.Name) && (f.Spec.Environment.Namespace == m.Namespace) && f.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypeNewdeploy {
-			relatedFunctions = append(relatedFunctions, f)
+	var related []fv1.Function
+	for i := range funcList.Items {
+		f := &funcList.Items[i]
+		if usesNewDeployEnvironment(f, m) {
+			related = append(related, *f)
 		}
 	}
-	return relatedFunctions
+	return related, nil
 }
 
 // updateEnvFunctions rebuilds the deployments of all newdeploy functions of the
@@ -305,10 +317,18 @@ func (deploy *NewDeploy) getEnvFunctions(ctx context.Context, m *metav1.ObjectMe
 // function, which is the amplification the informer handler avoided.
 func (deploy *NewDeploy) updateEnvFunctions(ctx context.Context, env *fv1.Environment) error {
 	deploy.logger.V(1).Info("updating functions of environment with changed image", "environment", env.ObjectMeta)
-	for _, f := range deploy.getEnvFunctions(ctx, &env.ObjectMeta) {
+	functions, err := deploy.getEnvFunctions(ctx, &env.ObjectMeta)
+	if err != nil {
+		return err
+	}
+	for _, f := range functions {
 		function, err := deploy.fissionClient.CoreV1().Functions(f.Namespace).Get(ctx, f.Name, metav1.GetOptions{})
 		if err != nil {
 			deploy.logger.Error(err, "error getting function while updating environment functions", "function", f.ObjectMeta)
+			continue
+		}
+		// A function can change environments or be recreated between List and Get.
+		if function.UID != f.UID || !usesNewDeployEnvironment(function, &env.ObjectMeta) {
 			continue
 		}
 		if err := deploy.updateFuncDeployment(ctx, function, env); err != nil {
@@ -442,9 +462,7 @@ func (deploy *NewDeploy) fnCreate(ctx context.Context, fn *fv1.Function) (*fscac
 				"namespace", ns, "name", name)
 		}
 	}
-	env, err := deploy.fissionClient.CoreV1().
-		Environments(fn.Spec.Environment.Namespace).
-		Get(ctx, fn.Spec.Environment.Name, metav1.GetOptions{})
+	env, err := deploy.functionEnvironment(ctx, fn)
 	if err != nil {
 		return nil, err
 	}
@@ -628,8 +646,7 @@ func (deploy *NewDeploy) updateFunction(ctx context.Context, oldFn *fv1.Function
 			// The CLI emits pod-wide Resource metrics; normalize them to
 			// ContainerResource metrics scoped to the function container, the
 			// same as createFunction does via CreateOrGetHpa.
-			env, err := deploy.fissionClient.CoreV1().Environments(newFn.Spec.Environment.Namespace).
-				Get(ctx, newFn.Spec.Environment.Name, metav1.GetOptions{})
+			env, err := deploy.functionEnvironment(ctx, newFn)
 			if err != nil {
 				deploy.updateStatus(oldFn, err, "failed to get environment while updating HPA metrics")
 				return err
@@ -664,8 +681,7 @@ func (deploy *NewDeploy) updateFunction(ctx context.Context, oldFn *fv1.Function
 	}
 
 	if deployChanged {
-		env, err := deploy.fissionClient.CoreV1().Environments(newFn.Spec.Environment.Namespace).
-			Get(ctx, newFn.Spec.Environment.Name, metav1.GetOptions{})
+		env, err := deploy.functionEnvironment(ctx, newFn)
 		if err != nil {
 			deploy.updateStatus(oldFn, err, "failed to get environment while updating function")
 			return err
@@ -704,8 +720,7 @@ func (deploy *NewDeploy) reconcileDeploymentSpec(ctx context.Context, fn *fv1.Fu
 	if deplRV == fn.ResourceVersion {
 		return nil // deployment already reflects the current function spec
 	}
-	env, err := deploy.fissionClient.CoreV1().Environments(fn.Spec.Environment.Namespace).
-		Get(ctx, fn.Spec.Environment.Name, metav1.GetOptions{})
+	env, err := deploy.functionEnvironment(ctx, fn)
 	if err != nil {
 		return err
 	}

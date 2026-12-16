@@ -110,23 +110,11 @@ func (opts *ImpactSubCommand) do(input cli.Input) error {
 	return util.PrintObjects(format, rows, headers, row, nil, wideRow)
 }
 
-// filterFunctionsByEnvironment returns the Functions in fns whose
-// Spec.Environment resolves to (namespace, envName) — mirroring publish.go's
-// envNS fallback: an unset Spec.Environment.Namespace means "the function's
-// own namespace", and every fn here already lives in namespace (this is a
-// single-namespace List), so the fallback and explicit-match cases collapse
-// to the same comparison. Sorted by name for deterministic output.
+// filterFunctionsByEnvironment returns matching functions sorted by name.
 func filterFunctionsByEnvironment(fns []fv1.Function, namespace, envName string) []fv1.Function {
 	var out []fv1.Function
 	for _, fn := range fns {
-		if fn.Spec.Environment.Name != envName {
-			continue
-		}
-		envNS := fn.Spec.Environment.Namespace
-		if envNS == "" {
-			envNS = fn.Namespace
-		}
-		if envNS != namespace {
+		if !fn.ReferencesEnvironment(namespace, envName) {
 			continue
 		}
 		out = append(out, fn)

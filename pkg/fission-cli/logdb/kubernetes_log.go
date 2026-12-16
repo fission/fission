@@ -86,7 +86,7 @@ func selectFunctionPods(ctx context.Context, client cmd.Client, logFilter LogFil
 		selector = map[string]string{
 			fv1.FUNCTION_UID:          string(f.UID),
 			fv1.ENVIRONMENT_NAME:      f.Spec.Environment.Name,
-			fv1.ENVIRONMENT_NAMESPACE: f.Spec.Environment.Namespace,
+			fv1.ENVIRONMENT_NAMESPACE: f.Spec.Environment.WithDefaultNamespace(f.Namespace).Namespace,
 		}
 	} else {
 		selector = map[string]string{

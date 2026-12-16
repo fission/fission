@@ -662,3 +662,20 @@ func TestRestampImplicitPackageNamespace(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, other, unchanged)
 }
+
+func TestBuildImplicitEnvironment(t *testing.T) {
+	t.Parallel()
+	pkg := sourcePkg("source", fv1.BuildStatusPending)
+	pkg.Namespace = "team"
+	pkg.Spec.Environment.Namespace = ""
+	env := &fv1.Environment{Name: "go", Namespace: "team"}
+	fc := newFissionFake(pkg, env)
+	r := newTestPackageReconciler(t, fc, pkg.DeepCopy())
+	r.kubernetesClient = k8sfake.NewClientset()
+	result, err := r.Reconcile(t.Context(), ctrl.Request{Namespace: pkg.Namespace, Name: pkg.Name})
+	require.NoError(t, err)
+	got, err := fc.CoreV1().Packages(pkg.Namespace).Get(t.Context(), pkg.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, fv1.BuildStatusPending, got.Status.BuildStatus, got.Status.BuildLog)
+	assert.Equal(t, r.podPollInterval, result.RequeueAfter)
+}
