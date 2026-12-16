@@ -174,8 +174,8 @@ func (r *reservationExecutor) BindAdmission(svc *fscache.FuncSvc, pending bool) 
 }
 
 // ConfirmAdmission transfers a pending slot to its router.
-func (r *reservationExecutor) ConfirmAdmission(key crd.CacheKeyUG, address, id string) bool {
-	return r.pool.ConfirmAdmission(key, address, id)
+func (r *reservationExecutor) ConfirmAdmission(key crd.CacheKeyUG, address, id string, owner fscache.RouterOwner) bool {
+	return r.pool.ConfirmAdmission(key, address, id, owner)
 }
 
 // ReleaseAdmission returns only the matching pool slot.
@@ -426,7 +426,7 @@ func TestAdmissionWireContract(t *testing.T) {
 			key := crd.CacheKeyUGFromMeta(&fn.ObjectMeta)
 			srv := httptest.NewServer(e.GetHandler())
 			t.Cleanup(srv.Close)
-			c := client.MakeClient(logr.Discard(), srv.URL, nil)
+			c := client.MakeRouterClient(logr.Discard(), srv.URL, nil, "router-a", "owner")
 			var id, addr string
 			var err error
 			ctx := client.WithAdmission(t.Context(), &id)
@@ -444,6 +444,7 @@ func TestAdmissionWireContract(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, id)
 			require.Equal(t, "new", addr)
+			require.True(t, r.pool.ConfirmAdmission(key, addr, id, fscache.RouterOwner{Name: "router-a", UID: "owner"}))
 			_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
 			require.True(t, ferror.IsTooManyRequests(err))
 			release := func() {

@@ -351,8 +351,8 @@ func (fsc *FunctionServiceCache) BindAdmission(svc *FuncSvc, pending bool) strin
 }
 
 // ConfirmAdmission transfers a pending slot to its router.
-func (fsc *FunctionServiceCache) ConfirmAdmission(key crd.CacheKeyUG, address, id string) bool {
-	return fsc.connFunctionCache.ConfirmAdmission(key, address, id)
+func (fsc *FunctionServiceCache) ConfirmAdmission(key crd.CacheKeyUG, address, id string, owner RouterOwner) bool {
+	return fsc.connFunctionCache.ConfirmAdmission(key, address, id, owner)
 }
 
 // ReleaseAdmission returns only the matching pool slot.

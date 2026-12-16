@@ -21,6 +21,7 @@ import (
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	hmacauth "github.com/fission/fission/pkg/auth/hmac"
@@ -80,6 +81,8 @@ type (
 	client struct {
 		logger      logr.Logger
 		executorURL string
+		routerName  string
+		routerUID   types.UID
 		tappedByURL map[string]TapServiceRequest
 		tapMu       sync.Mutex // protects tappedByURL, nil when the worker is idle
 		httpClient  *http.Client
@@ -94,7 +97,9 @@ type (
 		FnMetadata     metav1.ObjectMeta
 		FnExecutorType fv1.ExecutorType
 		ServiceURL     string
-		AdmissionID    string `json:"AdmissionID,omitempty"`
+		AdmissionID    string    `json:"AdmissionID,omitempty"`
+		RouterName     string    `json:"RouterName,omitempty"`
+		RouterUID      types.UID `json:"RouterUID,omitempty"`
 	}
 
 	// EnsureCapacityRequest is the body of POST /v2/ensureCapacity (RFC-0002):
@@ -123,6 +128,12 @@ type (
 // storagesvcClient.HMACSecretFromEnv(); the same env var
 // (FISSION_INTERNAL_AUTH_SECRET) backs every internal channel.
 func MakeClient(logger logr.Logger, executorURL string, masterSecret []byte) ClientInterface {
+	return MakeRouterClient(logger, executorURL, masterSecret, "", "")
+}
+
+// MakeRouterClient identifies the router pod in confirmation requests.
+// Empty ownership fields preserve the legacy client behavior.
+func MakeRouterClient(logger logr.Logger, executorURL string, masterSecret []byte, routerName, routerUID string) ClientInterface {
 	var rt http.RoundTripper = otelhttp.NewTransport(httpx.PooledTransport(executorIdleConnsPerHost))
 	if len(masterSecret) > 0 {
 		rt = hmacauth.ServiceSigner(masterSecret, hmacauth.ServiceExecutor, rt, time.Now)
@@ -134,6 +145,8 @@ func MakeClient(logger logr.Logger, executorURL string, masterSecret []byte) Cli
 	c := &client{
 		logger:      logger.WithName("executor_client"),
 		executorURL: strings.TrimSuffix(executorURL, "/"),
+		routerName:  routerName,
+		routerUID:   types.UID(routerUID),
 		httpClient:  hc,
 	}
 	return c
@@ -279,6 +292,8 @@ func (c *client) acceptAddress(ctx context.Context, fn *fv1.Function, id *string
 	req := TapServiceRequest{
 		FnMetadata:     metav1.ObjectMeta{UID: fn.UID, Generation: fn.Generation},
 		FnExecutorType: fv1.ExecutorTypePoolmgr, ServiceURL: offer.Address, AdmissionID: offer.ID,
+		RouterName: c.routerName,
+		RouterUID:  c.routerUID,
 	}
 	if err := c.postAdmission(ctx, "confirmAdmission", req); err != nil {
 		// Confirmation may have succeeded even if the reply was lost.

@@ -80,6 +80,16 @@ spec:
               name: {{ include "fission.authenticationSecretName" . }}
               key: jwtSigningKey
         {{- end }}      
+        {{- if .Values.executor.reapRouterAdmissions }}
+        - name: FISSION_ROUTER_POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: FISSION_ROUTER_POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+        {{- end }}
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:

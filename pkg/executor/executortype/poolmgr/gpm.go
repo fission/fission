@@ -239,6 +239,23 @@ func (gpm *GenericPoolManager) Run(ctx context.Context, mgr *errgroup.Group) {
 	// starts), so there is no informer cache to wait for here.
 	go gpm.service()
 	gpm.poolPodC.InjectGpm(gpm)
+	if ns := os.Getenv("POD_NAMESPACE"); ns != "" && os.Getenv("REAP_ROUTER_ADMISSIONS") == "true" {
+		mgr.Go(func() error {
+			wait.UntilWithContext(ctx, func(ctx context.Context) {
+				gpm.fsCache.ReapRouterAdmissions(ctx, func(ctx context.Context, name string) (*apiv1.Pod, error) {
+					lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					var pod apiv1.Pod
+					err := gpm.kubernetesClient.CoreV1().RESTClient().Get().Namespace(ns).Resource("pods").Name(name).SubResource("status").Do(lookup).Into(&pod)
+					if err != nil && !k8serrors.IsNotFound(err) && ctx.Err() == nil {
+						gpm.logger.Error(err, "cannot check router admission owner", "pod", name)
+					}
+					return &pod, err
+				})
+			}, 30*time.Second)
+			return nil
+		})
+	}
 
 	mgr.Go(func() error {
 		err := gpm.WebsocketStartEventChecker(ctx, gpm.kubernetesClient)
@@ -420,8 +437,8 @@ func (gpm *GenericPoolManager) BindAdmission(svc *fscache.FuncSvc, pending bool)
 }
 
 // ConfirmAdmission transfers a pending slot to its router.
-func (gpm *GenericPoolManager) ConfirmAdmission(key crd.CacheKeyUG, address, id string) bool {
-	return gpm.fsCache.ConfirmAdmission(key, address, id)
+func (gpm *GenericPoolManager) ConfirmAdmission(key crd.CacheKeyUG, address, id string, owner fscache.RouterOwner) bool {
+	return gpm.fsCache.ConfirmAdmission(key, address, id, owner)
 }
 
 // ReleaseAdmission returns only the matching pool slot.

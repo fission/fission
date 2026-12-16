@@ -219,6 +219,10 @@ fetcher:
 ## executor is responsible for providing resources to your functions.
 ##
 executor:
+  ## Recover confirmed requests when the owning router Pod is observed
+  ## in a terminal phase with its router container terminated. Grants
+  ## get on pods/status in the release namespace.
+  reapRouterAdmissions: false
   ## replicas decides how many executor pods to deploy. Defaults to 1.
   ## The chart rejects multiple replicas unless leaderElection.enabled is true.
   ## The executor is active-passive, so only the elected leader performs the

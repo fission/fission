@@ -59,6 +59,10 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.name
+        {{- if .Values.executor.reapRouterAdmissions }}
+        - name: REAP_ROUTER_ADMISSIONS
+          value: "true"
+        {{- end }}
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:

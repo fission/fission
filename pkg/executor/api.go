@@ -38,7 +38,7 @@ import (
 
 type admissionPool interface {
 	BindAdmission(*fscache.FuncSvc, bool) string
-	ConfirmAdmission(crd.CacheKeyUG, string, string) bool
+	ConfirmAdmission(crd.CacheKeyUG, string, string, fscache.RouterOwner) bool
 	ReleaseAdmission(crd.CacheKeyUG, string, string)
 }
 
@@ -428,7 +428,7 @@ func (executor *Executor) confirmAdmission(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	pool, ok := executor.executorTypes[fv1.ExecutorTypePoolmgr].(admissionPool)
-	if !ok || !pool.ConfirmAdmission(crd.CacheKeyUGFromMeta(&req.FnMetadata), req.ServiceURL, req.AdmissionID) {
+	if !ok || !pool.ConfirmAdmission(crd.CacheKeyUGFromMeta(&req.FnMetadata), req.ServiceURL, req.AdmissionID, fscache.RouterOwner{Name: req.RouterName, UID: req.RouterUID}) {
 		http.Error(w, "pool admission expired", http.StatusConflict)
 		return
 	}

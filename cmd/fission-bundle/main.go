@@ -293,7 +293,8 @@ func bundleServices() []bundleService {
 			name:     "Fission-Router",
 			selected: func(a *CommandLineArgs) bool { return a.routerPort != 0 },
 			run: func(ctx context.Context, d bundleDeps) error {
-				executorClient := eclient.MakeClient(d.logger, d.resolver.ExecutorURL(), storagesvcClient.HMACSecretFromEnv())
+				executorClient := eclient.MakeRouterClient(d.logger, d.resolver.ExecutorURL(), storagesvcClient.HMACSecretFromEnv(),
+					os.Getenv("FISSION_ROUTER_POD_NAME"), os.Getenv("FISSION_ROUTER_POD_UID"))
 				return router.Start(ctx, d.clientGen, d.logger, d.mgr, router.Options{
 					Port: d.args.routerPort, InternalPort: d.args.routerInternalPort, Executor: executorClient,
 				})
