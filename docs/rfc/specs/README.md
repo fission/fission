@@ -64,6 +64,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
 | `coldowner.tla` | Function identity after pool specialization | Executor |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
+| `buildfiles.tla` | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
@@ -561,6 +562,20 @@ The parent drains a shared pipe and waits for the command before returning.
 The model excludes descendants that leave the process group, I/O errors and a blocked pod log sink.
 `TestBuildOutput` exercises the real pipes.
 `TestCancelBuildProcessGroup` checks that cancellation also closes the child's output.
+
+## Build files
+
+`buildfiles` checks the names used by the fetcher and builder for Package names up to 253 bytes.
+The manager keeps at most 63 bytes and appends a hyphen and a 36-byte UUID.
+`Fits` checks both the temporary file and the deployment name at the old and new length boundaries.
+`TestBuildAttemptAPI` exercises the API server with a 253-byte Package name.
+A second attempt can stage files before, during or after cleanup.
+`Preserved` checks that cleanup leaves those files in place.
+`Rejected` checks that invalid requests leave the first attempt intact.
+`Clean` checks that successful cleanup removes both source and temporary files.
+The model assumes distinct generated UUIDs and successful file operations.
+It permits a retry after either removal and makes no guarantee that a client will retry.
+`TestBuilder/CleanHandler` checks the HTTP query and `TestDeletePackageFiles` checks the filesystem operations.
 
 ## CLI package updates
 
@@ -1334,6 +1349,10 @@ are **expected to fail** — each documents why a guard exists:
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.
+- `buildfiles-length.cfg` retains the entire Package name and violates `Fits`.
+- `buildfiles-query.cfg` accepts ambiguous cleanup requests and violates `Rejected`.
+- `buildfiles-temp.cfg` leaves the fetcher's temporary file and violates `Clean`.
+- `buildfiles-reuse.cfg` reuses the source name on a second attempt and violates `Preserved`.
 - `buildpipe-serial.cfg` waits for stdout before reading stderr and violates `CanFinish`.
 - `buildpipe-line.cfg` abandons a long line and violates `Joined`.
 - `buildpipe-cancel.cfg` leaves the command running and violates `Stopped`.
