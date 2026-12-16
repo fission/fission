@@ -81,8 +81,7 @@ type (
 	client struct {
 		logger      logr.Logger
 		executorURL string
-		routerName  string
-		routerUID   types.UID
+		router      RouterIdentity
 		tappedByURL map[string]TapServiceRequest
 		tapMu       sync.Mutex // protects tappedByURL, nil when the worker is idle
 		httpClient  *http.Client
@@ -100,6 +99,7 @@ type (
 		AdmissionID    string    `json:"AdmissionID,omitempty"`
 		RouterName     string    `json:"RouterName,omitempty"`
 		RouterUID      types.UID `json:"RouterUID,omitempty"`
+		RouterProcess  string    `json:"RouterProcess,omitempty"`
 	}
 
 	// EnsureCapacityRequest is the body of POST /v2/ensureCapacity (RFC-0002):
@@ -128,12 +128,12 @@ type (
 // storagesvcClient.HMACSecretFromEnv(); the same env var
 // (FISSION_INTERNAL_AUTH_SECRET) backs every internal channel.
 func MakeClient(logger logr.Logger, executorURL string, masterSecret []byte) ClientInterface {
-	return MakeRouterClient(logger, executorURL, masterSecret, "", "")
+	return MakeRouterClient(logger, executorURL, masterSecret, RouterIdentity{})
 }
 
 // MakeRouterClient identifies the router pod in confirmation requests.
 // Empty ownership fields preserve the legacy client behavior.
-func MakeRouterClient(logger logr.Logger, executorURL string, masterSecret []byte, routerName, routerUID string) ClientInterface {
+func MakeRouterClient(logger logr.Logger, executorURL string, masterSecret []byte, router RouterIdentity) ClientInterface {
 	var rt http.RoundTripper = otelhttp.NewTransport(httpx.PooledTransport(executorIdleConnsPerHost))
 	if len(masterSecret) > 0 {
 		rt = hmacauth.ServiceSigner(masterSecret, hmacauth.ServiceExecutor, rt, time.Now)
@@ -145,8 +145,7 @@ func MakeRouterClient(logger logr.Logger, executorURL string, masterSecret []byt
 	c := &client{
 		logger:      logger.WithName("executor_client"),
 		executorURL: strings.TrimSuffix(executorURL, "/"),
-		routerName:  routerName,
-		routerUID:   types.UID(routerUID),
+		router:      router,
 		httpClient:  hc,
 	}
 	return c
@@ -292,8 +291,9 @@ func (c *client) acceptAddress(ctx context.Context, fn *fv1.Function, id *string
 	req := TapServiceRequest{
 		FnMetadata:     metav1.ObjectMeta{UID: fn.UID, Generation: fn.Generation},
 		FnExecutorType: fv1.ExecutorTypePoolmgr, ServiceURL: offer.Address, AdmissionID: offer.ID,
-		RouterName: c.routerName,
-		RouterUID:  c.routerUID,
+		RouterName:    c.router.Name,
+		RouterUID:     c.router.UID,
+		RouterProcess: c.router.Process,
 	}
 	if err := c.postAdmission(ctx, "confirmAdmission", req); err != nil {
 		// Confirmation may have succeeded even if the reply was lost.

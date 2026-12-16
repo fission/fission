@@ -81,6 +81,10 @@ spec:
               key: jwtSigningKey
         {{- end }}      
         {{- if .Values.executor.reapRouterAdmissions }}
+        {{- if and (eq (coalesce .Values.router.terminationMessagePath .Values.terminationMessagePath "/dev/termination-log") "/dev/termination-log") (eq (coalesce .Values.router.terminationMessagePolicy .Values.terminationMessagePolicy "File") "File") }}
+        - name: FISSION_ROUTER_PROCESS_MARKER
+          value: "true"
+        {{- end }}
         - name: FISSION_ROUTER_POD_NAME
           valueFrom:
             fieldRef:

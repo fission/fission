@@ -428,7 +428,7 @@ func (executor *Executor) confirmAdmission(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	pool, ok := executor.executorTypes[fv1.ExecutorTypePoolmgr].(admissionPool)
-	if !ok || !pool.ConfirmAdmission(crd.CacheKeyUGFromMeta(&req.FnMetadata), req.ServiceURL, req.AdmissionID, fscache.RouterOwner{Name: req.RouterName, UID: req.RouterUID}) {
+	if !ok || !pool.ConfirmAdmission(crd.CacheKeyUGFromMeta(&req.FnMetadata), req.ServiceURL, req.AdmissionID, fscache.RouterOwner{Name: req.RouterName, UID: req.RouterUID, Process: req.RouterProcess}) {
 		http.Error(w, "pool admission expired", http.StatusConflict)
 		return
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
 	cnwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -293,8 +294,16 @@ func bundleServices() []bundleService {
 			name:     "Fission-Router",
 			selected: func(a *CommandLineArgs) bool { return a.routerPort != 0 },
 			run: func(ctx context.Context, d bundleDeps) error {
-				executorClient := eclient.MakeRouterClient(d.logger, d.resolver.ExecutorURL(), storagesvcClient.HMACSecretFromEnv(),
-					os.Getenv("FISSION_ROUTER_POD_NAME"), os.Getenv("FISSION_ROUTER_POD_UID"))
+				owner := eclient.RouterIdentity{Name: os.Getenv("FISSION_ROUTER_POD_NAME"), UID: types.UID(os.Getenv("FISSION_ROUTER_POD_UID"))}
+				if owner.Name != "" && owner.UID != "" && os.Getenv("FISSION_ROUTER_PROCESS_MARKER") == "true" {
+					marker, err := eclient.RecordRouterProcess()
+					if err != nil {
+						d.logger.Error(err, "cannot record router process, using pod-only admission recovery")
+					} else {
+						owner.Process = marker
+					}
+				}
+				executorClient := eclient.MakeRouterClient(d.logger, d.resolver.ExecutorURL(), storagesvcClient.HMACSecretFromEnv(), owner)
 				return router.Start(ctx, d.clientGen, d.logger, d.mgr, router.Options{
 					Port: d.args.routerPort, InternalPort: d.args.routerInternalPort, Executor: executorClient,
 				})

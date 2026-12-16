@@ -221,7 +221,9 @@ fetcher:
 executor:
   ## Recover confirmed requests when the owning router Pod is observed
   ## in a terminal phase with its router container terminated. Grants
-  ## get on pods/status in the release namespace.
+  ## get on pods/status in the release namespace. With the default File
+  ## policy and /dev/termination-log, the router writes a process marker
+  ## so a container restart can also return the prior process's slots.
   reapRouterAdmissions: false
   ## replicas decides how many executor pods to deploy. Defaults to 1.
   ## The chart rejects multiple replicas unless leaderElection.enabled is true.

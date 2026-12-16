@@ -426,7 +426,7 @@ func TestAdmissionWireContract(t *testing.T) {
 			key := crd.CacheKeyUGFromMeta(&fn.ObjectMeta)
 			srv := httptest.NewServer(e.GetHandler())
 			t.Cleanup(srv.Close)
-			c := client.MakeRouterClient(logr.Discard(), srv.URL, nil, "router-a", "owner")
+			c := client.MakeRouterClient(logr.Discard(), srv.URL, nil, client.RouterIdentity{Name: "router-a", UID: "owner", Process: "fission-router:previous"})
 			var id, addr string
 			var err error
 			ctx := client.WithAdmission(t.Context(), &id)
@@ -444,7 +444,7 @@ func TestAdmissionWireContract(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, id)
 			require.Equal(t, "new", addr)
-			require.True(t, r.pool.ConfirmAdmission(key, addr, id, fscache.RouterOwner{Name: "router-a", UID: "owner"}))
+			require.True(t, r.pool.ConfirmAdmission(key, addr, id, fscache.RouterOwner{Name: "router-a", UID: "owner", Process: "fission-router:previous"}))
 			_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
 			require.True(t, ferror.IsTooManyRequests(err))
 			release := func() {
