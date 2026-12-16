@@ -120,6 +120,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
+| `routerretry.tla` | Router retry, stream drain and UnTap ownership | Router |
 | `addressdelivery.tla` | Local pool slot release and router handoff | Pool manager |
 | `leaderreserve.tla` | Reservation ownership and rejection during leadership changes | Pool manager |
 
@@ -961,6 +962,22 @@ Deletion must check the Function UID and preserve a replacement Service or a cha
 The model combines a new Service UID and an updated resource version into one replacement event.
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
+
+## Router retry accounting
+
+`routerretry` models two address lookups for a classic or streaming request.
+Each lookup can take a router slot or request an executor slot for a refreshed Function.
+A failed dial can abandon the first address before the retry delay.
+`ExactOwner` checks the release mode, lookup and Function generation.
+`NoLeak` compares issued releases and held slots with admissions.
+`NoLateLookup` checks that cancellation during backoff prevents another lookup.
+The model counts an asynchronous UnTap when the router issues it.
+It excludes network delivery, executor failover and repeated dials of the same admission.
+See `TestResolutionAccounting` and `TestCanceledResolutionBackoff`.
+
+- `routerretry-stream.cfg` drops the first streaming RPC slot and violates `NoLeak`.
+- `routerretry-stale.cfg` releases against the handler snapshot and violates `ExactOwner`.
+- `routerretry-cancel.cfg` schedules a retry after cancellation and violates `NoLateLookup`.
 
 ## Pool slot ownership during address delivery
 
