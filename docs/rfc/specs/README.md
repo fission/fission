@@ -79,6 +79,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `toolname.tla` | MCP tool name conflicts and owner withdrawal | RFC-0011 |
 | `triggerowner.tla` | HTTPTrigger replacement and stale reconciliation | RFC-0013 |
 | `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
+| `aliasdrift.tla` | Environment changes during alias resolution | RFC-0025 |
 | `aliasowner.tla` | Alias resolution across Function replacement | RFC-0025 |
 | `toolqueue.tla` | MCP Function and alias event ordering | RFC-0025 |
 | `toolalias.tla` | MCP tool withdrawal and alias fallback | RFC-0025 |
@@ -701,6 +702,16 @@ The model assumes successful cache reads and one settled change.
 It excludes overlapping reconciles, hash collisions, and request scheduling.
 `TestAliasHandlerRefresh` exercises both update paths.
 `TestAliasStickyStability` switches the live query parameter on a cluster with two keys that select different versions.
+
+## Alias resolution and environment changes
+
+`aliasdrift` checks both orders of an environment update and the first resolved target reaching the alias cache.
+A name pin permits the environment watch to enqueue immediately from the spec.
+A digest pin requires another reconciliation when the resolved name becomes visible.
+Once both events arrive and the queue drains, the alias must report the changed generation.
+The model separately checks that an outdated status patch cannot overwrite a concurrent target edit.
+It assumes a visible version snapshot, successful cache reads and delivery of both events.
+It excludes permanent watch failures and changes to multiple environments.
 
 ## Version ownership during alias resolution
 
@@ -1381,6 +1392,9 @@ are **expected to fail** — each documents why a guard exists:
 - `aliasrefresh-sticky.cfg` ignores the live generation and violates `StickyCurrent`.
 - `aliasrefresh-internal.cfg` ignores alias replacement on the internal listener and violates `SplitCurrent`.
 - `aliasrefresh-public.cfg` ignores alias replacement on the public listener and violates `PublicCurrent`.
+- `aliasdrift-name.cfg` ignores the named target until resolution reaches the cache and violates `NameMapped`.
+- `aliasdrift-target.cfg` drops a digest resolution event and violates `Converged`.
+- `aliasdrift-patch.cfg` accepts a stale status patch and violates `CurrentWrite`.
 - `aliasowner-name.cfg` accepts a stale name pin and violates `Owned`.
 - `aliasowner-digest.cfg` selects a higher sequence from the old Function and violates `Owned`.
 - `aliasowner-watch.cfg` misses the owner change and violates `Owned`.

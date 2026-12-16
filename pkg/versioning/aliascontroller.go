@@ -49,6 +49,16 @@ type AliasReconciler struct {
 	client client.Client
 }
 
+// A target change closes the gap when the Environment informer runs before
+// the alias informer observes resolution. Condition-only patches stay quiet.
+func aliasWatchPredicate() predicate.Predicate {
+	return predicate.Or(controller.GenerationOrUIDChanged(), predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		oldAlias, oldOK := e.ObjectOld.(*fv1.FunctionAlias)
+		newAlias, newOK := e.ObjectNew.(*fv1.FunctionAlias)
+		return oldOK && newOK && oldAlias.Status.ResolvedVersion != newAlias.Status.ResolvedVersion
+	}})
+}
+
 // RegisterAliasReconciler wires the RFC-0025 alias resolver onto mgr. Under
 // dynamic/cluster-wide tenancy (utils.CrdWatchClusterWide) all watches are
 // additionally scoped to live tenant namespaces via
@@ -62,21 +72,14 @@ func RegisterAliasReconciler(mgr ctrl.Manager, logger logr.Logger) error {
 		client: mgr.GetClient(),
 	}
 
-	// The UID and generation filter drops our own status-only writes (Status is
-	// a subresource; it never bumps Generation), so this reconciler's status
-	// patches never re-trigger themselves via the .For() watch.
-	aliasPredicates := []predicate.Predicate{controller.GenerationOrUIDChanged()}
+	aliasPredicates := []predicate.Predicate{aliasWatchPredicate()}
 	// A Function replacement can arrive as a single update. Ignore ordinary
 	// spec and status changes since they do not change snapshot ownership.
 	functionPredicates := []predicate.Predicate{predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 		return e.ObjectOld.GetUID() != e.ObjectNew.GetUID()
 	}}}
 	var versionPredicates []predicate.Predicate
-	// Environment is watched with GenerationChangedPredicate only (no status
-	// subresource splits Generation from spec writes here, unlike
-	// FunctionAlias): an env update is exactly what the EnvDrift condition
-	// exists to surface.
-	envPredicates := []predicate.Predicate{predicate.GenerationChangedPredicate{}}
+	envPredicates := []predicate.Predicate{controller.GenerationOrUIDChanged()}
 	if utils.CrdWatchClusterWide() {
 		mp := controller.MembershipPredicate(utils.DefaultNSResolver())
 		aliasPredicates = append(aliasPredicates, mp)
@@ -163,19 +166,9 @@ func (r *AliasReconciler) mapVersionToAliases(ctx context.Context, obj client.Ob
 	return reqs
 }
 
-// mapEnvToAliases enqueues every FunctionAlias, ACROSS ALL NAMESPACES, whose
-// currently-resolved target FunctionVersion's snapshot references the
-// Environment event — Environments are frequently referenced from a
-// different namespace than the Function/Alias/Version (Snapshot.Environment
-// carries its own Namespace field; see SnapshotEnvNamespace), so
-// this cannot be scoped to the event's own namespace the way
-// mapVersionToAliases is. There is no index from Environment identity to
-// alias, so this Lists every FunctionAlias cluster-wide and Gets each one's
-// resolved FunctionVersion to compare — alias counts are small (RFC-0025
-// design note), and this only runs on an Environment Generation change, not
-// on the hot path. Aliases that have never resolved are skipped: they have
-// no target version to compare against, matching applyEnvDrift's own
-// "not assessable" handling for that case.
+// Snapshot references can cross namespaces. A name pin identifies the
+// target even before the alias informer observes the first status patch.
+// A digest pin needs the resolved name and gets a second pass on resolution.
 func (r *AliasReconciler) mapEnvToAliases(ctx context.Context, obj client.Object) []reconcile.Request {
 	env, ok := obj.(*fv1.Environment)
 	if !ok {
@@ -192,12 +185,15 @@ func (r *AliasReconciler) mapEnvToAliases(ctx context.Context, obj client.Object
 	var reqs []reconcile.Request
 	for i := range aliases.Items {
 		a := &aliases.Items[i]
-		if a.Status.ResolvedVersion == "" {
+		target := a.Spec.Version
+		if target == "" {
+			target = a.Status.ResolvedVersion
+		}
+		if target == "" {
 			continue
 		}
-
 		v := &fv1.FunctionVersion{}
-		if err := r.client.Get(ctx, client.ObjectKey{Namespace: a.Namespace, Name: a.Status.ResolvedVersion}, v); err != nil {
+		if err := r.client.Get(ctx, client.ObjectKey{Namespace: a.Namespace, Name: target}, v); err != nil {
 			continue
 		}
 
@@ -375,10 +371,8 @@ func (r *AliasReconciler) resolve(ctx context.Context, alias *fv1.FunctionAlias,
 // write is skipped (nil returned, zero API calls) when nothing changed —
 // the idempotence guarantee a duplicate/unrelated-event reconcile relies on.
 //
-// Uses a status Patch computed from a pre-mutation DeepCopy (client.MergeFrom)
-// rather than Update, following the canaryconfigmgr reconciler pattern: the
-// merge patch carries no ResourceVersion precondition, so this write never
-// conflicts against the cache-read object.
+// A concurrent target edit must force a fresh resolution before writing
+// its conditions and switch history.
 func (r *AliasReconciler) writeStatus(ctx context.Context, alias *fv1.FunctionAlias, resolvedVersion string, resolvedOK bool, reason string) error {
 	original := alias.DeepCopy()
 	changed := false
@@ -434,7 +428,7 @@ func (r *AliasReconciler) writeStatus(ctx context.Context, alias *fv1.FunctionAl
 	if !changed {
 		return nil
 	}
-	return r.client.Status().Patch(ctx, alias, client.MergeFrom(original))
+	return r.client.Status().Patch(ctx, alias, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
 }
 
 // uncachedNamespaceErrSubstring is the message fragment controller-runtime's
