@@ -149,7 +149,7 @@ func TestScaleDeployment(t *testing.T) {
 	const ns, name = "default", "dep1"
 	replicas := int32(1)
 	dep := &appsv1.Deployment{
-		Namespace: ns, Name: name,
+		Namespace: ns, Name: name, UID: "original", ResourceVersion: "17",
 		Spec: appsv1.DeploymentSpec{Replicas: &replicas},
 	}
 	client := fake.NewClientset(dep)
@@ -173,6 +173,8 @@ func TestScaleDeployment(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, captured)
 	assert.Equal(t, int32(3), captured.Spec.Replicas)
+	assert.Equal(t, dep.ResourceVersion, captured.ResourceVersion)
+	assert.Equal(t, dep.UID, captured.UID)
 }
 
 func TestWaitForDeployment(t *testing.T) {
@@ -394,6 +396,96 @@ func TestRefreshRevisionCollision(t *testing.T) {
 			assert.Equal(t, first.Spec.Containers[0].Env, second.Spec.Containers[0].Env)
 			assert.NotEqual(t, first.Annotations, second.Annotations)
 			assert.Equal(t, second, refresh(tc.after))
+		})
+	}
+}
+
+func TestDeploymentWaitIdentity(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"replacement", "terminating", "gone"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			observed := &appsv1.Deployment{Namespace: "team", Name: "worker", UID: "original"}
+			current := observed.DeepCopy()
+			current.Status.AvailableReplicas = 1
+			switch change {
+			case "replacement":
+				current.UID = "replacement"
+			case "terminating":
+				now := metav1.Now()
+				current.DeletionTimestamp = &now
+				assert.False(t, DeploymentAvailable(current, 1))
+			case "gone":
+				current.Name = "unrelated"
+			}
+			got, err := WaitForDeployment(t.Context(), fake.NewClientset(current), loggerfactory.GetLogger(), observed, 1, 1)
+			assert.Nil(t, got)
+			assert.True(t, apierrors.IsConflict(err), "must prevent cleanup by name: %v", err)
+		})
+	}
+}
+
+func TestEnsureDeploymentMinScale(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		change       string
+		wantVersions []string
+		conflict     bool
+	}{
+		{"status", []string{"17", "18"}, false},
+		{"scaled higher", []string{"17"}, false},
+		{"replacement", []string{"17"}, true},
+		{"deleted", []string{"17"}, true},
+		{"terminating", []string{"17"}, true},
+		{"already large", nil, false},
+		{"default replicas", nil, false},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			t.Parallel()
+			observed := &appsv1.Deployment{Namespace: "team", Name: "worker", UID: "original", ResourceVersion: "17"}
+			observed.Spec.Replicas = new(int32(0))
+			live := observed.DeepCopy()
+			live.ResourceVersion = "18"
+			switch tc.change {
+			case "scaled higher":
+				live.Spec.Replicas = new(int32(7))
+			case "replacement":
+				live.UID = "new"
+			case "deleted":
+				live.Name = "other"
+			case "terminating":
+				now := metav1.Now()
+				live.DeletionTimestamp = &now
+			case "already large":
+				observed.Spec.Replicas = new(int32(7))
+			case "default replicas":
+				observed.Spec.Replicas = nil
+			}
+			client := fake.NewClientset(live)
+			var versions []string
+			client.PrependReactor("update", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				require.Equal(t, "scale", a.GetSubresource())
+				update, ok := a.(k8stesting.UpdateAction)
+				require.True(t, ok)
+				scale, ok := update.GetObject().(*autoscalingv1.Scale)
+				require.True(t, ok)
+				assert.Equal(t, observed.UID, scale.UID)
+				assert.Equal(t, int32(1), scale.Spec.Replicas)
+				versions = append(versions, scale.ResourceVersion)
+				if scale.ResourceVersion != live.ResourceVersion {
+					return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), observed.Name, errors.New("concurrent update"))
+				}
+				return true, scale, nil
+			})
+			synctest.Test(t, func(t *testing.T) {
+				err := EnsureDeploymentMinScale(t.Context(), client, loggerfactory.GetLogger(), observed, 1)
+				if tc.conflict {
+					require.True(t, apierrors.IsConflict(err), "got %v", err)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+			assert.Equal(t, tc.wantVersions, versions)
 		})
 	}
 }

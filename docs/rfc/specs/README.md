@@ -99,6 +99,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `pooladopt.tla` | Restart adoption, pool ownership and concurrent specialization | Pool manager |
 | `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
 | `deploymentcache.tla` | Address sharing and deletion of deployment cache entries | Newdeploy and container executors |
+| `scalestart.tla` | Cold starts and concurrent scaling | Container and newdeploy executors |
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
@@ -886,6 +887,15 @@ The model groups publication and failed dispatch into one settlement step.
 It excludes leader election itself and work already dispatched when leadership changes.
 Run `go test -race -run 'TestL[12]' ./pkg/executor ./pkg/executor/fscache` to check the HTTP and publication paths.
 
+## Deployment scale-up
+
+`scalestart` models a cold start that requests a minimum replica count and a function update that preserves the count.
+One concurrent status write, scale change, deletion or replacement can race the operation.
+A scale retry reads the same deployment again and stops when the count already meets the minimum.
+A lost or terminating deployment must leave the create path without triggering cleanup by name.
+The model treats a successful readiness observation as immediate and checks its identity.
+It does not model controller latency or repeated conflicts.
+
 ## Deployment scale-down
 
 `deploymentcache` models two generations that share one Service address.
@@ -1077,6 +1087,12 @@ are **expected to fail** — each documents why a guard exists:
 - `deploymentcache-reuse.cfg` evicts a replacement with the same key and violates `D2KeepReplacement`.
 - `deploymentcache-stale.cfg` trusts an old idle scan and violates `D3KeepTouched`.
 - `deploymentcache-hit.cfg` refreshes only one generation on a cache hit and violates `D3KeepTouched`.
+- `scalestart-scaleversion.cfg` scales from a stale deployment read and violates `PreserveScale`.
+- `scalestart-specversion.cfg` writes a stale replica count with a function update and violates `PreserveScale`.
+- `scalestart-checkminimum.cfg` ignores a higher replica count after a conflict and violates `PreserveScale`.
+- `scalestart-checkowner.cfg` retries against a replacement deployment and violates `Owned`.
+- `scalestart-checkready.cfg` accepts a replacement during the availability wait and violates `ReadyOwner`.
+- `scalestart-safeexit.cfg` allows cleanup by name after the deployment disappears and violates `NoCleanup`.
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.

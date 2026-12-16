@@ -44,6 +44,9 @@ func (deploy *NewDeploy) createOrGetDeployment(ctx context.Context, fn *fv1.Func
 
 	existingDepl, err := deploy.kubernetesClient.AppsV1().Deployments(deployNamespace).Get(ctx, deployName, metav1.GetOptions{})
 	if err == nil {
+		if existingDepl.DeletionTimestamp != nil {
+			return nil, util.DeploymentConflict(existingDepl)
+		}
 		// Try to adopt orphan deployment created by the old executor.
 		if existingDepl.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != deploy.instanceID {
 			existingDepl.Annotations = deployment.Annotations
@@ -69,12 +72,10 @@ func (deploy *NewDeploy) createOrGetDeployment(ctx context.Context, fn *fv1.Func
 		// scale-up and its status can still count the pod the idle reaper is
 		// tearing down. Gate the wait on the same predicate the cache path uses,
 		// so a stale status waits here instead of being re-cached and re-invalidated.
-		if *existingDepl.Spec.Replicas < minScale {
-			err = util.ScaleDeployment(ctx, deploy.kubernetesClient, deploy.logger, existingDepl.Namespace, existingDepl.Name, minScale)
-			if err != nil {
-				deploy.logger.Error(err, "error scaling up function deployment", "function", fn.Name)
-				return nil, err
-			}
+		err = util.EnsureDeploymentMinScale(ctx, deploy.kubernetesClient, deploy.logger, existingDepl, minScale)
+		if err != nil {
+			deploy.logger.Error(err, "error scaling up function deployment", "function", fn.Name)
+			return nil, err
 		}
 		if !util.DeploymentAvailable(existingDepl, minScale) {
 			existingDepl, err = util.WaitForDeployment(ctx, deploy.kubernetesClient, deploy.logger, existingDepl, minScale, specializationTimeout)

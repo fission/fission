@@ -27,10 +27,70 @@ import (
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
 
-// ScaleDeployment scales the named deployment to replicas via the scale
-// subresource. Shared by the newdeploy and container managers, which both
-// scale a per-function deployment up to MinScale on (re)specialization.
+// ScaleDeployment requests an exact count for the named deployment. A concurrent
+// change is returned to the caller as a conflict.
 func ScaleDeployment(ctx context.Context, kubeClient kubernetes.Interface, logger logr.Logger, ns, name string, replicas int32) error {
+	dep, err := kubeClient.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if dep.DeletionTimestamp != nil {
+		return DeploymentConflict(dep)
+	}
+	return updateScale(ctx, kubeClient, logger, dep, replicas)
+}
+
+// EnsureDeploymentMinScale raises a deployment to the specialization minimum.
+// Retry only a rejected write. The HPA may have already scaled above the
+// minimum by the time we read again.
+func EnsureDeploymentMinScale(ctx context.Context, kubeClient kubernetes.Interface, logger logr.Logger, observed *appsv1.Deployment, minimum int32) error {
+	retryWrite := false
+	return retry.OnError(retry.DefaultRetry, func(error) bool { return retryWrite }, func() error {
+		current := observed
+		if retryWrite {
+			retryWrite = false
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			fresh, err := readDeployment(ctx, kubeClient, observed)
+			if err != nil {
+				return err
+			}
+			current = fresh
+		}
+		if current.DeletionTimestamp != nil {
+			return DeploymentConflict(current)
+		}
+		if desiredReplicas(current) >= minimum {
+			return nil
+		}
+		err := updateScale(ctx, kubeClient, logger, current, minimum)
+		retryWrite = k8serrors.IsConflict(err)
+		return err
+	})
+}
+
+// DeploymentConflict prevents both executors from cleaning up a replacement by name.
+func DeploymentConflict(dep *appsv1.Deployment) error {
+	return k8serrors.NewConflict(appsv1.Resource("deployments"), dep.Name, errors.New("deployment disappeared, changed identity or is terminating"))
+}
+
+func readDeployment(ctx context.Context, kube kubernetes.Interface, observed *appsv1.Deployment) (*appsv1.Deployment, error) {
+	dep, err := kube.AppsV1().Deployments(observed.Namespace).Get(ctx, observed.Name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil, DeploymentConflict(observed)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if dep.UID != observed.UID || dep.DeletionTimestamp != nil {
+		return nil, DeploymentConflict(observed)
+	}
+	return dep, nil
+}
+
+func updateScale(ctx context.Context, kubeClient kubernetes.Interface, logger logr.Logger, dep *appsv1.Deployment, replicas int32) error {
+	ns, name := dep.Namespace, dep.Name
 	otelUtils.SpanTrackEvent(ctx, "scaleDeployment", otelUtils.MapToAttributes(map[string]string{
 		"deployment-name":      name,
 		"deployment-namespace": ns,
@@ -43,13 +103,18 @@ func ScaleDeployment(ctx context.Context, kubeClient kubernetes.Interface, logge
 		"replicas", replicas)
 	_, err := kubeClient.AppsV1().Deployments(ns).UpdateScale(ctx, name, &autoscalingv1.Scale{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
+			Name:            name,
+			Namespace:       ns,
+			UID:             dep.UID,
+			ResourceVersion: dep.ResourceVersion,
 		},
 		Spec: autoscalingv1.ScaleSpec{
 			Replicas: replicas,
 		},
 	}, metav1.UpdateOptions{})
+	if k8serrors.IsNotFound(err) {
+		return DeploymentConflict(dep)
+	}
 	return err
 }
 
@@ -84,6 +149,13 @@ var ErrDeploymentNotAvailable = errors.New("deployment did not become available"
 // tears down the half-created objects.
 var ErrDeploymentWaitTimeout = errors.New("wait on an existing deployment timed out")
 
+func desiredReplicas(dep *appsv1.Deployment) int32 {
+	if dep.Spec.Replicas == nil {
+		return 1
+	}
+	return *dep.Spec.Replicas
+}
+
 // DeploymentAvailable reports whether depl has at least replicas available,
 // as observed by the deployment controller for the spec currently stored.
 //
@@ -101,11 +173,7 @@ var ErrDeploymentWaitTimeout = errors.New("wait on an existing deployment timed 
 // the pod that is going away, which would keep a cached function service
 // looking valid.
 func DeploymentAvailable(depl *appsv1.Deployment, replicas int32) bool {
-	specReplicas := int32(1)
-	if depl.Spec.Replicas != nil {
-		specReplicas = *depl.Spec.Replicas
-	}
-	return specReplicas >= replicas &&
+	return depl.DeletionTimestamp == nil && desiredReplicas(depl) >= replicas &&
 		depl.Status.ObservedGeneration >= depl.Generation &&
 		depl.Status.AvailableReplicas >= replicas
 }
@@ -136,7 +204,7 @@ func WaitForDeployment(ctx context.Context, kubeClient kubernetes.Interface, log
 	defer timer.Stop()
 
 	for {
-		latestDepl, err = kubeClient.AppsV1().Deployments(depl.ObjectMeta.Namespace).Get(ctx, depl.Name, metav1.GetOptions{})
+		latestDepl, err = readDeployment(ctx, kubeClient, depl)
 		if err != nil {
 			return nil, err
 		}

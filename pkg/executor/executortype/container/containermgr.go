@@ -658,6 +658,10 @@ func (caaf *Container) updateFuncDeployment(ctx context.Context, fn *fv1.Functio
 		return nil
 	}
 
+	// The desired replica count came from this deployment read. Reject a
+	// concurrent scale or replacement so the next reconcile reads it again.
+	newDeployment.ResourceVersion = existingDepl.ResourceVersion
+	newDeployment.UID = existingDepl.UID
 	err = caaf.updateDeployment(ctx, newDeployment, ns)
 	if err != nil {
 		caaf.updateStatus(fn, err, "failed to update deployment while updating function")

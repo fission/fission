@@ -5,14 +5,18 @@
 package container
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/fscache"
@@ -166,4 +170,51 @@ func TestRefreshRuntimeConfig(t *testing.T) {
 	got, err := mgr.kubernetesClient.AppsV1().Deployments(dep.Namespace).Get(ctx, dep.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, "31", got.Spec.Template.Spec.Containers[0].Env[0].Value)
+}
+
+func TestContainerUpdateScaleConflict(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	mgr := newSpecTestContainer(t)
+	fn := newTestContainerFunction()
+	fn.UID = "00000000-0000-0000-0000-000000000006"
+	fn.ResourceVersion = "41"
+	name := seedFnWithDeployment(t, mgr, fn)
+	kube, ok := mgr.kubernetesClient.(*fake.Clientset)
+	require.True(t, ok)
+	deps := kube.AppsV1().Deployments(fn.Namespace)
+	original, err := deps.Get(ctx, name, metav1.GetOptions{})
+	require.NoError(t, err)
+	original.UID = "worker"
+	original.ResourceVersion = "17"
+	_, err = deps.Update(ctx, original, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	fn.ResourceVersion = "42"
+	scaled := false
+	kube.PrependReactor("update", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		update, ok := a.(k8stesting.UpdateAction)
+		require.True(t, ok)
+		d, ok := update.GetObject().(*appsv1.Deployment)
+		require.True(t, ok)
+		assert.Equal(t, original.UID, d.UID)
+		if !scaled {
+			scaled = true
+			live := original.DeepCopy()
+			live.ResourceVersion = "18"
+			live.Spec.Replicas = new(int32(7))
+			require.NoError(t, kube.Tracker().Update(a.GetResource(), live, fn.Namespace))
+			if d.ResourceVersion == original.ResourceVersion {
+				return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), name, errors.New("scaled"))
+			}
+		}
+		return false, nil, nil
+	})
+	err = mgr.reconcileDeploymentSpec(ctx, fn)
+	assert.True(t, apierrors.IsConflict(err), "stale replica count must not be written: %v", err)
+	require.NoError(t, mgr.reconcileDeploymentSpec(ctx, fn))
+	got, err := deps.Get(ctx, name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "42", got.Annotations[fv1.FUNCTION_RESOURCE_VERSION])
+	require.NotNil(t, got.Spec.Replicas)
+	assert.Equal(t, int32(7), *got.Spec.Replicas)
 }
