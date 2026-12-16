@@ -7,6 +7,12 @@ metadata:
   name: {{ .Release.Name }}-executor-election
   namespace: {{ .Release.Namespace }}
 rules:
+  {{- if gt (int .Values.executor.replicas) 1 }}
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    resourceNames: ["executor-leader-ipv4", "executor-leader-ipv6"]
+    verbs: ["get", "update"]
+  {{- end }}
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["create"]

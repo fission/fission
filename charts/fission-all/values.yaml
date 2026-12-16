@@ -222,8 +222,7 @@ executor:
   ## replicas decides how many executor pods to deploy. Defaults to 1.
   ## The chart rejects multiple replicas unless leaderElection.enabled is true.
   ## The executor is active-passive, so only the elected leader performs the
-  ## mutating controller/reaper work; the standbys keep warm caches and take
-  ## over on failure (faster failover + zero-downtime rolling upgrades).
+  ## mutating controller and reaper work. Standbys can take over on failure.
   ##
   replicas: 1
   ## Allow more time for the health check on CPU-constrained nodes.
@@ -258,11 +257,12 @@ executor:
   ## keeps serving throughout — neither poolmgr nor newdeploy needs a live
   ## executor; only cold starts wait for the new one.
   ##
-  ## This default also composes with HA (replicas > 1 + leaderElection):
-  ## pods roll one at a time and a dying leader releases its lease to a
-  ## standby. Never set maxUnavailable: 0 with leaderElection — /readyz
-  ## answers 503 on non-leaders, so a surged pod can never become Ready
-  ## while the old one holds the lease, and the rollout deadlocks.
+  ## With multiple replicas, /replica-readyz lets a standby join the
+  ## Deployment once it observes another Lease holder. Only a synced
+  ## leader publishes an address in the executor Service EndpointSlices.
+  ## /readyz continues to report whether this replica can serve RPCs.
+  ## A handoff can briefly leave the Service without a ready endpoint.
+  ## With one replica and election enabled, keep maxUnavailable at 1.
   ##
   strategy:
     type: RollingUpdate

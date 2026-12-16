@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
@@ -97,6 +99,9 @@ func TestExecutorLeaderElection(t *testing.T) {
 		t.Parallel()
 		docs := render(t)
 		assert.Equal(t, "false", containerEnv(t, deployment(t, docs, "executor"))["LEADER_ELECTION_ENABLED"])
+		assert.Nil(t, docs.find("EndpointSlice", "executor-leader-ipv4"))
+		assert.Equal(t, "/readyz", deployment(t, docs, "executor").Spec.Template.Spec.Containers[0].ReadinessProbe.HTTPGet.Path)
+		assert.Equal(t, map[string]string{"svc": "executor"}, findAs[corev1.Service](t, docs, "Service", "executor").Spec.Selector)
 		assert.Nil(t, docs.find("Role", "fission-executor-election"))
 		assert.Nil(t, docs.find("RoleBinding", "fission-executor-election"))
 	})
@@ -111,6 +116,19 @@ func TestExecutorLeaderElection(t *testing.T) {
 		dep := deployment(t, docs, "executor")
 		require.Equal(t, int32(2), *dep.Spec.Replicas)
 		require.Equal(t, "true", containerEnv(t, dep)["LEADER_ELECTION_ENABLED"])
+		assert.Equal(t, "/replica-readyz", dep.Spec.Template.Spec.Containers[0].ReadinessProbe.HTTPGet.Path)
+		svc := findAs[corev1.Service](t, docs, "Service", "executor")
+		require.NotEmpty(t, svc.Spec.Selector["fission.io/executor-routing"])
+		assert.NotContains(t, dep.Spec.Template.Labels, "fission.io/executor-routing")
+		for suffix, family := range map[string]discoveryv1.AddressType{"ipv4": discoveryv1.AddressTypeIPv4, "ipv6": discoveryv1.AddressTypeIPv6} {
+			slice := findAs[discoveryv1.EndpointSlice](t, docs, "EndpointSlice", "executor-leader-"+suffix)
+			assert.Equal(t, family, slice.AddressType)
+			assert.Equal(t, svc.Name, slice.Labels[discoveryv1.LabelServiceName])
+			assert.Equal(t, "executor.fission.io", slice.Labels[discoveryv1.LabelManagedBy])
+			require.Len(t, slice.Ports, 1)
+			assert.Equal(t, svc.Spec.Ports[0].TargetPort.IntVal, *slice.Ports[0].Port)
+			assert.Empty(t, slice.Endpoints)
+		}
 		role := findAs[rbacv1.Role](t, docs, "Role", "fission-executor-election")
 		require.Equal(t, "fission", role.Namespace)
 		binding := findAs[rbacv1.RoleBinding](t, docs, "RoleBinding", role.Name)
@@ -118,6 +136,7 @@ func TestExecutorLeaderElection(t *testing.T) {
 		assert.Equal(t, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: role.Name}, binding.RoleRef)
 		assert.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: dep.Spec.Template.Spec.ServiceAccountName, Namespace: role.Namespace}}, binding.Subjects)
 		assert.ElementsMatch(t, []rbacv1.PolicyRule{
+			{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, ResourceNames: []string{"executor-leader-ipv4", "executor-leader-ipv6"}, Verbs: []string{"get", "update"}},
 			{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"create"}},
 			{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, ResourceNames: []string{"fission-executor"}, Verbs: []string{"get", "update"}},
 			{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create", "patch"}},
