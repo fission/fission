@@ -11,7 +11,6 @@ import (
 	"os"
 	"reflect"
 	"strconv"
-	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -157,7 +156,7 @@ func (caaf *Container) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 // RFC-0025 versioned projection pinning an older Generation of a UID whose
 // live entry is also cached, and a UID-only lookup would return whichever
 // generation's fsvc was cached last — silently serving the wrong version's
-// container (IsValid only checks the backing objects exist).
+// container (IsValid checks the backing objects, not the function generation).
 func (caaf *Container) GetFuncSvcFromCache(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
 	otelUtils.SpanTrackEvent(ctx, "GetFuncSvcFromCache", otelUtils.GetAttributesForFunction(fn)...)
 	return caaf.fsCache.GetByFunction(&fn.ObjectMeta)
@@ -177,43 +176,11 @@ func (caaf *Container) TapService(ctx context.Context, svcHost string) error {
 	return nil
 }
 
-// IsValid does a get on the service address to ensure it's a valid service, then
-// scale deployment to 1 replica if there are no available replicas for function.
-// Return true if no error occurs, return false otherwise.
+// IsValid checks that the cached service and deployment still serve this entry.
 func (caaf *Container) IsValid(ctx context.Context, fsvc *fscache.FuncSvc) bool {
 	logger := otelUtils.LoggerWithTraceID(ctx, caaf.logger)
 	otelUtils.SpanTrackEvent(ctx, "IsValid", fscache.GetAttributesForFuncSvc(fsvc)...)
-	if len(strings.Split(fsvc.Address, ".")) == 0 {
-		logger.Info("address not found in function service")
-		return false
-	}
-	if len(fsvc.KubernetesObjects) == 0 {
-		logger.Info("no kubernetes object related to function", "function", fsvc.Function.Name)
-		return false
-	}
-	for _, obj := range fsvc.KubernetesObjects {
-		objKey := client.ObjectKey{Namespace: obj.Namespace, Name: obj.Name}
-		if strings.ToLower(obj.Kind) == "service" {
-			if err := caaf.crClient.Get(ctx, objKey, &apiv1.Service{}); err != nil {
-				if !k8sErrs.IsNotFound(err) {
-					logger.Error(err, "error validating function service", "function", fsvc.Function.Name)
-				}
-				return false
-			}
-		} else if strings.ToLower(obj.Kind) == "deployment" {
-			currentDeploy := &appsv1.Deployment{}
-			if err := caaf.crClient.Get(ctx, objKey, currentDeploy); err != nil {
-				if !k8sErrs.IsNotFound(err) {
-					logger.Error(err, "error validating function deployment", "function", fsvc.Function.Name)
-				}
-				return false
-			}
-			if !executorUtils.DeploymentAvailable(currentDeploy, 1) {
-				return false
-			}
-		}
-	}
-	return true
+	return fsvc.HasReadyDeployment(ctx, caaf.crClient, logger)
 }
 
 // RefreshFuncPods rolls the deployment when a referenced object changes.

@@ -99,6 +99,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `pooladopt.tla` | Restart adoption, pool ownership and concurrent specialization | Pool manager |
 | `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
 | `deploymentcache.tla` | Address sharing and deletion of deployment cache entries | Newdeploy and container executors |
+| `deployhit.tla` | Cached Service and Deployment identity | Container and newdeploy executors |
 | `scalestart.tla` | Cold starts and concurrent scaling | Container and newdeploy executors |
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
@@ -887,6 +888,14 @@ The model groups publication and failed dispatch into one settlement step.
 It excludes leader election itself and work already dispatched when leadership changes.
 Run `go test -race -run 'TestL[12]' ./pkg/executor ./pkg/executor/fscache` to check the HTTP and publication paths.
 
+## Deployment cache hits
+
+`deployhit` checks a cached address with Service and Deployment references.
+A hit needs both original objects, an address and an available deployment.
+Each object must still have its recorded UID and be free of a deletion timestamp when read.
+The model checks the two observations separately.
+A later change can still invalidate the address.
+
 ## Deployment scale-up
 
 `scalestart` models a cold start that requests a minimum replica count and a function update that preserves the count.
@@ -1087,6 +1096,10 @@ are **expected to fail** — each documents why a guard exists:
 - `deploymentcache-reuse.cfg` evicts a replacement with the same key and violates `D2KeepReplacement`.
 - `deploymentcache-stale.cfg` trusts an old idle scan and violates `D3KeepTouched`.
 - `deploymentcache-hit.cfg` refreshes only one generation on a cache hit and violates `D3KeepTouched`.
+- `deployhit-checkaddress.cfg` returns a hit with no address and violates `Address`.
+- `deployhit-requirepair.cfg` accepts an incomplete pair of object references and violates `Complete`.
+- `deployhit-matchuid.cfg` accepts a replacement with the same name and violates `Identity`.
+- `deployhit-checkdeletion.cfg` accepts an object pending deletion and violates `Active`.
 - `scalestart-scaleversion.cfg` scales from a stale deployment read and violates `PreserveScale`.
 - `scalestart-specversion.cfg` writes a stale replica count with a function update and violates `PreserveScale`.
 - `scalestart-checkminimum.cfg` ignores a higher replica count after a conflict and violates `PreserveScale`.
