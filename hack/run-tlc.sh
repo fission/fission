@@ -231,6 +231,7 @@ for pair in \
   "asyncpin-miss:Pinned" \
   "asyncpin-error:Pinned" \
   "asyncpin-marker:SingleCall" \
+  "asyncpin-redirect:SingleCall" \
   "archivelist-skipmissingentry:KeepStable" \
   "archivelist-preserverooterror:SurfaceFailure" \
   "archivelist-reportfailure:ValidResponse" \

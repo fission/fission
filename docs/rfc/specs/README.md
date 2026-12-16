@@ -451,6 +451,9 @@ The model excludes alias retention and assumes a stable Function UID.
 
 `asyncpin` models one queued call to v1 after the live function moves to v2.
 A router can miss the v1 route while v1 still exists.
+A redirect from v1 ends the current HTTP attempt.
+The dispatcher can schedule a new attempt under the retry policy.
+See `TestHTTPDelivererReturnsRedirectToDispatcher`.
 Only a marked route miss and a direct API read that confirms deletion permit a call to v2.
 A live version or a failed read keeps the pin for retry.
 The model checks one retry after recovery and assumes version names are stable.
@@ -1680,6 +1683,7 @@ are **expected to fail** — each documents why a guard exists:
 - `poolreplay-blind.cfg` refreshes on every repeat observation and violates `ReplaySafe`.
 - `asyncpin-miss.cfg` treats a route miss as deletion and violates `Pinned`.
 - `asyncpin-error.cfg` falls back after a failed read and violates `Pinned`.
+- `asyncpin-redirect.cfg` follows a redirect within one attempt and violates `SingleCall`.
 - `asyncpin-marker.cfg` retries a function-generated 404 on v2 and violates `SingleCall`.
 - `archivelist-skipmissingentry.cfg` aborts the listing on a concurrent delete and violates `KeepStable`.
 - `archivelist-preserverooterror.cfg` treats a missing storage directory as empty and violates `SurfaceFailure`.

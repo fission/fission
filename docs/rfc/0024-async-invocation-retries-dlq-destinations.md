@@ -77,6 +77,8 @@ Webhook validation: destination exclusivity, backoff bounds, a destination-chain
 - Delivery: POST to the router internal listener at `utils.UrlForFunction(...)` with the `ServiceRouterInternal` HMAC signature — byte-identical to how timer/mqtrigger publish, so executor admission, EndpointSlice resolution, and the poolmgr accounting split all apply unchanged.
   Replayed headers carry `X-Fission-Invocation-Id`, `-Attempt`, `-Depth`.
 - Settle: 2xx → `Ack`, then fire `OnSuccess`; 4xx (except 408/429) → **no retry** (permanent), `Kill(reason=http_4xx)` + `OnFailure`; 5xx/timeout/dial error → `Nack(retryAfter=backoff(attempt))` until `MaxAttempts` or `MaxAge`, then `Kill` + `OnFailure`.
+  The dispatcher receives function redirects directly and applies its retry policy to 3xx responses.
+  It does not follow the Location header.
   The lease duration exceeds the function timeout so a slow-but-alive delivery is not double-sent.
 - Destination envelope (Lambda-shaped):
 

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -377,3 +378,37 @@ func TestVersionMissRequiresDeletion(t *testing.T) {
 }
 
 func versionDeleted(context.Context, string, string) (bool, error) { return true, nil }
+
+func TestHTTPDelivererReturnsRedirectToDispatcher(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{
+		http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect,
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) > 1 {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Location", "/next")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "original response")
+			}))
+			defer srv.Close()
+			d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
+			env := Envelope{
+				Namespace: "ns", Function: "fn", FunctionVersion: "fn-v1",
+				Body: []byte("event"), OnFailure: &Destination{FunctionName: "failed"},
+			}
+			res := d.Deliver(t.Context(), env, "id", 1)
+			require.NoError(t, res.Err)
+			assert.Equal(t, int32(1), requests.Load())
+			assert.Equal(t, status, res.StatusCode)
+			assert.Equal(t, "original response", string(res.Body))
+			assert.Equal(t, actionRetry, classify(res))
+		})
+	}
+}
