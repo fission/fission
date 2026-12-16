@@ -1418,8 +1418,10 @@ func TestProvisionerScheduleStopProvisionerDeleteFunctionWhileArming(t *testing.
 			}
 			return false, nil, nil
 		})
+		p.armTransition(fn)
+		synctest.Sleep(9 * time.Hour)
 		synctest.Wait()
-		time.Sleep(9 * time.Hour)
+		assert.True(t, react.Load(), "timer must enter the read before deletion")
 		gvr := schema.GroupVersionResource{
 			Group:    "fission.io",
 			Version:  "v1",

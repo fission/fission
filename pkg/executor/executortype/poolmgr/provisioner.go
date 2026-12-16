@@ -115,6 +115,58 @@ type Provisioner struct {
 	reconcileLocks sync.Map // map[types.UID]*sync.Mutex
 
 	timers sync.Map // map[types.UID]*fnSchedule
+
+	workMu   sync.Mutex
+	work     sync.WaitGroup
+	lifetime context.Context
+	cancel   context.CancelFunc
+}
+
+// Timers can be armed by a function reconcile before Run starts. Give them
+// the lifetime of this provisioner, independent of individual reconcile calls.
+// The mutex orders the final Add before shutdown waits for outstanding work.
+func (p *Provisioner) beginWork() bool {
+	p.workMu.Lock()
+	defer p.workMu.Unlock()
+	if p.lifetime.Err() != nil {
+		return false
+	}
+	p.work.Add(1)
+	return true
+}
+
+func (p *Provisioner) stopWork() {
+	p.workMu.Lock()
+	p.cancel()
+	p.workMu.Unlock()
+}
+
+func (p *Provisioner) shutdown() {
+	p.stopWork()
+	p.timers.Range(func(key, value any) bool {
+		p.stopSchedule(key.(types.UID))
+		return true
+	})
+	p.work.Wait()
+}
+
+func (p *Provisioner) stopSchedule(uid types.UID) {
+	value, ok := p.timers.LoadAndDelete(uid)
+	if !ok {
+		return
+	}
+	sched := value.(*fnSchedule)
+	sched.mu.Lock()
+	defer sched.mu.Unlock()
+	sched.stopTimer()
+}
+
+func (s *fnSchedule) stopTimer() {
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.revision++
 }
 
 // lockFor returns the per-function reconcile lock for fnUID, creating it on
@@ -138,13 +190,22 @@ func (p *Provisioner) scheduleFor(fn *fv1.Function) *fnSchedule {
 }
 
 func (p *Provisioner) armTransition(fn *fv1.Function) {
-	if fn.Spec.ProvisionedConcurrency == nil {
+	if fn.Spec.ProvisionedConcurrency == nil || len(fn.Spec.ProvisionedConcurrency.Windows) == 0 {
+		p.stopSchedule(fn.UID)
 		return
 	}
 	sched := p.scheduleFor(fn)
 	sched.mu.Lock()
 	var next time.Time
 	defer sched.mu.Unlock()
+	if p.lifetime.Err() != nil {
+		p.timers.CompareAndDelete(fn.UID, sched)
+		sched.stopTimer()
+		return
+	}
+	if current, _ := p.timers.Load(fn.UID); current != sched {
+		return
+	}
 	now := time.Now()
 	needsRebuild := (sched.generation != fn.Generation) || (len(sched.windows) == 0)
 	if !needsRebuild {
@@ -181,6 +242,7 @@ func (p *Provisioner) armTransition(fn *fv1.Function) {
 		}
 	}
 	if next.IsZero() || !next.After(now) {
+		sched.stopTimer()
 		return
 	}
 	// Floor the delay: a window whose cron fires about as often as its duration
@@ -190,26 +252,41 @@ func (p *Provisioner) armTransition(fn *fv1.Function) {
 	// maxConcurrentReconciles semaphore.
 	const minTransitionDelay = 10 * time.Second
 	delay := max(time.Until(next), minTransitionDelay)
-	if sched.timer == nil {
-		name, namespace, uid := fn.Name, fn.Namespace, fn.UID
-		sched.timer = time.AfterFunc(delay, func() {
-			ctx := context.Background()
-			latest, err := p.fissionClient.CoreV1().Functions(namespace).Get(ctx, name, metav1.GetOptions{})
-			if err != nil {
+	// Reset cannot retract a callback that has already started. Each arm
+	// has a distinct revision so a delayed read cannot revive an old plan.
+	sched.stopTimer()
+	revision := sched.revision
+	name, namespace, uid := fn.Name, fn.Namespace, fn.UID
+	lock := p.lockFor(uid)
+	sched.timer = time.AfterFunc(delay, func() {
+		if !p.beginWork() {
+			return
+		}
+		defer p.work.Done()
+		ctx := p.lifetime
+		latest, err := p.fissionClient.CoreV1().Functions(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			if ctx.Err() == nil && !apierrors.IsNotFound(err) {
 				p.logger.Error(err, "error fetching latest function", "function", name, "namespace", namespace)
-				return
 			}
-			executorType := latest.GetExecutorType()
-			if latest.DeletionTimestamp != nil || latest.UID != uid || latest.Spec.ProvisionedConcurrency == nil || executorType != fv1.ExecutorTypePoolmgr {
-				p.logger.Info("provisioned concurrency no longer applies to this function", "function", name, "namespace", namespace, "executorType", executorType)
-				return
-			}
-			p.reconcileFunction(ctx, latest)
-			metrics.RecordProvisionedWindowTransition(ctx, name, namespace)
-		})
-	} else {
-		sched.timer.Reset(delay)
-	}
+			return
+		}
+		if latest.DeletionTimestamp != nil || latest.UID != uid || latest.Spec.ProvisionedConcurrency == nil || latest.GetExecutorType() != fv1.ExecutorTypePoolmgr {
+			return
+		}
+
+		lock.Lock()
+		defer lock.Unlock()
+		sched.mu.Lock()
+		current, _ := p.timers.Load(uid)
+		valid := current == sched && sched.revision == revision
+		sched.mu.Unlock()
+		if !valid || ctx.Err() != nil {
+			return
+		}
+		p.reconcileFunctionLocked(ctx, latest)
+		metrics.RecordProvisionedWindowTransition(ctx, name, namespace)
+	})
 }
 
 // ProvisionerConfigFromEnv builds ProvisionerConfig from
@@ -258,7 +335,9 @@ func NewProvisioner(
 		logger.Info("EXECUTOR_PROVISIONED_MAX_INFLIGHT_PER_FUNCTION is non-positive; tryAcquire will reject every eager specialization",
 			"maxInflightPerFunction", config.MaxInflightPerFunction)
 	}
+	lifetime, cancel := context.WithCancel(context.Background())
 	return &Provisioner{
+		lifetime: lifetime, cancel: cancel,
 		logger:           logger,
 		gpm:              gpm,
 		fissionClient:    fissionClient,
@@ -274,6 +353,14 @@ func NewProvisioner(
 // Run starts the provisioner's reconcile loop. A non-positive
 // ReconcileInterval is clamped to 30s to avoid time.NewTicker panic.
 func (p *Provisioner) Run(ctx context.Context) {
+	// A timer may hold a function lock needed by reconcileAll. Cancel
+	// its API requests immediately, even when the ticker is still blocked.
+	stop := context.AfterFunc(ctx, p.stopWork)
+	defer stop()
+	defer p.shutdown()
+	if ctx.Err() != nil {
+		return
+	}
 	interval := p.config.ReconcileInterval
 	if interval <= 0 {
 		interval = 30 * time.Second
@@ -350,6 +437,9 @@ func (p *Provisioner) reconcileFunction(ctx context.Context, fn *fv1.Function) {
 // reconcileFunctionLocked is the body of reconcileFunction. The caller
 // MUST hold the per-function reconcile lock (lockFor(fn.UID)).
 func (p *Provisioner) reconcileFunctionLocked(ctx context.Context, fn *fv1.Function) {
+	if ctx.Err() != nil || p.lifetime.Err() != nil {
+		return
+	}
 	target := p.effectiveTarget(fn)
 	p.armTransition(fn)
 	if target == 0 {
@@ -513,12 +603,21 @@ func (ticket *warmupTicket) release() {
 
 func (p *Provisioner) fireEagerSpecializations(ctx context.Context, fn *fv1.Function, delta int) {
 	for range delta {
+		if ctx.Err() != nil || !p.beginWork() {
+			break
+		}
 		ticket := p.tryAcquire(fn.UID)
 		if ticket == nil {
+			p.work.Done()
 			break
 		}
 		go func() {
-			if err := p.eagerSpecialize(ctx, fn, ticket); err != nil {
+			defer p.work.Done()
+			workerCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(p.lifetime, cancel)
+			defer stop()
+			if err := p.eagerSpecialize(workerCtx, fn, ticket); err != nil && workerCtx.Err() == nil {
 				p.logger.Error(err, "eager specialization failed", "namespace", fn.Namespace, "function", fn.Name)
 			}
 		}()
@@ -527,6 +626,9 @@ func (p *Provisioner) fireEagerSpecializations(ctx context.Context, fn *fv1.Func
 
 func (p *Provisioner) eagerSpecialize(ctx context.Context, fn *fv1.Function, ticket *warmupTicket) error {
 	defer ticket.release()
+	if ctx.Err() != nil || p.lifetime.Err() != nil {
+		return nil
+	}
 	funSvc, err := p.gpm.GetFuncSvc(ctx, fn)
 	if err != nil {
 		metrics.RecordEagerSpecialization(ctx, fn.Name, fn.Namespace, "error")
@@ -544,7 +646,7 @@ func (p *Provisioner) eagerSpecialize(ctx context.Context, fn *fv1.Function, tic
 	ticket.lock.Lock()
 	defer ticket.lock.Unlock()
 	current, _ := p.inflight.Load(fn.UID)
-	if current != ticket.state || ticket.epoch != ticket.state.epoch.Load() {
+	if ctx.Err() != nil || p.lifetime.Err() != nil || current != ticket.state || ticket.epoch != ticket.state.epoch.Load() {
 		return nil
 	}
 	// A periodic scan can have captured the old spec before a delete or
@@ -552,6 +654,9 @@ func (p *Provisioner) eagerSpecialize(ctx context.Context, fn *fv1.Function, tic
 	latest, err := p.fissionClient.CoreV1().Functions(fn.Namespace).Get(ctx, fn.Name, metav1.GetOptions{})
 	if err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if ctx.Err() != nil || p.lifetime.Err() != nil {
+		return nil
 	}
 	if latest.DeletionTimestamp != nil || latest.UID != fn.UID || latest.Generation != fn.Generation || latest.Spec.ProvisionedConcurrency == nil || latest.GetExecutorType() != fv1.ExecutorTypePoolmgr || p.effectiveTarget(latest) == 0 {
 		return nil
@@ -707,15 +812,7 @@ func (p *Provisioner) disableProvisioningLocked(ctx context.Context, fn *fv1.Fun
 	}
 	clearErr := p.clearProvisionedLabels(ctx, fn, -1)
 	if fn.Spec.ProvisionedConcurrency == nil {
-		if v, ok := p.timers.Load(fn.UID); ok {
-			sched := v.(*fnSchedule)
-			sched.mu.Lock()
-			if sched.timer != nil {
-				sched.timer.Stop()
-			}
-			sched.mu.Unlock()
-		}
-		p.timers.Delete(fn.UID)
+		p.stopSchedule(fn.UID)
 	}
 	if clearErr != nil {
 		return clearErr
@@ -739,13 +836,5 @@ func (p *Provisioner) retireFunction(ctx context.Context, fn *fv1.Function) erro
 func (p *Provisioner) forget(fnUID types.UID) {
 	p.reconcileLocks.Delete(fnUID)
 	p.inflight.Delete(fnUID)
-	if v, ok := p.timers.Load(fnUID); ok {
-		sched := v.(*fnSchedule)
-		sched.mu.Lock()
-		if sched.timer != nil {
-			sched.timer.Stop()
-		}
-		sched.mu.Unlock()
-	}
-	p.timers.Delete(fnUID)
+	p.stopSchedule(fnUID)
 }

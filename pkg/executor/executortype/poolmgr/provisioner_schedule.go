@@ -29,6 +29,7 @@ type fnSchedule struct {
 	generation int64
 	windows    map[string]*perWindow
 	timer      *time.Timer
+	revision   uint64
 	mu         sync.Mutex
 }
 
