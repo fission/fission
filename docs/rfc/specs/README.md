@@ -99,6 +99,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
 | `adoptpass.tla` | Executor adoption, orphan cleanup and startup cancellation | Executor |
+| `routefamily.tla` | Executor readiness after Service address family changes | Executor |
 | `routecheck.tla` | Dual-stack executor probe timeouts and recovery | Executor |
 | `executorha.tla` | Executor rollout readiness and leader endpoint ownership | Executor |
 | `warmhandoff.tla` | Provisioner shutdown and timer callbacks during an executor handoff | RFC-0026 |
@@ -976,6 +977,21 @@ See `TestIncompleteAdoption`, `TestPoolAdoptionCompleteness` and `TestExecutorSt
 - `adoptpass-partial.cfg` sweeps after incomplete adoption and violates `KeepLive`.
 - `adoptpass-cancel.cfg` starts cleanup after cancellation and violates `NoLateCleanup`.
 - `adoptpass-sync.cfg` leaves readiness set after shutdown and violates `NoLateReady`.
+
+## Service address families
+
+`routefamily` models a synced leader with one or two pod addresses.
+The Service starts with either IPv4 or IPv6 and can add the other family during a check.
+The second slice may appear before or after that change.
+`NoExtra` checks that an unused family cannot block a single-stack probe.
+`Addressed` checks that a ready report covers every family in the last observed Service.
+`Converged` allows an in-flight report to use an old snapshot.
+With fair polling it requires the probe to match the final Service, pod addresses and available slices.
+The model assumes successful API reads and excludes leadership changes.
+See `TestExecutorServiceFamilies` and `TestExecutorMissingPodFamily`.
+
+- `routefamily-pod.cfg` requires both pod addresses for a single-stack Service and violates `NoExtra`.
+- `routefamily-address.cfg` accepts a missing pod address and violates `Addressed`.
 
 ## Executor route checks
 
