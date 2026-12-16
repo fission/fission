@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -161,6 +162,9 @@ func MakeFetcher(logger logr.Logger, clientGen crd.ClientGeneratorInterface, sha
 	// the /v2/specialize POST sent to the user container, which
 	// doesn't expect our auth headers — keep the two clients separate.
 	storageHC := &http.Client{Transport: storageSigningTransport(otelhttp.NewTransport(http.DefaultTransport), string(namespace))}
+	if err := recoverStages(sharedVolumePath); err != nil {
+		fLogger.Error(err, "recovering interrupted fetches")
+	}
 	return &Fetcher{
 		logger:           fLogger,
 		sharedVolumePath: sharedVolumePath,
@@ -370,6 +374,11 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 		return http.StatusBadRequest, fmt.Errorf("%w, request: %v", err, req)
 	}
 
+	rel, err := filepath.Rel(fetcher.sharedVolumePath, storePath)
+	if err != nil || rel == "." || strings.HasPrefix(rel, stagePrefix) {
+		return http.StatusBadRequest, errors.New("invalid fetch destination")
+	}
+
 	// verify first if the file already exists.
 	if _, err := utils.RootStat(fetcher.sharedVolumePath, storePath); err == nil {
 		logger.Info("requested file already exists at shared volume - skipping fetch",
@@ -381,15 +390,27 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 
 	// A retry can overlap the original download. Sharing a temporary file
 	// lets an earlier writer change an artifact even after its rename.
-	stage, err := os.MkdirTemp(fetcher.sharedVolumePath, ".fission-fetch-")
+	stage, err := os.MkdirTemp(fetcher.sharedVolumePath, stagePrefix)
 	if err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("creating fetch directory: %w", err)
 	}
+	marker, markErr := markStage(stage)
+	if marker != nil {
+		defer marker.Close()
+	}
 	defer func() {
-		if err := os.RemoveAll(stage); err != nil {
+		root, err := os.OpenRoot(fetcher.sharedVolumePath)
+		if err == nil {
+			defer root.Close()
+			err = cleanStage(root, filepath.Base(stage), marker)
+		}
+		if err != nil {
 			logger.Error(err, "cleaning fetch directory")
 		}
 	}()
+	if markErr != nil {
+		return http.StatusInternalServerError, fmt.Errorf("marking fetch directory: %w", markErr)
+	}
 	tmpPath := filepath.Join(stage, "archive.tmp")
 
 	if req.FetchType == fv1.FETCH_URL {
