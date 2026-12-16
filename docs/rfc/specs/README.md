@@ -967,7 +967,7 @@ The model combines a new Service UID and an updated resource version into one re
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
 
-## Confirmed slots after router Pod termination
+## Confirmed slots after router termination
 
 Set executor.reapRouterAdmissions to true in Helm to enable this check.
 It defaults to false because the executor needs permission to get pods/status in the release namespace.
@@ -975,19 +975,31 @@ This permission can return Pod details for any named Pod in that namespace.
 Routers include the Pod name and UID when confirming a slot.
 The executor checks outstanding owners every 30 seconds.
 It reads each distinct owner once per pass outside the pool lock.
-It requires the original UID, the router service label, a Failed or Succeeded Pod phase and a terminated router container.
+It requires the original UID and the router service label.
+A Failed or Succeeded Pod with a terminated router container releases all its confirmed slots.
+For a running Pod, only an exact nonempty process marker in the current or last router termination message releases that process's slots.
 Only admission IDs from the snapshot can be returned.
 
+With the default File policy and /dev/termination-log, the router writes a fresh public marker to the empty kubelet file at startup.
+The router includes that marker in each confirmation.
+If the file is missing, nonempty or unwritable, recovery still works for terminal Pods.
+A custom path or log fallback policy disables the marker.
+A second restart before the next check can replace the previous termination message.
+
 The check assumes accurate Kubernetes status and trusted router identity.
-A missing Pod, a replacement UID, an API error or a container restart within a running Pod leaves the slot unchanged.
+A missing Pod, a replacement UID, an API error or a restart without matching process evidence leaves the slot unchanged.
 A Pod that disappears before the check may leave a slot occupied.
 The check cannot prove that application code stopped when its caller exited.
 
 The routerexit model starts with a snapshot and interleaves release and reuse with the status read.
 NoForeignRelease protects the next request and any owner without terminal evidence.
 TerminalRecovered applies only to a completed check with terminal evidence.
-See TestRouterAdmissionOwner and TestAdmissionWireContract.
+RestartRecovered checks the matching process after a restart.
+See TestRouterAdmissionOwner, TestRouterContainerRestart, TestRouterProcessMarker and TestAdmissionWireContract.
 
+- The restart variant ignores matching termination messages.
+- The process variant frees the replacement process on seeing the previous exit.
+- The empty variant accepts an empty marker as proof of exit.
 - The disabled variant leaves an observed terminal owner charged.
 - The unknown variant treats incomplete evidence as proof of exit.
 - The uid variant accepts terminal status for a different Pod.

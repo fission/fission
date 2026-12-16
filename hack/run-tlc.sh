@@ -553,6 +553,9 @@ for pair in \
   "poolwait-evict:W1HasProvider" \
   "poolwait-hot:W1HasProvider" \
   "poolwait-stranded:W1HasProvider" \
+  "routerexit-restart:RestartRecovered" \
+  "routerexit-process:NoForeignRelease" \
+  "routerexit-empty:NoForeignRelease" \
   "routerexit-disabled:TerminalRecovered" \
   "routerexit-uid:NoForeignRelease" \
   "routerexit-unknown:NoForeignRelease" \
