@@ -17,6 +17,7 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/pkg/utils"
+	"github.com/fission/fission/pkg/utils/httpmux"
 )
 
 const (
@@ -137,6 +138,17 @@ func rewriteFunctionURL(logger logr.Logger, req *http.Request, trigger *fv1.HTTP
 		keepPrefix = trigger.Spec.KeepPrefix
 		suffix := req.URL.Path
 		if !keepPrefix {
+			// Match the concrete prefix, including variables and escaped
+			// literals. deriveRouteShape adds a slash to subtree registrations
+			// for non-slash prefixes. Leave that separator in the suffix.
+			if pattern, matched := httpmux.MatchedPath(req); matched != "" {
+				switch pattern {
+				case prefixTrim:
+					prefixTrim = matched
+				case prefixTrim + "/":
+					prefixTrim = strings.TrimSuffix(matched, "/")
+				}
+			}
 			suffix = strings.TrimPrefix(suffix, prefixTrim)
 		}
 		setBackendSuffix(req.URL, suffix)

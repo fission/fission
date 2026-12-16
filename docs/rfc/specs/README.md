@@ -125,6 +125,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `tapbatch.tla` | Batched router liveness updates during an executor stall | Executor client |
 | `slotconfirm.tla` | Lost address replies and confirmation timeouts | Executor and router |
 | `poolrelease.tla` | Pool admission IDs, UnTap replay and address reuse | Executor and router |
+| `routerprefix.tla` | Matched trigger prefixes and subtree separators | Router |
 | `routerescape.tla` | Escaped path boundaries across retries | Router |
 | `routerretry.tla` | Router retry, stream drain and UnTap ownership | Router |
 | `addressdelivery.tla` | Local pool slot release and router handoff | Pool manager |
@@ -1099,6 +1100,19 @@ See TestDelayedUnTap, TestAddressDelivery and TestAdmissionRoundTrip.
 - The retry variant retains consumed IDs and accepts a duplicate release.
 - The reuse variant accepts an unknown ID after pod replacement or replay.
 - The legacy variant lets an unidentified release consume an identified slot.
+
+## Matched trigger prefixes
+
+`routerprefix` starts after route selection.
+It checks exact, subtree and slash-terminated registrations for literal, templated and encoded prefixes.
+`CorrectSuffix` requires the full path when `KeepPrefix` is set.
+Otherwise it requires the path after removing the concrete prefix and normalizing the leading slash.
+The model treats captures as decoded fragments.
+See `TestMatchedTriggerPrefix` for matching, request headers and serialization over HTTP.
+
+- The literal variant subtracts the declared pattern from the request.
+- The separator variant also removes the slash added for subtree registration.
+  A double slash exposes the resulting loss.
 
 ## Escaped paths on retry
 

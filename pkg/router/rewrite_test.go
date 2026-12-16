@@ -5,6 +5,7 @@
 package router
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/utils/httpmux"
 )
 
 // triggerWithPrefix builds an HTTPTrigger with the given prefix/keepPrefix,
@@ -300,4 +302,47 @@ func FuzzBackendSuffix(f *testing.F) {
 		assert.Equal(t, "/"+segment, u.Path)
 		assert.Equal(t, rawSuffix, u.EscapedPath())
 	})
+}
+
+func TestMatchedTriggerPrefix(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, prefix, path, want, param string
+		encoded, keep                   bool
+	}{
+		{"variable", "/team/{id}", "/team/red/items", "/items", "red", false, false},
+		{"exact", "/team/{id}", "/team/red", "/", "red", false, false},
+		{"regexp", "/team/{id:[0-9]{2}}/", "/team/42/items", "/items", "42", false, false},
+		{"multi-segment", "/team/{id:.+}/view", "/team/a/b/view/items", "/items", "a/b", false, false},
+		{"encoded variable", "/team/{id}", "/team/a%2Fb/order%2F1", "/order%2F1", "a%2Fb", true, false},
+		{"encoded literal", "/team%2Fred", "/team%2Fred/items", "/items", "", true, false},
+		{"encoded exact", "/team%2Fred", "/team%2Fred", "/", "", true, false},
+		{"keep", "/team/{id}", "/team/red/items", "/team/red/items", "red", false, true},
+		{"double slash", "/team/{id}", "/team/red//items", "//items", "red", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const query = "?key=a%2Fb"
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Seen-Path", r.RequestURI)
+				w.Header().Set("Seen-Param", r.Header.Get("X-Fission-Params-id"))
+			}))
+			defer upstream.Close()
+			fh := newHandlerForUpstream(t, streamingFn("prefix", nil), upstream, 5)
+			trigger := triggerWithPrefix(tc.prefix, tc.keep)
+			trigger.Spec.Methods = []string{http.MethodGet}
+			fh.httpTrigger = trigger
+			m := httpmux.New()
+			if tc.encoded {
+				m = httpmux.New(httpmux.WithEncodedPath())
+			}
+			registerRouteShape(m, deriveRouteShape(trigger), http.HandlerFunc(fh.handler))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://router"+tc.path+query, nil)
+			rec := httptest.NewRecorder()
+			m.Handler().ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, tc.want+query, rec.Header().Get("Seen-Path"))
+			assert.Equal(t, tc.param, rec.Header().Get("Seen-Param"))
+		})
+	}
 }
