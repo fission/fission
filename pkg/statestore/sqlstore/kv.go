@@ -36,16 +36,47 @@ func (k *kvStore) Get(ctx context.Context, sc statestore.Scope, key string) (sta
 	return statestore.Value{Data: data, Version: version}, nil
 }
 
-// Set implements statestore.KVStore with the CAS-on-version semantics (an absent
-// or expired key is version 0).
-//
-// Each case is a SINGLE atomic statement so there is no read-then-write window:
-// under Postgres READ COMMITTED a concurrent writer would otherwise pass a stale
-// version check and lose the update (SQLite's single writer hides it, but the
-// contract must hold on both). The row lock the UPDATE/upsert takes serializes
-// concurrent CAS on the same key, and the WHERE re-check on the committed row is
-// what makes CAS linearizable (invariant K1).
+// lockKey waits for the committed row before the caller samples the clock.
+// A missing row cannot be locked. For a write that can create a key, reserve
+// its unique index entry with an expired row inside this transaction. The
+// caller replaces it on success and rolls it back on error.
+func lockKey(ctx context.Context, tx *sql.Tx, sc statestore.Scope, key string, reserve bool) error {
+	args := []any{sc.Namespace, sc.Owner, sc.Keyspace, key}
+	for {
+		var version int64
+		err := tx.QueryRowContext(ctx, `SELECT version FROM state_kv
+			WHERE namespace = $1 AND owner = $2 AND keyspace = $3 AND key = $4 FOR UPDATE`, args...).Scan(&version)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if !reserve {
+			return statestore.ErrVersionConflict
+		}
+		result, err := tx.ExecContext(ctx, `INSERT INTO state_kv
+			(namespace, owner, keyspace, key, value, version, expires_at)
+			VALUES ($1, $2, $3, $4, ''::bytea, 0, 0) ON CONFLICT DO NOTHING`, args...)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n == 1 {
+			return err
+		}
+		// Another insert won. READ COMMITTED gives the next lookup a new snapshot.
+	}
+}
+
+// Set keeps the version predicate in the write itself. PostgreSQL also
+// locks the target before computing expiry. SQLite serializes on one connection.
 func (k *kvStore) Set(ctx context.Context, sc statestore.Scope, key string, val []byte, o statestore.SetOptions) error {
+	if k.s.dialect.Name == "postgres" {
+		return k.s.inTx(ctx, func(tx *sql.Tx) error {
+			if err := lockKey(ctx, tx, sc, key, o.IfVersion == nil || *o.IfVersion == 0); err != nil {
+				return err
+			}
+			return k.setOn(ctx, tx, sc, key, val, o)
+		})
+	}
 	// Even a write without a TTL must check whether the old key expired
 	// while waiting for a connection before deciding its next version.
 	conn, err := k.s.db.Conn(ctx)
@@ -127,15 +158,21 @@ func (k *kvStore) SetCounted(ctx context.Context, sc statestore.Scope, key strin
 			return err
 		}
 
-		now := nowNanos()
+		// The quota row already serializes creators in this scope. Lock the
+		// existing key as well before checking its version and expiry.
+		query := `SELECT version, expires_at FROM state_kv
+			WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?`
+		if k.s.dialect.Name == "postgres" {
+			query += " FOR UPDATE"
+		}
 		var (
 			version int64
 			expires sql.NullInt64
 		)
-		err := tx.QueryRowContext(ctx, k.s.rebind(
-			`SELECT version, expires_at FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?`),
+		err := tx.QueryRowContext(ctx, k.s.rebind(query),
 			sc.Namespace, sc.Owner, sc.Keyspace, key,
 		).Scan(&version, &expires)
+		now := nowNanos()
 		exists := false
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -199,18 +236,29 @@ func conflictIfNoRows(res sql.Result, err error) error {
 // between a version check and the delete.
 func (k *kvStore) Delete(ctx context.Context, sc statestore.Scope, key string, ifVersion int64) error {
 	if ifVersion > 0 {
+		remove := func(e execer) error {
+			res, err := k.s.execOn(ctx, e,
+				`DELETE FROM state_kv
+			 WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?
+			   AND version = ? AND (expires_at IS NULL OR expires_at > ?)`,
+				sc.Namespace, sc.Owner, sc.Keyspace, key, ifVersion, nowNanos(),
+			)
+			return conflictIfNoRows(res, err)
+		}
+		if k.s.dialect.Name == "postgres" {
+			return k.s.inTx(ctx, func(tx *sql.Tx) error {
+				if err := lockKey(ctx, tx, sc, key, false); err != nil {
+					return err
+				}
+				return remove(tx)
+			})
+		}
 		conn, err := k.s.db.Conn(ctx)
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
-		res, err := k.s.execOn(ctx, conn,
-			`DELETE FROM state_kv
-			 WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?
-			   AND version = ? AND (expires_at IS NULL OR expires_at > ?)`,
-			sc.Namespace, sc.Owner, sc.Keyspace, key, ifVersion, nowNanos(),
-		)
-		return conflictIfNoRows(res, err)
+		return remove(conn)
 	}
 	_, err := k.s.exec(ctx,
 		`DELETE FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?`,

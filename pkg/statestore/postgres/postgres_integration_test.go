@@ -193,11 +193,7 @@ func TestPostgres_QueueWait(t *testing.T) {
 				if op != "nack-row" {
 					return db.Stats().WaitCount > waits
 				}
-				var waiting bool
-				err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-					SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
-				)`).Scan(&waiting)
-				return err == nil && waiting
+				return hasBlockedWriter(ctx, tx)
 			}, 5*time.Second, 10*time.Millisecond)
 			earliest := time.Now().Add(window).UnixNano()
 			require.NoError(t, tx.Rollback())
@@ -272,4 +268,88 @@ func TestPostgres_KVWait(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPostgres_KVRowWait commits an expiry while a writer is blocked. The
+// waiting operation must evaluate the committed version and its TTL together.
+func TestPostgres_KVRowWait(t *testing.T) {
+	dsn := pgDSN(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	store, err := postgres.New(ctx, dsn)
+	require.NoError(t, err)
+	defer store.Close()
+	kv, err := store.KV()
+	require.NoError(t, err)
+	counted := kv.(statestore.CountedKV)
+	db, err := sql.Open("pgx", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	truncate(t, dsn)
+	sc := statestore.Scope{Namespace: "ns", Owner: "test", Keyspace: "row"}
+	const ttl = time.Minute
+	for _, op := range []string{"update", "delete", "create", "overwrite", "counted", "insert", "rollback"} {
+		t.Run(op, func(t *testing.T) {
+			inserting := op == "insert" || op == "rollback"
+			if !inserting {
+				require.NoError(t, kv.Set(ctx, sc, op, []byte("old"), statestore.SetOptions{}))
+			}
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			if inserting {
+				_, err = tx.ExecContext(ctx, `INSERT INTO state_kv (namespace, owner, keyspace, key, value, version)
+					VALUES ($1, $2, $3, $4, $5, 1)`, sc.Namespace, sc.Owner, sc.Keyspace, op, []byte("old"))
+			} else {
+				_, err = tx.ExecContext(ctx, "SELECT key FROM state_kv WHERE key = $1 FOR UPDATE", op)
+			}
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() {
+				opts := statestore.SetOptions{TTL: ttl}
+				switch op {
+				case "delete":
+					done <- kv.Delete(ctx, sc, op, 1)
+					return
+				case "update":
+					opts.IfVersion = new(int64(1))
+				case "create":
+					opts.IfVersion = new(int64)
+				case "counted":
+					done <- counted.SetCounted(ctx, sc, op, []byte("new"), opts, 10)
+					return
+				}
+				done <- kv.Set(ctx, sc, op, []byte("new"), opts)
+			}()
+			require.Eventually(t, func() bool {
+				return hasBlockedWriter(ctx, tx)
+			}, 5*time.Second, 10*time.Millisecond)
+			_, err = tx.ExecContext(ctx, "UPDATE state_kv SET expires_at = $1 WHERE key = $2", time.Now().UnixNano(), op)
+			require.NoError(t, err)
+			earliest := time.Now().Add(ttl).UnixNano()
+			if op == "rollback" {
+				require.NoError(t, tx.Rollback())
+			} else {
+				require.NoError(t, tx.Commit())
+			}
+			err = <-done
+			if op == "update" || op == "delete" {
+				require.ErrorIs(t, err, statestore.ErrVersionConflict)
+				return
+			}
+			require.NoError(t, err)
+			var version, expiry int64
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT version, expires_at FROM state_kv WHERE key = $1", op).Scan(&version, &expiry))
+			require.Equal(t, int64(1), version)
+			require.GreaterOrEqual(t, expiry, earliest)
+		})
+	}
+}
+
+func hasBlockedWriter(ctx context.Context, tx *sql.Tx) bool {
+	var waiting bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+					SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
+				)`).Scan(&waiting)
+	return err == nil && waiting
 }

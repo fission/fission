@@ -49,6 +49,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `kvrow.tla` | Key expiry during PostgreSQL row and insert conflicts | Statestore |
 | `kvwait.tla` | Key expiry while waiting for a SQL connection | Statestore |
 | `queuewait.tla` | Queue visibility during SQL connection waits | Statestore |
 | `queuededup.tla` | Concurrent enqueue with one queue and key | Statestore |
@@ -465,6 +466,20 @@ The three failing configurations each omit one target field from the key.
 Each omission lets a request receive another target's ID.
 The model assumes atomic enqueue and distinct encodings for distinct tuples.
 The queue model below checks the atomicity assumption separately.
+
+## Key expiry during PostgreSQL writes
+
+`kvrow` models a writer waiting on an existing row or a pending insert.
+The first transaction can commit a version that expires at tick one or roll back.
+Rollback restores a live value for an existing row and leaves an absent key for an insert.
+The waiting writer can create, overwrite, update or delete.
+`Live` and `Expired` check the resulting version or conflict.
+`FreshTTL` checks the lifetime of a successful write.
+
+The failing configurations sample time before the row or unique index wait.
+The passing model treats locking and any retry after an insert conflict as one acquisition.
+It assumes acquisition succeeds and does not bound commit latency.
+`TestPostgres_KVRowWait` exercises actual row locks, insert conflicts and rollback.
 
 ## Key expiry during SQL connection waits
 
