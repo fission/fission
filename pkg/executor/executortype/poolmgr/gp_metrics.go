@@ -50,7 +50,7 @@ func (gp *GenericPool) updateCPUUtilizationSvc(ctx context.Context, envUID types
 			for _, container := range val.Containers {
 				usage.Add(container.Usage[apiv1.ResourceCPU])
 			}
-			gp.fsCache.UpdatePodCPU(envUID, val.Namespace, val.Name, usage)
+			gp.fsCache.UpdatePodCPUAt(envUID, val.Namespace, val.Name, usage, val.Timestamp.Time)
 		}
 	}
 

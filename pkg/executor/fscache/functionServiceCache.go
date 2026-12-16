@@ -308,25 +308,40 @@ func (fsc *FunctionServiceCache) MarkFuncDeleted(key crd.CacheKeyUG) {
 	fsc.connFunctionCache.MarkFuncDeleted(key)
 }
 
-// UpdatePodCPU uses the same pod index for adopted and freshly specialized
-// pods. A delayed sample must not penalize a new pod at the old address.
+// UpdatePodCPU applies the sample to the current pod in the metrics namespace.
 func (fsc *FunctionServiceCache) UpdatePodCPU(env types.UID, namespace, name string, usage resource.Quantity) {
-	value, _ := fsc.PodToFsvc.Load(name)
-	pod, ok := value.(*FuncSvc)
-	if !ok || pod.Environment == nil || pod.Environment.UID != env ||
-		len(pod.KubernetesObjects) == 0 || pod.KubernetesObjects[0].Namespace != namespace {
-		return
-	}
+	fsc.UpdatePodCPUAt(env, namespace, name, usage, time.Time{})
+}
 
+// UpdatePodCPUAt discards measurements taken before this service entered
+// the cache or before its latest sample. PodMetrics can omit the pod UID.
+func (fsc *FunctionServiceCache) UpdatePodCPUAt(env types.UID, namespace, name string, usage resource.Quantity, at time.Time) {
 	c := fsc.connFunctionCache
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	group := c.cache[crd.CacheKeyUGFromMeta(pod.Function)]
-	if group == nil {
+	info := c.byPodName[types.NamespacedName{Namespace: namespace, Name: name}]
+	if info == nil || info.val.Environment == nil || info.val.Environment.UID != env {
 		return
 	}
-	if info := group.svcs[pod.Address]; info != nil && samePoolPod(info.val, pod) {
-		info.currentCPUUsage = usage
+	if !at.IsZero() {
+		if at.Before(info.val.Ctime) || !at.After(info.cpuSampleAt) {
+			return
+		}
+		info.cpuSampleAt = at
+	}
+	info.currentCPUUsage = usage
+}
+
+// RetirePoolPod removes the queued incarnation, even if the informer has
+// already observed a replacement. Other pods can share its name.
+func (fsc *FunctionServiceCache) RetirePoolPod(uid types.UID) {
+	c := fsc.connFunctionCache
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if info := c.byPodUID[uid]; info != nil {
+		svc := info.val
+		c.deleteLocked(crd.CacheKeyUGFromMeta(svc.Function), svc.Address)
+		fsc.forgetPod(svc)
 	}
 }
 

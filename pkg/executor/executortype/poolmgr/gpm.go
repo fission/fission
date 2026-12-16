@@ -578,10 +578,7 @@ func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logg
 		if err != nil && !k8serrors.IsNotFound(err) {
 			return err
 		}
-		value, _ := gpm.fsCache.PodToFsvc.Load(po.Name)
-		if svc, ok := value.(*fscache.FuncSvc); ok && len(svc.KubernetesObjects) > 0 && svc.KubernetesObjects[0].UID == po.UID {
-			gpm.fsCache.DeleteFunctionSvc(ctx, svc)
-		}
+		gpm.fsCache.RetirePoolPod(po.UID)
 	}
 
 	return nil

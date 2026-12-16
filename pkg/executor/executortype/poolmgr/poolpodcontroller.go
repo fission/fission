@@ -25,7 +25,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/executor/fscache"
 )
 
 // A pod name can be reused while cleanup is queued or waiting for a retry.
@@ -289,22 +288,21 @@ func (p *PoolPodController) spCleanupPodQueueProcessFunc(ctx context.Context) bo
 }
 
 func (p *PoolPodController) cleanupSpecializedPod(ctx context.Context, key podCleanupKey) error {
-	pod := &v1.Pod{}
-	if err := p.gpm.crClient.Get(ctx, key.ObjectKey, pod); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if key.UID == "" || pod.UID != key.UID || !IsPodActive(pod) {
+	if key.UID == "" {
 		return nil
 	}
-
-	// The informer, service index and API server can each observe a
-	// different incarnation. Check the queued identity at all three.
-	value, _ := p.gpm.fsCache.PodToFsvc.Load(key.Name)
-	if svc, ok := value.(*fscache.FuncSvc); ok && len(svc.KubernetesObjects) > 0 &&
-		svc.KubernetesObjects[0].UID == key.UID {
-		p.gpm.fsCache.DeleteFunctionSvc(ctx, svc)
+	pod := &v1.Pod{}
+	err := p.gpm.crClient.Get(ctx, key.ObjectKey, pod)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
 	}
-	err := p.kubernetesClient.CoreV1().Pods(key.Namespace).Delete(ctx, key.Name, metav1.DeleteOptions{
+
+	// Even if the pod is already gone, its route may still be cached.
+	p.gpm.fsCache.RetirePoolPod(key.UID)
+	if err != nil || pod.UID != key.UID || !IsPodActive(pod) {
+		return nil
+	}
+	err = p.kubernetesClient.CoreV1().Pods(key.Namespace).Delete(ctx, key.Name, metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: &key.UID},
 	})
 	if apierrors.IsConflict(err) {

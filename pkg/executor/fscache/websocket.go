@@ -12,23 +12,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-// Both index operations run under the pool lock. A pod name alone can be
-// reused and can also exist in several function namespaces at once.
-func (c *PoolCache) indexPod(info *funcSvcInfo) {
-	if refs := info.val.KubernetesObjects; len(refs) > 0 && refs[0].UID != "" {
-		c.byPodUID[refs[0].UID] = info
-	}
-}
-
-func (c *PoolCache) unindexPod(info *funcSvcInfo) {
-	if info == nil || info.val == nil {
-		return
-	}
-	if refs := info.val.KubernetesObjects; len(refs) > 0 && c.byPodUID[refs[0].UID] == info {
-		delete(c.byPodUID, refs[0].UID)
-	}
-}
-
 // Older fetchers use client-go's pod.<hex nanoseconds> event names.
 // Recover subsecond ordering only if the suffix agrees with the timestamp.
 // Identity always comes from InvolvedObject.

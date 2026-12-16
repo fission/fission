@@ -41,6 +41,7 @@ func refreshTestPod(gp *GenericPool, fn *fv1.Function, name, generation string) 
 	}
 	return &apiv1.Pod{
 		Name:      name,
+		UID:       k8sTypes.UID("pod-" + name),
 		Namespace: fn.Spec.Environment.Namespace,
 		Labels:    labels,
 	}
@@ -206,10 +207,14 @@ func TestRefreshSparesPod(t *testing.T) {
 func TestRefreshEvictsAdoptedPods(t *testing.T) {
 	t.Parallel()
 	fix := newRefreshFixture(t)
-	for _, name := range fix.remainingPods(t) {
+	pods, err := fix.gpm.kubernetesClient.CoreV1().Pods("default").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, pods.Items, 4)
+	for _, pod := range pods.Items {
+		require.NotEmpty(t, pod.UID)
 		fix.gpm.fsCache.AdoptPoolPod(fscache.FuncSvc{
-			Name: name, Address: name, Function: &fix.fn.ObjectMeta,
-			KubernetesObjects: []apiv1.ObjectReference{{Kind: "pod", Name: name}},
+			Name: pod.Name, Address: pod.Name, Function: &fix.fn.ObjectMeta,
+			KubernetesObjects: []apiv1.ObjectReference{{Kind: "pod", Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID}},
 		}, 0)
 	}
 	require.NoError(t, fix.gpm.RefreshFuncPods(t.Context(), logr.Discard(), fix.fn))
@@ -230,6 +235,7 @@ func TestRefreshAcrossEnvironments(t *testing.T) {
 	require.NoError(t, err)
 	other := pinned.DeepCopy()
 	other.Name = "replacement"
+	other.UID = "pod-replacement"
 	other.ResourceVersion = ""
 	other.Labels[fv1.FUNCTION_UID] = "replacement-uid"
 	_, err = pods.Create(t.Context(), other, metav1.CreateOptions{})

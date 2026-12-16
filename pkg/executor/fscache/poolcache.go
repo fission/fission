@@ -29,7 +29,8 @@ type (
 		websocket       bool
 		websocketAt     time.Time
 		val             *FuncSvc
-		activeRequests  int               // number of requests served by function pod
+		activeRequests  int // number of requests served by function pod
+		cpuSampleAt     time.Time
 		currentCPUUsage resource.Quantity // current cpu usage of the specialized function pod
 		cpuLimit        resource.Quantity // if currentCPUUsage is more than cpuLimit cache miss occurs in getValue request
 	}
@@ -51,10 +52,11 @@ type (
 	// to completion before another can start — without the per-cache goroutine
 	// or the channel round-trip on the tap/specialization hot path.
 	PoolCache struct {
-		byPodUID map[types.UID]*funcSvcInfo
-		lock     sync.Mutex
-		cache    map[crd.CacheKeyUG]*funcSvcGroup
-		logger   logr.Logger
+		byPodName map[types.NamespacedName]*funcSvcInfo
+		byPodUID  map[types.UID]*funcSvcInfo
+		lock      sync.Mutex
+		cache     map[crd.CacheKeyUG]*funcSvcGroup
+		logger    logr.Logger
 	}
 
 	svcWait struct {
@@ -67,9 +69,10 @@ type (
 // NewPoolCache create a Cache object
 func NewPoolCache(logger logr.Logger) *PoolCache {
 	return &PoolCache{
-		byPodUID: make(map[types.UID]*funcSvcInfo),
-		cache:    make(map[crd.CacheKeyUG]*funcSvcGroup),
-		logger:   logger,
+		byPodName: make(map[types.NamespacedName]*funcSvcInfo),
+		byPodUID:  make(map[types.UID]*funcSvcInfo),
+		cache:     make(map[crd.CacheKeyUG]*funcSvcGroup),
+		logger:    logger,
 	}
 }
 
@@ -469,6 +472,35 @@ func samePoolPod(a, b *FuncSvc) bool {
 		return len(a.KubernetesObjects) == len(b.KubernetesObjects)
 	}
 	return a.KubernetesObjects[0].UID == b.KubernetesObjects[0].UID
+}
+
+// The pool lock protects both indexes. Metrics identify pods by namespace
+// and name. Cleanup and WebSocket events identify one incarnation by UID.
+func (c *PoolCache) indexPod(info *funcSvcInfo) {
+	if len(info.val.KubernetesObjects) == 0 {
+		return
+	}
+	ref := info.val.KubernetesObjects[0]
+	if ref.UID != "" {
+		c.byPodUID[ref.UID] = info
+	}
+	if ref.Namespace != "" && info.val.Name != "" {
+		c.byPodName[types.NamespacedName{Namespace: ref.Namespace, Name: info.val.Name}] = info
+	}
+}
+
+func (c *PoolCache) unindexPod(info *funcSvcInfo) {
+	if info == nil || info.val == nil || len(info.val.KubernetesObjects) == 0 {
+		return
+	}
+	ref := info.val.KubernetesObjects[0]
+	if c.byPodUID[ref.UID] == info {
+		delete(c.byPodUID, ref.UID)
+	}
+	key := types.NamespacedName{Namespace: ref.Namespace, Name: info.val.Name}
+	if c.byPodName[key] == info {
+		delete(c.byPodName, key)
+	}
 }
 
 func (c *PoolCache) deletePod(candidate *FuncSvc) {

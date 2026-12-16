@@ -93,3 +93,53 @@ func TestPoolPodControllerPodCleanup(t *testing.T) {
 		})
 	}
 }
+
+// A queued pod may have disappeared before the worker runs. Retire its
+// route even when the informer no longer returns that incarnation.
+func TestCleanupRetiresQueuedService(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"missing", "replaced", "terminal", "same name in another namespace"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			pod := &corev1.Pod{Name: "warm", Namespace: "one", UID: "old"}
+			key := podCleanupKey{ObjectKey: client.ObjectKeyFromObject(pod), UID: pod.UID}
+			var objects []client.Object
+			switch state {
+			case "missing":
+			case "replaced":
+				pod.UID = "new"
+				objects = append(objects, pod)
+			case "terminal":
+				pod.Status.Phase = corev1.PodFailed
+				objects = append(objects, pod)
+			default:
+				objects = append(objects, pod)
+			}
+			gpm := newReaperGpm(t, objects...)
+			kube := fake.NewClientset(pod)
+			ppc := NewPoolPodController(gpm.logger, kube)
+			t.Cleanup(ppc.spCleanupPodQueue.ShutDown)
+			ppc.InjectGpm(gpm)
+			adopt := func(ns string, uid types.UID) {
+				gpm.fsCache.AdoptPoolPod(fscache.FuncSvc{
+					Name: key.Name, Function: &metav1.ObjectMeta{Name: "fn", Namespace: ns, UID: uid},
+					Address: ns + ":8888", KubernetesObjects: []corev1.ObjectReference{{Kind: "pod", Namespace: ns, Name: key.Name, UID: uid}},
+				}, 0)
+			}
+			adopt("one", "old")
+			if state == "same name in another namespace" {
+				adopt("two", "peer")
+			}
+			require.NoError(t, ppc.cleanupSpecializedPod(t.Context(), key))
+			services, err := gpm.fsCache.ListOldForPool(0, nil)
+			require.NoError(t, err)
+			if state == "same name in another namespace" {
+				require.Len(t, services, 1)
+				assert.Equal(t, "two:8888", services[0].Address)
+			} else {
+				assert.Empty(t, kube.Actions())
+				assert.Empty(t, services)
+			}
+		})
+	}
+}
