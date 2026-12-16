@@ -31,8 +31,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
-	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/tools/reference"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -1038,79 +1036,53 @@ func (fetcher *Fetcher) loadRuntime(ctx context.Context, loadReq FunctionLoadReq
 	}
 }
 
-// WsStartHandler is used to generate websocket events in Kubernetes
+// WsStartHandler records the first active connection on the pod.
 func (fetcher *Fetcher) WsStartHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
-	if r.Method != "GET" {
-		http.Error(w, "only GET is supported on this endpoint", http.StatusMethodNotAllowed)
-		return
-	}
-	rec, err := eventRecorder(fetcher.kubeClient, logger)
-	if err != nil {
-		logger.Error(err, "Error creating recorder")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-	}
-
-	pod, err := fetcher.kubeClient.CoreV1().Pods(fetcher.Info.Namespace).Get(ctx, fetcher.Info.Name, metav1.GetOptions{})
-	if err != nil {
-		logger.Error(err, "Failed to get the pod")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-	}
-
-	ref, err := reference.GetReference(scheme.Scheme, pod)
-	if err != nil {
-		logger.Error(err, "Could not get reference for pod")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-	}
-	rec.Event(ref, corev1.EventTypeNormal, "WsConnectionStarted", "Websocket connection has been formed on this pod")
-	logger.Info("Sent websocket initiation event")
-
-	w.WriteHeader(http.StatusOK)
+	fetcher.websocketEvent(w, r, "WsConnectionStarted", "Websocket connection has been formed on this pod")
 }
 
-// WsEndHandler is used to generate inactive events in Kubernetes
+// WsEndHandler records the end of the last active connection.
 func (fetcher *Fetcher) WsEndHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	fetcher.websocketEvent(w, r, "NoActiveConnections", "Connection has been inactive")
+}
 
-	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
-
-	if r.Method != "GET" {
+func (fetcher *Fetcher) websocketEvent(w http.ResponseWriter, r *http.Request, reason, message string) {
+	if r.Method != http.MethodGet {
 		http.Error(w, "only GET is supported on this endpoint", http.StatusMethodNotAllowed)
 		return
 	}
-	rec, err := eventRecorder(fetcher.kubeClient, logger)
-	if err != nil {
-		logger.Error(err, "Error creating recorder")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-	}
+	ctx := r.Context()
+	now := time.Now()
+	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
 	pod, err := fetcher.kubeClient.CoreV1().Pods(fetcher.Info.Namespace).Get(ctx, fetcher.Info.Name, metav1.GetOptions{})
 	if err != nil {
 		logger.Error(err, "Failed to get the pod")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "could not get pod", http.StatusInternalServerError)
+		return
 	}
-
-	// There will only be one time since we've used field selector
 	ref, err := reference.GetReference(scheme.Scheme, pod)
-	if err != nil {
-		logger.Error(err, "Could not get reference for pod")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if err != nil || ref.UID == "" {
+		logger.Error(err, "Missing pod reference")
+		http.Error(w, "missing pod reference", http.StatusInternalServerError)
+		return
 	}
-	// We could use Eventf and supply the amount of time the connection was inactive although, in case of multiple connections, it doesn't make sense
-	rec.Event(ref, corev1.EventTypeNormal, "NoActiveConnections", "Connection has been inactive")
-	logger.Info("Sent no active connections event")
-
+	// Keep the pod prefix for older executors. Write one event per transition
+	// without starting a broadcaster and background workers for every request.
+	name := fmt.Sprintf("%s.%x", pod.Name, now.UnixNano())
+	if len(name) > 253 {
+		name = uuid.NewString()
+	}
+	event := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Name: name, Namespace: pod.Namespace},
+		InvolvedObject: *ref, Type: corev1.EventTypeNormal, Reason: reason, Message: message,
+		EventTime: metav1.NewMicroTime(now), Action: reason,
+		ReportingController: "fission.io/fetcher", ReportingInstance: string(pod.UID),
+		Source: corev1.EventSource{Component: "fetcher"},
+	}
+	if _, err := fetcher.kubeClient.CoreV1().Events(pod.Namespace).Create(ctx, event, metav1.CreateOptions{}); err != nil {
+		logger.Error(err, "Failed to record WebSocket event", "reason", reason)
+		http.Error(w, "could not record event", http.StatusInternalServerError)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
-}
-
-func eventRecorder(kubeClient kubernetes.Interface, logger logr.Logger) (record.EventRecorder, error) {
-	eventBroadcaster := record.NewBroadcaster()
-	eventBroadcaster.StartLogging(logger.Info)
-	eventBroadcaster.StartRecordingToSink(
-		&typedcorev1.EventSinkImpl{
-			Interface: kubeClient.CoreV1().Events("")})
-	recorder := eventBroadcaster.NewRecorder(
-		scheme.Scheme,
-		corev1.EventSource{Component: "fetcher"})
-	return recorder, nil
 }
