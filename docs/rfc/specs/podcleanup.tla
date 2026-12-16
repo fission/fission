@@ -4,7 +4,7 @@
    the worker reads the informer, invalidates the service, or deletes
    the pod. The informer and service index can lag independently.
    Allow one transient API error, within the worker's retry budget. *)
-CONSTANTS CarryUID, MatchService, DeleteUID, Retry
+CONSTANTS CarryUID, MatchService, DeleteUID, Retry, RetireGone
 VARIABLES phase, live, informer, service, target, failed, removed, evicted
 vars == <<phase, live, informer, service, target, failed, removed, evicted>>
 Init ==
@@ -12,20 +12,22 @@ Init ==
     /\ target = "none" /\ failed = FALSE
     /\ removed = "none" /\ evicted = "none"
 Replace ==
-    /\ live = "A" /\ live' = "B"
+    /\ live = "A" /\ live' \in {"B","gone"}
     /\ UNCHANGED <<phase,informer,service,target,failed,removed,evicted>>
 Refresh ==
-    /\ live = "B" /\ (informer # live \/ service # live)
-    /\ \/ /\ informer # live /\ informer' = live /\ UNCHANGED service
-       \/ /\ service # live /\ service' = live /\ UNCHANGED informer
+    /\ live \in {"B","gone"}
+    /\ \/ /\ phase # "cache" /\ informer # live /\ informer' = live /\ UNCHANGED service
+       \/ /\ (service = "A" \/ (service = "none" /\ live = "B"))
+          /\ service' = IF live = "gone" THEN "none" ELSE live
+          /\ UNCHANGED informer
     /\ UNCHANGED <<phase,live,target,failed,removed,evicted>>
 Read ==
     /\ phase = "queued"
     /\ target' = IF CarryUID THEN "A" ELSE informer
-    /\ phase' = IF target' = informer THEN "cache" ELSE "done"
+    /\ phase' = IF RetireGone \/ target' = informer THEN "cache" ELSE "done"
     /\ UNCHANGED <<live,informer,service,failed,removed,evicted>>
 Invalidate ==
-    /\ phase = "cache" /\ phase' = "delete"
+    /\ phase = "cache" /\ phase' = IF target = informer THEN "delete" ELSE "done"
     /\ IF service # "none" /\ (~MatchService \/ service = target)
        THEN /\ evicted' = service /\ service' = "none"
        ELSE UNCHANGED <<service,evicted>>
@@ -43,8 +45,9 @@ Transient ==
 Next ==
     \/ Replace \/ Refresh \/ Read \/ Invalidate \/ Delete \/ Transient
     \/ /\ phase = "done" /\ UNCHANGED vars
-KeepTarget == target # "B"
+KeepTarget == target \in {"none","A"}
 KeepPod == removed # "B"
 KeepService == evicted # "B"
+RetireRoute == phase = "done" => service # "A"
 FinishCleanup == phase = "done" => live # "A"
 ========================================================================

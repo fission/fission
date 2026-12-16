@@ -98,6 +98,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
+| `cpuscope.tla` | Pool CPU measurements after pod replacement | Pool manager |
 | `podcleanup.tla` | Delayed deletion of specialized pods | Pool manager |
 | `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
 | `pooldeployment.tla` | Pool Deployment updates, adoption and deletion | Pool manager |
@@ -954,15 +955,28 @@ The model combines a new Service UID and an updated resource version into one re
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
 
+## CPU measurements for pool pods
+
+`cpuscope` checks two pods with the same name in different namespaces.
+One replaces an older pod whose cleanup can arrive after the new pod enters the cache.
+A sample from another environment must have no effect.
+The accepted CPU sample must be the newest delivered measurement for that pod since it entered the cache.
+The model assumes comparable timestamps and one CPU value per timestamp.
+Callers without timestamps retain the original arrival order and cannot detect stale samples.
+See `TestCPUAdmissionSameNameAcrossNamespaces`, `TestCPUAfterPodNameReuse` and `TestAdoptedPodCPUAdmission`.
+
 ## Specialized pod cleanup
 
 The `podcleanup` model follows a queued deletion when another pod can reuse the same namespace and name.
 The informer and service index can observe the replacement at different times.
 The queue must retain the original UID.
 Both cache removal and Kubernetes deletion must check this UID.
+The worker must remove the old route even if the informer already reports a replacement or no pod.
+Only an active matching pod needs a Kubernetes delete request.
+The model treats terminal pods as gone and assumes the cache can look up the queued UID directly.
 The model permits one transient failure and checks the result when the worker finishes.
 It excludes permanent outages, lost queue entries on restart and delays in finalization.
-See `TestPoolPodControllerPodCleanup` for the corresponding worker tests.
+See `TestPoolPodControllerPodCleanup` and `TestCleanupRetiresQueuedService` for the corresponding worker tests.
 
 ## Pool Deployment changes
 
@@ -1563,6 +1577,12 @@ are **expected to fail** — each documents why a guard exists:
 - `poolplacement-reference.cfg` uses an omitted reference namespace and violates `ServicePlaced`.
 - `poolplacement-owner.cfg` ignores a new Function UID before the read and violates `KeepReplacement`.
 - `poolplacement-race.cfg` deletes a Service that changed after the read and violates `KeepReplacement`.
+- `cpuscope-name.cfg` routes samples by pod name alone and violates `LatestCPU`.
+- `cpuscope-remove.cfg` lets old cleanup remove the new metrics binding and violates `LatestCPU`.
+- `cpuscope-birth.cfg` accepts a measurement from before cache admission and violates `LatestCPU`.
+- `cpuscope-order.cfg` accepts an older measurement after a newer one and violates `LatestCPU`.
+- `cpuscope-env.cfg` accepts a sample from another environment and violates `LatestCPU`.
+- `podcleanup-stale.cfg` skips eviction when the informer no longer sees the pod and violates `RetireRoute`.
 - `podcleanup-queue.cfg` reads the target UID from the informer after reuse and violates `KeepTarget`.
 - `podcleanup-cache.cfg` evicts a replacement service and violates `KeepService`.
 - `podcleanup-delete.cfg` deletes by name and violates `KeepPod`.
