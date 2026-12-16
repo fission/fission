@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/dchest/uniuri"
@@ -29,6 +28,7 @@ import (
 	storagesvcClient "github.com/fission/fission/pkg/storagesvc/client"
 	"github.com/fission/fission/pkg/svcinfo"
 	"github.com/fission/fission/pkg/utils"
+	"github.com/fission/fission/pkg/utils/uuid"
 )
 
 // builderSigningNamespace decides whether buildermgr signs a builder pod's
@@ -44,6 +44,12 @@ func builderSigningNamespace(pod *apiv1.Pod, builderNs string) (string, bool) {
 		return builderNs, true
 	}
 	return "", false
+}
+
+// Keep a readable prefix and reserve room for the fetcher's .tmp and
+// builder's artifact suffix. A Package name can occupy 253 bytes.
+func sourceFilename(name string) string {
+	return name[:min(len(name), 63)] + "-" + uuid.NewString()
 }
 
 // buildPackage helps to build source package into deployment package.
@@ -93,7 +99,7 @@ func buildPackage(ctx context.Context, logger logr.Logger, fissionClient version
 	// dots). Absolute FQDN so every build's fetcher/builder calls skip the
 	// resolv.conf search-path walk; see utils.ServiceFQDN.
 	svcName := utils.ServiceFQDN(fmt.Sprintf("%s-%s", env.Name, env.ResourceVersion), envBuilderNamespace)
-	srcPkgFilename := fmt.Sprintf("%s-%s", pkg.Name, strings.ToLower(uniuri.NewLen(6)))
+	srcPkgFilename := sourceFilename(pkg.Name)
 	// HMACSecretFromEnv returns nil when internalAuth is disabled; the
 	// fetcher / builder clients pass-through unsigned in that case,
 	// which matches the corresponding verifier's empty-secret short-

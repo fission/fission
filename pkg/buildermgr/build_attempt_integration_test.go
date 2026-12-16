@@ -8,6 +8,7 @@ package buildermgr
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -44,6 +45,15 @@ func TestBuildAttemptAPI(t *testing.T) {
 			ctx := t.Context()
 			logger := loggerfactory.GetLogger()
 			client := fc.CoreV1().Packages("default")
+			// The API accepts a DNS subdomain longer than the CLI label limit.
+			longName := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+			longPkg, err := client.Create(ctx, sourcePkg(longName, fv1.BuildStatusPending), metav1.CreateOptions{})
+			require.NoError(t, err)
+			name := sourceFilename(longPkg.Name)
+			assert.LessOrEqual(t, len(name)+len("-abcdef"), 255)
+			assert.LessOrEqual(t, len(name)+len(".tmp"), 255)
+			assert.NotEqual(t, name, sourceFilename(longPkg.Name))
+
 			pkg, err := client.Create(ctx, sourcePkg("attempt", fv1.BuildStatusPending), metav1.CreateOptions{})
 			require.NoError(t, err)
 			first, err := updatePackage(ctx, logger, fc, pkg, fv1.BuildStatusRunning, "", nil)
