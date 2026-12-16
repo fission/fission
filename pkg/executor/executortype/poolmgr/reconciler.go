@@ -6,6 +6,7 @@ package poolmgr
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -148,7 +149,7 @@ func (gpm *GenericPoolManager) ReconcileFunction(ctx context.Context, old, fn *f
 		} else if old != nil && old.Spec.ProvisionedConcurrency != nil {
 			// Provisioned concurrency was removed (e.g. --provisioned-concurrency 0):
 			// clear labels on any previously-provisioned pods and reset status.
-			gpm.provisioner.disableProvisioning(ctx, fn)
+			return gpm.provisioner.disableProvisioning(ctx, fn)
 		}
 	}
 	return nil
@@ -158,16 +159,12 @@ func (gpm *GenericPoolManager) ReconcileFunction(ctx context.Context, old, fn *f
 // fsCache entries deleted (so the reaper recycles its pods) and removes its istio
 // Service (when enabled) or its headless function Service (RFC-0002, when enabled).
 func (gpm *GenericPoolManager) DeleteFunction(ctx context.Context, fn *fv1.Function) error {
+	var retireErr error
 	if gpm.provisioner != nil {
-		// Function is being deleted: clear provisioned labels so the reaper
-		// can recycle the pods, then free per-function map entries to prevent
-		// unbounded growth under function churn. No status write — the Function
-		// object is being removed, so a status update would race with the delete
-		// and is pointless.
-		gpm.provisioner.clearProvisionedLabels(ctx, fn, -1)
-		gpm.provisioner.forget(fn.UID)
+		retireErr = gpm.provisioner.retireFunction(ctx, fn)
 	}
-	return cleanupPoolmgrFunc(ctx, gpm, gpm.enableIstio, gpm.functionServicesEnabled, fn)
+	// Always retire the routing state, even when the label sweep needs a retry.
+	return errors.Join(retireErr, cleanupPoolmgrFunc(ctx, gpm, gpm.enableIstio, gpm.functionServicesEnabled, fn))
 }
 
 // reconcilePoolmgrFunc holds the create-vs-update routing, split out so it is
