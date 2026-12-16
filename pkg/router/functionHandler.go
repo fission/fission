@@ -356,7 +356,7 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 			go func() {
 				fh.collectFunctionMetric(start, rrt, request, resp)
 				if rrt.urlFromCache {
-					fh.tapper.Tap(fh.function, rrt.tapURL)
+					fh.tapper.Tap(rrt.accountingFunction(), rrt.tapURL)
 				}
 			}()
 			if policy.streaming {
@@ -393,7 +393,7 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 		// dispatches between the two accounting modes (local release vs RPC
 		// untap).
 		if policy.streaming && rrt.serviceURL != nil {
-			rrt.settle(rrt.release, rrt.tapURL)
+			rrt.settle()
 		}
 	}()
 
@@ -495,7 +495,7 @@ func (fh functionHandler) getProxyErrorHandler(start time.Time, rrt *RetryingRou
 			// error-path behavior (the tap used to ride inside
 			// collectFunctionMetric).
 			if rrt.urlFromCache {
-				fh.tapper.Tap(fh.function, rrt.tapURL)
+				fh.tapper.Tap(rrt.accountingFunction(), rrt.tapURL)
 			}
 		}()
 

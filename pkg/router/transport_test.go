@@ -253,7 +253,7 @@ func TestStreamingRetryReleasesAbandonedSlots(t *testing.T) {
 
 	resolver := &releaseTrackingResolver{answers: []*url.URL{dead, live}}
 	rrt := newTestRRT(resolver, &nopTapper{}, 5, 1)
-	rrt.policy = proxyPolicy{streaming: true} // streaming: no per-resolve untap defers
+	rrt.policy = proxyPolicy{streaming: true} // streaming holds the final slot until drain
 
 	req := httptest.NewRequest("GET", "http://router.example/fission-function/fn", nil)
 	resp, err := rrt.RoundTrip(req)
@@ -343,7 +343,8 @@ func TestSettleDispatchMatrix(t *testing.T) {
 			// The UnTap goroutine records the count and URL separately.
 			// Wait for both writes before checking either value.
 			synctest.Test(t, func(t *testing.T) {
-				rrt.settle(release, tap)
+				rrt.release, rrt.tapURL = release, tap
+				rrt.settle()
 				synctest.Wait()
 				assert.Equal(t, tc.wantUntaps, tapper.untaps.Load())
 				if tc.wantUntaps > 0 {

@@ -118,14 +118,15 @@ func (f *fallbackResolver) Resolve(ctx context.Context, fn *fv1.Function, sticky
 		// observedBusy == ready here: on this path every ready endpoint was
 		// inadmissible (busy or quarantined) — both counts are diagnostic-only
 		// on the executor side.
-		addr, err := f.capacity.EnsureCapacity(ctx, f.executor.currentFunction(ctx, fn), ready, ready)
+		current := f.executor.currentFunction(ctx, fn)
+		addr, err := f.capacity.EnsureCapacity(ctx, current, ready, ready)
 		if err == nil {
 			svcURL, perr := url.Parse("http://" + addr)
 			if perr != nil {
 				return ResolvedEntry{}, fmt.Errorf("error parsing ensureCapacity address %q: %w", addr, perr)
 			}
 			// Executor-side accounting (it allotted the pod) — no Release.
-			return ResolvedEntry{SvcURL: svcURL}, nil
+			return ResolvedEntry{SvcURL: svcURL, executorFunction: current}, nil
 		}
 		if ferr, ok := err.(ferror.Error); ok && ferr.Code == ferror.ErrorNotFound {
 			// Old executor without /v2/ensureCapacity — degrade to the legacy
