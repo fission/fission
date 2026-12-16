@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -201,7 +202,12 @@ func (builder *Builder) Clean(w http.ResponseWriter, r *http.Request) {
 		logger.Info("clean request complete", "elapsed_time", elapsed)
 	}()
 
-	srcPkgFilename := r.URL.Query().Get("name")
+	query, parseErr := url.ParseQuery(r.URL.RawQuery)
+	srcPkgFilename := query.Get("name")
+	if parseErr != nil || len(query["name"]) != 1 || !validVolumeName(srcPkgFilename, len(".tmp")) {
+		builder.reply(r.Context(), w, "", "error: expected one source filename", http.StatusBadRequest)
+		return
+	}
 	srcPkgPath, err := utils.RootJoin(builder.sharedVolumePath, srcPkgFilename)
 	if err != nil {
 		logger.Error(err, "rejecting clean request", "source_package", srcPkgFilename)
@@ -310,7 +316,13 @@ func (builder *Builder) build(ctx context.Context, command string, args []string
 // The manager sends a single Package name plus a random suffix. The local
 // CLI sends "src". Leave room for the deployment suffix on the same volume.
 func validSourceName(name string) bool {
-	if name == "" || len(name) > 248 || name[0] == '.' || name[0] == '-' {
+	return validVolumeName(name, len("-abcdef"))
+}
+
+// Older managers can stage a name that fits with .tmp but exceeds the
+// artifact limit. Cleanup must still be able to remove that source.
+func validVolumeName(name string, suffixBytes int) bool {
+	if name == "" || len(name) > 255-suffixBytes || name[0] == '.' || name[0] == '-' {
 		return false
 	}
 	for _, r := range name {

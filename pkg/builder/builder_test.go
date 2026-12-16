@@ -205,7 +205,7 @@ func TestBuilder(t *testing.T) {
 				require.NoError(t, err)
 				defer srcFile.Close()
 				w := httptest.NewRecorder()
-				r := httptest.NewRequest(http.MethodDelete, "/clean/"+test.srcPkgFilename, http.NoBody)
+				r := httptest.NewRequest(http.MethodDelete, "/clean?name="+url.QueryEscape(test.srcPkgFilename), http.NoBody)
 				test.handler(w, r)
 				resp := w.Result()
 				if resp.StatusCode != test.status {
@@ -214,12 +214,13 @@ func TestBuilder(t *testing.T) {
 			})
 		}
 
-		// Names whose resolved absolute path escapes the shared volume root
-		// must be rejected with 400 before any filesystem operation. (Names
-		// like "foo/../bar" that filepath.Clean resolves to a legitimate
-		// in-volume path are not traversal and remain allowed.)
-		for _, name := range []string{"../etc/passwd", "../../absolute"} {
-			t.Run("should reject traversal name "+name, func(t *testing.T) {
+		for _, query := range []string{"", "name=one&name=two", "name=one&name=%zz"} {
+			w := httptest.NewRecorder()
+			builder.Clean(w, httptest.NewRequest(http.MethodDelete, "/clean?"+query, http.NoBody))
+			require.Equal(t, http.StatusBadRequest, w.Code, query)
+		}
+		for _, name := range []string{"", ".", "..", "src/..", "nested/src", "../etc/passwd", "../../absolute", "src/../other", "/packages", "/packages/src"} {
+			t.Run("should reject invalid cleanup name "+name, func(t *testing.T) {
 				w := httptest.NewRecorder()
 				r := httptest.NewRequest(http.MethodDelete, "/clean?name="+url.QueryEscape(name), http.NoBody)
 				builder.Clean(w, r)
@@ -230,6 +231,15 @@ func TestBuilder(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSourceNameLimits(t *testing.T) {
+	t.Parallel()
+	for _, size := range []int{248, 249, 251, 252} {
+		name := strings.Repeat("s", size)
+		require.Equal(t, size <= 248, validSourceName(name))
+		require.Equal(t, size <= 251, validVolumeName(name, len(".tmp")))
+	}
 }
 
 func TestResolveBuildCommand(t *testing.T) {
