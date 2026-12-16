@@ -64,6 +64,7 @@ func reservationFixture() (*Executor, *reservationExecutor) {
 		dispatcher:     dispatch.New[*fscache.FuncSvc](logger, 0),
 	}
 	e.isLeader.Store(true)
+	e.cachesSynced.Store(true)
 	return e, r
 }
 

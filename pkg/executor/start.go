@@ -211,18 +211,22 @@ func (c *executorControllers) markSyncedWhenCachesWarm(ctx context.Context) {
 }
 
 // executorAPIServer serves the executor HTTP API (getServiceForFunction plus the
-// /healthz and /readyz probes) on every replica, so non-leaders report
-// not-ready and are kept out of the Service endpoints.
+// health and readiness probes) on every replica. In HA mode it also
+// reconciles the Service endpoint with the current Lease holder.
 type executorAPIServer struct {
 	api      *Executor
 	port     int
 	listener net.Listener
+	routes   *executorRoutes
 }
 
 func (a *executorAPIServer) NeedLeaderElection() bool { return false }
 
 func (a *executorAPIServer) Start(ctx context.Context) error {
 	gm, ctx := errgroup.WithContext(ctx)
+	if a.routes != nil {
+		gm.Go(func() error { a.routes.run(ctx, a.api); return nil })
+	}
 	a.api.Serve(ctx, gm, a.port, a.listener)
 	return gm.Wait()
 }
@@ -392,7 +396,7 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 		Metrics:                       metricsserver.Options{BindAddress: metricsBind},
 		HealthProbeBindAddress:        "0", // /healthz + /readyz stay on the API mux (port)
 		LeaderElection:                leaderElectionEnabled,
-		LeaderElectionID:              "fission-executor",
+		LeaderElectionID:              executorLease,
 		LeaderElectionReleaseOnCancel: true,
 		Logger:                        logger,
 	})
@@ -497,7 +501,17 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 	if err := crMgr.Add(controllers); err != nil {
 		return fmt.Errorf("unable to add executor controllers: %w", err)
 	}
-	if err := crMgr.Add(&executorAPIServer{api: api, port: opts.Port, listener: opts.Listener}); err != nil {
+	server := &executorAPIServer{api: api, port: opts.Port, listener: opts.Listener}
+	if ips := os.Getenv("EXECUTOR_SERVICE_POD_IPS"); ips != "" {
+		if !leaderElectionEnabled {
+			return fmt.Errorf("executor Service publication requires leader election")
+		}
+		server.routes, err = newExecutorRoutes(kubernetesClient, os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"), os.Getenv("POD_UID"), ips)
+		if err != nil {
+			return err
+		}
+	}
+	if err := crMgr.Add(server); err != nil {
 		return fmt.Errorf("unable to add executor api server: %w", err)
 	}
 

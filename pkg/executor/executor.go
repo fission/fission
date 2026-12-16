@@ -44,6 +44,7 @@ type (
 		leaderElection bool
 		isLeader       atomic.Bool
 		cachesSynced   atomic.Bool
+		replicaReady   atomic.Bool
 	}
 )
 

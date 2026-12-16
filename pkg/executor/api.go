@@ -306,12 +306,28 @@ func (executor *Executor) healthHandler(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusOK)
 }
 
-// readyzHandler reports readiness for the executor Service. It returns 200 only
-// when this replica is the leader (or leader election is disabled) AND its
-// informer caches have synced. Non-leaders report 503 so the kubelet keeps
-// them out of the Service endpoints, routing all traffic to the leader; the
-// standby is ready to take over the moment it wins the lease. /healthz stays a
-// cheap liveness check.
+// Reject stale connections before the cache-hit, capacity and tap paths.
+func (executor *Executor) requireLeader(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probe := r.URL.Path == "/healthz" || r.URL.Path == "/readyz" || r.URL.Path == "/replica-readyz"
+		if executor.leaderElection && !probe && (!executor.isLeader.Load() || !executor.cachesSynced.Load()) {
+			http.Error(w, "executor leader unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (executor *Executor) replicaReadyHandler(w http.ResponseWriter, _ *http.Request) {
+	if !executor.replicaReady.Load() {
+		http.Error(w, "waiting for the executor leader endpoint", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// readyzHandler reports RPC readiness. In a multi-replica Deployment
+// the standby passes /replica-readyz but continues to fail /readyz.
 func (executor *Executor) readyzHandler(w http.ResponseWriter, r *http.Request) {
 	if executor.leaderElection && !executor.isLeader.Load() {
 		http.Error(w, "not leader", http.StatusServiceUnavailable)
@@ -374,19 +390,19 @@ func (executor *Executor) GetHandler() http.Handler {
 	// forge requests on other Fission internal channels (storagesvc, fetcher,
 	// builder, router-internal). An empty master means the underlying Verifier
 	// short-circuits to pass-through, preserving backwards compatibility for
-	// installs with internalAuth disabled. /healthz and /readyz are bypassed so
+	// installs with internalAuth disabled. The probe paths are bypassed so
 	// kubelet probes continue to pass without signing. See
 	// docs/internal-auth/00-design.md.
 	master := []byte(os.Getenv("FISSION_INTERNAL_AUTH_SECRET"))
 	masterOld := []byte(os.Getenv("FISSION_INTERNAL_AUTH_SECRET_OLD"))
 	verifier := hmacauth.ServiceVerifier(master, masterOld, hmacauth.ServiceExecutor, hmacauth.VerifierOpts{
 		SkewSec:      60,
-		Bypass:       []string{"/healthz", "/readyz"},
+		Bypass:       []string{"/healthz", "/readyz", "/replica-readyz"},
 		MaxBodyBytes: hmacauth.DefaultMaxBodyBytes,
 		Logger:       executor.logger.WithName("hmac"),
 	})
 	m := httpmux.New(
-		httpmux.WithMiddleware(verifier),
+		httpmux.WithMiddleware(verifier, executor.requireLeader),
 		httpmux.WithMetrics(metrics.HTTPRecorder{}),
 	)
 	m.HandleFunc("/v2/getServiceForFunction", executor.getServiceForFunctionAPI).Methods("POST")
@@ -396,6 +412,7 @@ func (executor *Executor) GetHandler() http.Handler {
 	m.HandleFunc("/v2/debugInfo", executor.dumpDebugInfo).Methods("GET")
 	m.HandleFunc("/healthz", executor.healthHandler).Methods("GET")
 	m.HandleFunc("/readyz", executor.readyzHandler).Methods("GET")
+	m.HandleFunc("/replica-readyz", executor.replicaReadyHandler).Methods("GET")
 	return m.Handler()
 }
 
