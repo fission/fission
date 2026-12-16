@@ -18,7 +18,6 @@ import (
 	"github.com/fission/fission/pkg/oci"
 	"github.com/fission/fission/pkg/utils"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
-	"github.com/fission/fission/pkg/utils/uuid"
 )
 
 // fetchOCI materializes an OCI deployment archive (RFC-0001 Path A): it pulls
@@ -28,7 +27,7 @@ import (
 // storePath-exists early-exit in Fetch keeps fetches idempotent. KeepArchive
 // and checksums don't apply: there is no archive file, and integrity pinning
 // is the OCI digest.
-func (fetcher *Fetcher) fetchOCI(ctx context.Context, pkg *fv1.Package, oa *fv1.OCIArchive, storePath string) (int, error) {
+func (fetcher *Fetcher) fetchOCI(ctx context.Context, pkg *fv1.Package, oa *fv1.OCIArchive, stage, storePath string) (int, error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
 	otelUtils.SpanTrackEvent(ctx, "fetchOCIImage", otelUtils.GetAttributesForPackage(pkg)...)
 
@@ -38,24 +37,19 @@ func (fetcher *Fetcher) fetchOCI(ctx context.Context, pkg *fv1.Package, oa *fv1.
 		return http.StatusInternalServerError, err
 	}
 
-	tmpDir := uuid.NewString()
-	err = oci.ExtractImage(ctx, oa.Image, fetcher.sharedVolumePath, tmpDir, oci.ExtractOptions{
+	const tmpDir = "unpacked"
+	err = oci.ExtractImage(ctx, oa.Image, stage, tmpDir, oci.ExtractOptions{
 		SubPath:            oa.SubPath,
 		Digest:             oa.Digest,
 		Keychain:           keychain,
 		InsecureRegistries: insecureRegistriesFromEnv(),
 	})
 	if err != nil {
-		// Best-effort cleanup; an orphaned tmp dir is harmless (never
-		// referenced again) but wastes volume space.
-		if rmErr := os.RemoveAll(filepath.Join(fetcher.sharedVolumePath, tmpDir)); rmErr != nil {
-			logger.Error(rmErr, "error cleaning up partial extraction", "dir", tmpDir)
-		}
 		logger.Error(err, "error extracting OCI image", "image", oa.Image)
 		return http.StatusInternalServerError, fmt.Errorf("error extracting OCI image %s: %w", oa.Image, err)
 	}
 
-	if err := fetcher.rename(filepath.Join(fetcher.sharedVolumePath, tmpDir), storePath); err != nil {
+	if err := fetcher.publishFetch(ctx, filepath.Join(stage, tmpDir), storePath); err != nil {
 		logger.Error(err, "error renaming extracted image", "original_path", tmpDir, "rename_path", storePath)
 		return http.StatusInternalServerError, err
 	}

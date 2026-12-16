@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -48,6 +49,7 @@ import (
 
 type (
 	Fetcher struct {
+		publishMu        sync.Mutex // serializes only the destination check and rename
 		logger           logr.Logger
 		sharedVolumePath string
 		sharedSecretPath string
@@ -377,11 +379,18 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 		return http.StatusOK, nil
 	}
 
-	tmpPath, err := utils.RootJoin(fetcher.sharedVolumePath, storePath+".tmp")
+	// A retry can overlap the original download. Sharing a temporary file
+	// lets an earlier writer change an artifact even after its rename.
+	stage, err := os.MkdirTemp(fetcher.sharedVolumePath, ".fission-fetch-")
 	if err != nil {
-		logger.Error(err, "filename", req.Filename)
-		return http.StatusBadRequest, fmt.Errorf("%w, request: %v", err, req)
+		return http.StatusInternalServerError, fmt.Errorf("creating fetch directory: %w", err)
 	}
+	defer func() {
+		if err := os.RemoveAll(stage); err != nil {
+			logger.Error(err, "cleaning fetch directory")
+		}
+	}()
+	tmpPath := filepath.Join(stage, "archive.tmp")
 
 	if req.FetchType == fv1.FETCH_URL {
 		otelUtils.SpanTrackEvent(ctx, "fetch_url", otelUtils.MapToAttributes(map[string]string{
@@ -424,7 +433,7 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 		// OCI archives (RFC-0001) have their own pull/extract path; the
 		// literal/url/zip handling below is tarball-specific.
 		if archive.OCI != nil {
-			return fetcher.fetchOCI(ctx, pkg, archive.OCI, storePath)
+			return fetcher.fetchOCI(ctx, pkg, archive.OCI, stage, storePath)
 		}
 
 		// get package data as literal or by url
@@ -480,9 +489,11 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 	}
 
 	// checking if file is a zip
-	if match, _ := utils.IsZipInRoot(ctx, fetcher.sharedVolumePath, tmpPath); match && !req.KeepArchive {
+	if match, err := utils.IsZipInRoot(ctx, fetcher.sharedVolumePath, tmpPath); err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("checking archive: %w", err)
+	} else if match && !req.KeepArchive {
 		// unarchive tmp file to a tmp unarchive path
-		tmpUnarchivePath := filepath.Join(fetcher.sharedVolumePath, uuid.NewString())
+		tmpUnarchivePath := filepath.Join(stage, "unpacked")
 		err := utils.UnarchiveInRoot(ctx, fetcher.sharedVolumePath, tmpPath, tmpUnarchivePath)
 		if err != nil {
 			logger.Error(err, "error unarchive", "archive_location", tmpPath,
@@ -494,7 +505,7 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 	}
 
 	// move tmp file to requested filename
-	err = fetcher.rename(tmpPath, storePath)
+	err = fetcher.publishFetch(ctx, tmpPath, storePath)
 	if err != nil {
 		logger.Error(err, "error renaming file", "original_path", tmpPath,
 			"rename_path", storePath)
@@ -817,8 +828,19 @@ func writeUploadResponse(logger logr.Logger, w http.ResponseWriter, resp *Archiv
 	}
 }
 
-func (fetcher *Fetcher) rename(src string, dst string) error {
-	// src and dst are always under the shared volume; confine the rename to it.
+// publishFetch keeps the first successful fetch for a destination, as
+// the cache check at the start of Fetch does for sequential requests.
+func (fetcher *Fetcher) publishFetch(ctx context.Context, src, dst string) error {
+	fetcher.publishMu.Lock()
+	defer fetcher.publishMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := utils.RootStat(fetcher.sharedVolumePath, dst); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("checking fetch destination: %w", err)
+	}
 	err := utils.RootRename(fetcher.sharedVolumePath, src, dst)
 	if err != nil {
 		return fmt.Errorf("failed to move file: %w", err)
