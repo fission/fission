@@ -6,6 +6,7 @@ package poolmgr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -16,6 +17,8 @@ import (
 	"github.com/fission/fission/pkg/executor/util"
 	"github.com/fission/fission/pkg/versioning"
 )
+
+var errNoSnapshot = errors.New("no snapshot for function")
 
 const configRevisionAnnotation = util.ConfigRevisionAnnotation
 
@@ -84,5 +87,5 @@ func (gpm *GenericPoolManager) adoptionSpec(ctx context.Context, fn *fv1.Functio
 			return &v.Spec.Snapshot, nil
 		}
 	}
-	return nil, fmt.Errorf("no snapshot for function %s/%s generation %d", fn.Namespace, fn.Name, generation)
+	return nil, fmt.Errorf("%w %s/%s generation %d", errNoSnapshot, fn.Namespace, fn.Name, generation)
 }

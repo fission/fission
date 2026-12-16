@@ -41,16 +41,18 @@ const (
 // at executor startup to re-stamp pre-existing objects with the new instance ID;
 // pass the executor type's *throttled* createFunction so adopt single-flights
 // with the Function reconciler rather than racing it. A list error in one
-// namespace is logged and skipped rather than aborting the whole sweep.
+// namespace does not abort the other namespaces. Report any incomplete
+// adoption to the caller so it can suppress the orphan sweep.
 func AdoptFunctions(ctx context.Context, logger logr.Logger, fissionClient versioned.Interface,
 	executorType fv1.ExecutorType, create func(context.Context, *fv1.Function) error,
-) {
+) error {
+	var listErr error
 	g := new(errgroup.Group)
 	g.SetLimit(adoptConcurrency)
 	for _, namespace := range utils.DefaultNSResolver().FissionResourceNamespaces() {
 		fnList, err := fissionClient.CoreV1().Functions(namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			logger.Error(err, "error listing functions to adopt", "namespace", namespace)
+			listErr = errors.Join(listErr, fmt.Errorf("listing functions in %s: %w", namespace, err))
 			continue
 		}
 		for i := range fnList.Items {
@@ -65,14 +67,14 @@ func AdoptFunctions(ctx context.Context, logger logr.Logger, fissionClient versi
 				if err := create(ctx, fn); err != nil {
 					logger.Error(err, "failed to adopt resources for function",
 						"function", fn.Name, "namespace", fn.Namespace)
-					return nil
+					return fmt.Errorf("adopting %s/%s: %w", fn.Namespace, fn.Name, err)
 				}
 				logger.Info("adopted resources for function", "function", fn.Name, "namespace", fn.Namespace)
 				return nil
 			})
 		}
 	}
-	_ = g.Wait()
+	return errors.Join(listErr, g.Wait(), ctx.Err())
 }
 
 // ApplyImagePullSecret applies image pull secret to the give pod spec.

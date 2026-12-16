@@ -5,8 +5,8 @@
 package poolmgr
 
 import (
+	"context"
 	"fmt"
-	"sync"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -85,7 +85,7 @@ func runAdoptWithEnv(t *testing.T, pod *apiv1.Pod, env fv1.Environment, fissionO
 		fsCache:          fscache.MakeFunctionServiceCache(logr.Discard()),
 	}
 	envMap := map[string]fv1.Environment{pod.Namespace + "/env1": env}
-	var wg sync.WaitGroup
+	var wg adoptionPass
 	gpm.adoptSpecializedPods(t.Context(), &wg, envMap)
 	wg.Wait()
 	return gpm
@@ -303,7 +303,7 @@ func TestD1ClaimedPodsReachable(t *testing.T) {
 	}
 	envs := map[string]fv1.Environment{"default/env1": {Name: "env1", Namespace: "default"}}
 	adopt := func() {
-		var wg sync.WaitGroup
+		var wg adoptionPass
 		gpm.adoptSpecializedPods(t.Context(), &wg, envs)
 		wg.Wait()
 	}
@@ -351,7 +351,7 @@ func TestAdoptRetainAndCPU(t *testing.T) {
 		instanceID:       "inst-1",
 		fsCache:          fscache.MakeFunctionServiceCache(logr.Discard()),
 	}
-	var wg sync.WaitGroup
+	var wg adoptionPass
 	gpm.adoptSpecializedPods(t.Context(), &wg, map[string]fv1.Environment{"default/env1": {Name: "env1", Namespace: "default"}})
 	wg.Wait()
 	idle, err := gpm.fsCache.ListOldForPool(-1, nil)
@@ -406,7 +406,7 @@ func TestAdoptPodReplacement(t *testing.T) {
 	})
 	gpm := &GenericPoolManager{logger: logr.Discard(), kubernetesClient: kc, nsResolver: utils.DefaultNSResolver(),
 		instanceID: "new", fsCache: fscache.MakeFunctionServiceCache(logr.Discard())}
-	var wg sync.WaitGroup
+	var wg adoptionPass
 	gpm.adoptSpecializedPods(t.Context(), &wg, map[string]fv1.Environment{"default/env1": {Name: "env1", Namespace: "default"}})
 	wg.Wait()
 	require.NotEmpty(t, kc.Actions())
@@ -465,7 +465,7 @@ func TestAdoptConfiguration(t *testing.T) {
 			gpm := &GenericPoolManager{logger: logr.Discard(), kubernetesClient: k8sfake.NewSimpleClientset(pod),
 				crClient: cache.WithObjects(fn).Build(), nsResolver: utils.DefaultNSResolver(),
 				instanceID: "new", fsCache: fscache.MakeFunctionServiceCache(logr.Discard())}
-			var wg sync.WaitGroup
+			var wg adoptionPass
 			gpm.adoptSpecializedPods(t.Context(), &wg, map[string]fv1.Environment{"default/env1": {Name: "env1", Namespace: "default"}})
 			wg.Wait()
 			_, cached := gpm.fsCache.PodToFsvc.Load(pod.Name)
@@ -509,4 +509,50 @@ func TestConfigRevision(t *testing.T) {
 	assert.NotEqual(t, before, marker())
 	spec.Secrets = nil
 	assert.Empty(t, marker())
+}
+
+func TestPoolAdoptionCompleteness(t *testing.T) {
+	for _, tc := range []struct{ name, verb, resource string }{
+		{"healthy", "", ""},
+		{"missing environment", "", ""},
+		{"environment list", "list", "environments"},
+		{"image deployment list", "list", "deployments"},
+		{"pod list", "list", "pods"},
+		{"warm pod stamp", "patch", "pods"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := specializedAdoptPod("warm", "default", "fn-uid", "2")
+			pod.UID = "pod-uid"
+			pod.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] = "previous"
+			if tc.name != "missing environment" {
+				pod.Labels["managed"] = "true"
+			}
+			kube := k8sfake.NewSimpleClientset(pod)
+			fc := fissionfake.NewSimpleClientset()
+			gpm := &GenericPoolManager{
+				logger: logr.Discard(), kubernetesClient: kube, fissionClient: fc,
+				nsResolver: utils.DefaultNSResolver(), instanceID: "next",
+			}
+			fail := func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, context.DeadlineExceeded }
+			if tc.resource == "environments" {
+				fc.PrependReactor(tc.verb, tc.resource, fail)
+			} else if tc.verb != "" {
+				kube.PrependReactor(tc.verb, tc.resource, fail)
+			}
+			err := gpm.AdoptExistingResources(t.Context())
+			if tc.verb != "" {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				return
+			}
+			require.NoError(t, err)
+			gpm.CleanupOldExecutorObjects(t.Context())
+			current, err := kube.CoreV1().Pods("default").Get(t.Context(), pod.Name, metav1.GetOptions{})
+			if tc.name == "missing environment" {
+				assert.True(t, apierrors.IsNotFound(err))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "next", current.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
+		})
+	}
 }

@@ -193,7 +193,7 @@ func (c *executorControllers) Start(ctx context.Context) error {
 	idleReaper := idle.NewReaper(c.logger, strategies...)
 	gm.Go(func() error { idleReaper.Start(ctx); return nil })
 
-	runAdoptCleanup(ctx, c.executorTypes, c.adoptResources)
+	runAdoptCleanup(ctx, c.logger, c.executorTypes, c.adoptResources)
 
 	// The manager already started the cache. Keep sync and shutdown
 	// in this runnable so a late sync cannot restore readiness after exit.
@@ -238,12 +238,15 @@ const adoptCleanupMaxWait = 30 * time.Second
 
 // runAdoptCleanup adopts pre-existing resources (optional) and cleans up stale
 // executor objects. Runs on the leader.
-func runAdoptCleanup(ctx context.Context, executorTypes map[fv1.ExecutorType]executortype.ExecutorType, adopt bool) {
+func runAdoptCleanup(ctx context.Context, logger logr.Logger, executorTypes map[fv1.ExecutorType]executortype.ExecutorType, adopt bool) {
 	wg := &sync.WaitGroup{}
-	for _, et := range executorTypes {
+	for kind, et := range executorTypes {
 		wg.Go(func() {
 			if adopt {
-				et.AdoptExistingResources(ctx)
+				if err := et.AdoptExistingResources(ctx); err != nil {
+					logger.Error(err, "skipping orphan cleanup after incomplete adoption", "executorType", kind)
+					return
+				}
 			}
 			if ctx.Err() == nil {
 				et.CleanupOldExecutorObjects(ctx)

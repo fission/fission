@@ -196,8 +196,8 @@ func (caaf *Container) RefreshFuncPods(ctx context.Context, logger logr.Logger, 
 // re-stamps existing objects on its initial sync — single-flight per function
 // UID instead of racing on the in-place Update (which previously produced
 // resourceVersion conflicts that tripped fnCreate's destroy-on-error path).
-func (caaf *Container) AdoptExistingResources(ctx context.Context) {
-	executorUtils.AdoptFunctions(ctx, caaf.logger, caaf.fissionClient, fv1.ExecutorTypeContainer,
+func (caaf *Container) AdoptExistingResources(ctx context.Context) error {
+	return executorUtils.AdoptFunctions(ctx, caaf.logger, caaf.fissionClient, fv1.ExecutorTypeContainer,
 		func(ctx context.Context, fn *fv1.Function) error {
 			_, err := caaf.createFunction(ctx, fn)
 			return err

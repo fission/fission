@@ -67,6 +67,10 @@ The overlap-free rollout exists because the executor is a single-writer control 
 It is expressed within `RollingUpdate` rather than as `type: Recreate` because a live Deployment carries a defaulted `rollingUpdate` block that the API forbids alongside `Recreate` — flipping the type fails validation on every existing install.
 The cost is a bounded executor-down window per upgrade (≲60s): warm poolmgr and newdeploy traffic keep serving throughout (neither needs a live executor); only cold starts wait for the new one.
 Adoption means the executor re-stamps the previous instance's pods and Deployments in place (same UID) instead of recreating them.
+With adoption enabled, a failed adoption pass skips the startup orphan sweep for the affected executor type.
+This preserves live resources that still carry the previous instance ID.
+Orphans can remain until a later successful startup.
+Other executor types can complete their own sweeps.
 Opt-outs: `executor.strategy` and `executor.adoptExistingResources`.
 For a single executor with leader election enabled, keep `maxUnavailable: 1` so the old leader can release the Lease.
 One caveat rides the first upgrade to this release: pods born under the previous release carry no environment-generation label, so an environment updated during that same upgrade window keeps its old pods until the idle reaper or a function update recycles them.

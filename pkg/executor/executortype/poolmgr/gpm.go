@@ -584,31 +584,43 @@ func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logg
 	return nil
 }
 
-func (gpm *GenericPoolManager) AdoptExistingResources(ctx context.Context) {
-	wg := &sync.WaitGroup{}
+// Keep processing independent pools and pods after a failure. The
+// first error prevents a partial pass from authorizing a broad sweep.
+type adoptionPass struct {
+	sync.WaitGroup
+	once sync.Once
+	err  error
+}
+
+func (a *adoptionPass) fail(err error) {
+	if err != nil {
+		a.once.Do(func() { a.err = err })
+	}
+}
+
+func (gpm *GenericPoolManager) AdoptExistingResources(ctx context.Context) error {
+	wg := &adoptionPass{}
 
 	envMap := gpm.adoptPools(ctx, wg)
 	gpm.adoptPerImagePoolDeployments(ctx, wg)
-	gpm.adoptFunctionServices(ctx, wg)
+	gpm.adoptFunctionServices(ctx, &wg.WaitGroup)
 	gpm.adoptSpecializedPods(ctx, wg, envMap)
 
 	wg.Wait()
+	return errors.Join(wg.err, ctx.Err())
 }
 
 // adoptPools re-creates (and thereby re-stamps) each environment's plain warm
 // pool, and returns the env map keyed by namespace/name for the specialized-pod
 // adoption pass.
-func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *sync.WaitGroup) map[string]fv1.Environment {
+func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *adoptionPass) map[string]fv1.Environment {
 	envMap := make(map[string]fv1.Environment)
 
 	for _, namespace := range utils.DefaultNSResolver().FissionResourceNamespaces() {
 		envs, err := gpm.fissionClient.CoreV1().Environments(namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			// continue, not return: a truncated envMap is not merely
-			// incomplete — every specialized pod whose env is missing from it
-			// fails adoption, goes unstamped, and is DELETED by the cleanup
-			// pass that follows. One namespace's transient list failure must
-			// not cost another namespace its warm pods.
+			// Other namespaces can still adopt their warm pods.
+			wg.fail(err)
 			gpm.logger.Error(err, "error getting environment list", "namespace", namespace)
 			continue
 		}
@@ -620,6 +632,7 @@ func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *sync.WaitGrou
 				wg.Go(func() {
 					_, created, err := gpm.getPool(&request{ctx: ctx, env: &env})
 					if err != nil {
+						wg.fail(err)
 						gpm.logger.Error(err, "adopt pool failed")
 					}
 					if created {
@@ -642,7 +655,7 @@ func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *sync.WaitGrou
 // refreshes their annotation — and the post-adopt reaper deletes any poolmgr
 // deployment with a stale instanceID. Adopt them in place here; the pool object
 // re-attaches to the deployment on the next request for its image.
-func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context, wg *sync.WaitGroup) {
+func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context, wg *adoptionPass) {
 	l := map[string]string{
 		fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypePoolmgr),
 	}
@@ -653,6 +666,7 @@ func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context,
 			LabelSelector: perImageSelector,
 		})
 		if err != nil {
+			wg.fail(err)
 			gpm.logger.Error(err, "error listing per-image pool deployments for adoption", "namespace", namespace)
 			continue
 		}
@@ -666,6 +680,7 @@ func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context,
 				patch := fmt.Sprintf(`{"metadata":{"uid":%q,"annotations":{"%s":%q}}}`, depl.UID, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
 				adopted, err := gpm.kubernetesClient.AppsV1().Deployments(depl.Namespace).Patch(ctx, depl.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 				if err != nil {
+					wg.fail(err)
 					gpm.logger.Error(err, "error adopting per-image pool deployment", "deployment", depl.Name, "ns", depl.Namespace)
 					return
 				}
@@ -682,7 +697,7 @@ func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context,
 // adoptSpecializedPods re-stamps every active poolmgr pod's instanceID annotation
 // and re-registers specialized pods (managed=false) into the fsCache from their
 // labels/annotations, so functions keep being served across an executor restart.
-func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *sync.WaitGroup, envMap map[string]fv1.Environment) {
+func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *adoptionPass, envMap map[string]fv1.Environment) {
 	l := map[string]string{
 		fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypePoolmgr),
 	}
@@ -699,6 +714,7 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 		})
 
 		if err != nil {
+			wg.fail(err)
 			gpm.logger.Error(err, "error getting pod list", "namespace", namespace)
 			continue
 		}
@@ -727,16 +743,15 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 				// stamping first and then failing a check minted a class of
 				// pods that were protected from cleanup but never registered
 				// in fsCache — invisible to the idle reaper, leaked until a
-				// human noticed. An unstamped pod that fails adoption is
-				// recycled by the post-adopt cleanup pass, which is the
-				// correct fate for it.
+				// human noticed. Confirmed stale pods stay unstamped for cleanup.
+				// Transient read or write errors suppress the sweep.
 				stamp := func(p *apiv1.Pod) (*apiv1.Pod, bool) {
 					// Preserve the UID read with the function labels and address.
 					// A replacement cannot inherit the listed pod's cache entry.
 					patch := fmt.Sprintf(`{"metadata":{"uid":%q,"annotations":{"%s":%q}}}`, p.UID, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
 					claimed, perr := gpm.kubernetesClient.CoreV1().Pods(p.Namespace).Patch(ctx, p.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 					if perr != nil {
-						// just log the error since it won't affect the function serving
+						wg.fail(perr)
 						gpm.logger.Error(perr, "error patching executor instance ID of pod", "pod", p.Name, "ns", p.Namespace)
 						return nil, false
 					}
@@ -786,6 +801,9 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 				if parseErr != nil || fnGen <= 0 {
 					live, err := gpm.fissionClient.CoreV1().Functions(fnNS).Get(ctx, fnName, metav1.GetOptions{})
 					if err != nil || string(live.UID) != fnUID {
+						if err != nil && !k8serrors.IsNotFound(err) {
+							wg.fail(err)
+						}
 						gpm.logger.Info("cannot verify legacy pod owner", "pod", pod.Name, "function", fnName, "namespace", fnNS, "error", err)
 						return
 					}
@@ -794,6 +812,9 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 				} else if gpm.crClient != nil {
 					key := client.ObjectKey{Namespace: fnNS, Name: fnName}
 					if err := gpm.crClient.Get(ctx, key, &fn); err != nil || string(fn.UID) != fnUID {
+						if err != nil && !k8serrors.IsNotFound(err) {
+							wg.fail(err)
+						}
 						gpm.logger.Info("cannot verify pod owner", "pod", pod.Name, "function", fnName, "namespace", fnNS, "error", err)
 						return
 					}
@@ -804,11 +825,15 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 				if gpm.crClient != nil {
 					spec, err := gpm.adoptionSpec(ctx, &fn, fnGen)
 					if err != nil {
+						if !errors.Is(err, errNoSnapshot) {
+							wg.fail(err)
+						}
 						gpm.logger.V(1).Info("cannot verify pod generation", "pod", pod.Name, "reason", err.Error())
 						return
 					}
 					revision, err := configRevision(ctx, gpm.crClient, fnNS, spec)
 					if err != nil || revision != pod.Annotations[configRevisionAnnotation] {
+						wg.fail(err)
 						gpm.logger.Info("skipping pod with changed or unverified configuration", "pod", pod.Name, "namespace", pod.Namespace)
 						return
 					}
