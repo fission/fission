@@ -78,6 +78,17 @@ func buildPackage(ctx context.Context, logger logr.Logger, fissionClient version
 		return nil, e, ferror.MakeError(http.StatusInternalServerError, e)
 	}
 
+	buildCmd := pkg.Spec.BuildCommand
+	if len(buildCmd) == 0 {
+		buildCmd = env.Spec.Builder.Command
+	}
+
+	// Protect builds that still run a previous builder image. Its HTTP
+	// handler accepts arbitrary commands. Check before staging source.
+	if _, _, err := builder.ResolveBuildCommand(buildCmd, env.Spec.Builder.Command); err != nil {
+		return nil, err.Error(), ferror.MakeError(ferror.ErrorInvalidArgument, err.Error())
+	}
+
 	// Dial address only (never a Service object name — those cannot contain
 	// dots). Absolute FQDN so every build's fetcher/builder calls skip the
 	// resolv.conf search-path walk; see utils.ServiceFQDN.
@@ -129,11 +140,6 @@ func buildPackage(ctx context.Context, logger logr.Logger, fissionClient version
 		logger.Error(err, e)
 		e = fmt.Sprintf("%s: %v", e, err)
 		return nil, e, ferror.MakeError(http.StatusInternalServerError, e)
-	}
-
-	buildCmd := pkg.Spec.BuildCommand
-	if len(buildCmd) == 0 {
-		buildCmd = env.Spec.Builder.Command
 	}
 
 	pkgBuildReq := &builder.PackageBuildRequest{

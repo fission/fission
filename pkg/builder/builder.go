@@ -16,6 +16,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/dchest/uniuri"
 	"github.com/go-logr/logr"
@@ -35,21 +36,10 @@ const (
 	defaultBuildCommand = "/build"
 )
 
-// shellMetacharacters are characters that can change the meaning of a command
-// when interpreted by a shell. The builder uses os/exec which does not invoke a
-// shell, so these characters can never serve a legitimate purpose in a build
-// command — rejecting them up front closes off the command-injection attack
-// surface even if a downstream caller ever wraps the command in `sh -c`.
-const shellMetacharacters = ";|&`$()<>\n\r"
-
 type (
 	PackageBuildRequest struct {
 		SrcPkgFilename string `json:"srcPkgFilename"`
-		// Command for builder to run with.
-		// A build command consists of commands, parameters and environment variables.
-		// For now, two environment variables are supported:
-		// 1. SRC_PKG: path to source package directory
-		// 2. DEPLOY_PKG: path to deployment package directory
+		// BuildCommand selects a supported build entry point.
 		BuildCommand string `json:"command"`
 	}
 
@@ -61,6 +51,7 @@ type (
 	Builder struct {
 		logger           logr.Logger
 		sharedVolumePath string
+		imageCommand     string
 	}
 )
 
@@ -68,6 +59,7 @@ func MakeBuilder(logger logr.Logger, sharedVolumePath string) *Builder {
 	return &Builder{
 		logger:           logger.WithName("builder"),
 		sharedVolumePath: sharedVolumePath,
+		imageCommand:     os.Getenv("FISSION_BUILDER_COMMAND"),
 	}
 }
 
@@ -81,22 +73,25 @@ func sanitizeBuildLogLine(s string) string {
 	return buildLogReplacer.Replace(s)
 }
 
-// resolveBuildCommand parses a build-command string supplied by the caller.
-// An empty string falls back to defaultBuildCommand with no arguments.
-// A non-empty string is split on whitespace; the first token is the executable
-// and the remainder are arguments. Shell metacharacters anywhere in the input
-// are rejected — os/exec does not invoke a shell, so they can only ever be a
-// confused-deputy attempt.
-func resolveBuildCommand(cmd string) (string, []string, error) {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
+// ResolveBuildCommand returns only fixed commands or an absolute wrapper
+// approved by the Environment owner (manager) or image owner (builder).
+// Never parse an RPC or Package value into an executable or argument list.
+func ResolveBuildCommand(request, approved string) (string, []string, error) {
+	switch request {
+	case "", "/build":
 		return defaultBuildCommand, nil, nil
+	case "build", "/usr/local/bin/build":
+		return "/usr/local/bin/build", nil, nil
+	case "./build.sh":
+		return "./build.sh", nil, nil
+	case "sh build.sh":
+		return "/bin/sh", []string{"./build.sh"}, nil
 	}
-	if i := strings.IndexAny(cmd, shellMetacharacters); i >= 0 {
-		return "", nil, fmt.Errorf("contains shell metacharacter %q", cmd[i:i+1])
+	if request == approved && path.IsAbs(approved) && path.Clean(approved) == approved &&
+		strings.IndexFunc(approved, unicode.IsSpace) < 0 && !strings.ContainsAny(approved, "\x00;|&`$()<>") {
+		return approved, nil, nil
 	}
-	parts := strings.Fields(cmd)
-	return parts[0], parts[1:], nil
+	return "", nil, errors.New("unsupported build command: use build, /build, ./build.sh, sh build.sh or an approved absolute wrapper")
 }
 
 func (builder *Builder) VersionHandler(w http.ResponseWriter, r *http.Request) {
@@ -151,6 +146,10 @@ func (builder *Builder) Handler(w http.ResponseWriter, r *http.Request) {
 		"srcPkgFilename", req.SrcPkgFilename,
 		"buildCommandLen", len(req.BuildCommand))
 
+	if !validSourceName(req.SrcPkgFilename) {
+		builder.reply(r.Context(), w, "", "error: invalid source filename", http.StatusBadRequest)
+		return
+	}
 	logger.V(1).Info("starting build")
 	srcPkgPath, err := utils.RootJoin(builder.sharedVolumePath, req.SrcPkgFilename)
 	if err != nil {
@@ -166,7 +165,7 @@ func (builder *Builder) Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	buildCmd, buildArgs, err := resolveBuildCommand(req.BuildCommand)
+	buildCmd, buildArgs, err := ResolveBuildCommand(req.BuildCommand, builder.imageCommand)
 	if err != nil {
 		logger.Error(err, "rejecting build request")
 		builder.reply(r.Context(), w, "", fmt.Sprintf("error: invalid buildCommand: %s", err.Error()), http.StatusBadRequest)
@@ -262,11 +261,24 @@ func (builder *Builder) build(ctx context.Context, command string, args []string
 	if fi.IsDir() {
 		cmd.Dir = srcPkgPath
 	} else {
+		// A script must belong to the source directory. Never run a
+		// build.sh from the shared parent of a single-file package.
+		if command == "./build.sh" || len(args) > 0 && args[0] == "./build.sh" {
+			return "", errors.New("build.sh requires a source directory")
+		}
 		cmd.Dir = path.Dir(srcPkgPath)
 	}
 
 	// set env variables for build command
-	cmd.Env = append(os.Environ(),
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "FISSION_BUILDER_KEY", "FISSION_BUILDER_KEY_OLD", "FISSION_INTERNAL_AUTH_SECRET", "FISSION_INTERNAL_AUTH_SECRET_OLD":
+			continue
+		}
+		cmd.Env = append(cmd.Env, entry)
+	}
+	cmd.Env = append(cmd.Env,
 		fmt.Sprintf("%s=%s", envSrcPkg, srcPkgPath),
 		fmt.Sprintf("%s=%s", envDeployPkg, deployPkgPath),
 	)
@@ -293,4 +305,19 @@ func (builder *Builder) build(ctx context.Context, command string, args []string
 		return output.tail(), fmt.Errorf("error waiting for cmd %q: %w", command, err)
 	}
 	return output.tail(), nil
+}
+
+// The manager sends a single Package name plus a random suffix. The local
+// CLI sends "src". Leave room for the deployment suffix on the same volume.
+func validSourceName(name string) bool {
+	if name == "" || len(name) > 248 || name[0] == '.' || name[0] == '-' {
+		return false
+	}
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
 }
