@@ -5,10 +5,13 @@
 package statestore
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -331,4 +334,61 @@ func TestByStreamBlocksUnstartedSubscriptions(t *testing.T) {
 	evs, err := s.el.Read(t.Context(), stream, 0, 10)
 	require.NoError(t, err)
 	assert.Len(t, evs, 3, "no loss-free trim while any floor is unknown")
+}
+
+type failCursorOnce struct {
+	statestore.KVStore
+	afterWrite bool
+	failed     atomic.Bool
+}
+
+func (kv *failCursorOnce) Set(ctx context.Context, sc statestore.Scope, key string, value []byte, opts statestore.SetOptions) error {
+	if opts.IfVersion != nil && *opts.IfVersion > 0 && kv.failed.CompareAndSwap(false, true) {
+		if kv.afterWrite {
+			if err := kv.KVStore.Set(ctx, sc, key, value, opts); err != nil {
+				return err
+			}
+		}
+		return errors.New("cursor write interrupted")
+	}
+	return kv.KVStore.Set(ctx, sc, key, value, opts)
+}
+
+func TestIdleCursorRecovery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		afterWrite bool
+	}{
+		{"write failed", false},
+		{"response lost", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := &fnEndpoint{}
+			srv := httptest.NewServer(http.HandlerFunc(fn.handler))
+			t.Cleanup(srv.Close)
+			s := newTestProvider(t, srv.URL)
+			kv := &failCursorOnce{KVStore: s.kv, afterWrite: tc.afterWrite}
+			s.kv = kv
+			tr := testTrigger("idle", "orders", nil)
+			sub := startSub(t, s, tr)
+			publish(t, s, "orders", "", "one")
+			require.Eventually(t, kv.failed.Load, 5*time.Second, 5*time.Millisecond)
+			require.Eventually(t, func() bool { return sub.committed.Load() == 1 },
+				time.Second, 5*time.Millisecond, "idle topic must recover without another publish")
+			require.NoError(t, sub.Stop())
+			v, err := kv.Get(t.Context(), cursorScope(tr), cursorKey)
+			require.NoError(t, err)
+			assert.Equal(t, "1", string(v.Data))
+			assert.Equal(t, int64(2), v.Version)
+			resumed := startSub(t, s, tr)
+			publish(t, s, "orders", "", "two")
+			require.Eventually(t, func() bool { return resumed.committed.Load() == 2 }, 5*time.Second, 5*time.Millisecond)
+			got := fn.deliveries()
+			require.Len(t, got, 2)
+			assert.Equal(t, "one", got[0].Body)
+			assert.Equal(t, "two", got[1].Body)
+		})
+	}
 }

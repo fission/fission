@@ -17,6 +17,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
+| `cursorretry.tla` | Topic cursor recovery after the last delivery | MQ trigger |
 | `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
 | `quota.tla` | Keyspace quota under concurrent writers: check-then-act vs atomic reserve+commit against a `MaxKeys` budget | RFC-0023 `statesvc` scoped KV quota (invariant S3) |
 | `aliasgc.tla` | Retention-GC vs alias-create race: two-phase sweep, delete-time alias re-check | RFC-0025 versions/aliases GC (invariants V2/V3) |
@@ -467,6 +468,19 @@ The three failing configurations each omit one target field from the key.
 Each omission lets a request receive another target's ID.
 The model assumes atomic enqueue and distinct encodings for distinct tuples.
 The queue model below checks the atomicity assumption separately.
+
+## Topic cursor recovery
+
+`cursorretry` starts after terminal delivery of one event.
+The first cursor write fails or its response is lost.
+A second consumer can advance the cursor before an idle poll.
+The poll assumes that the store is available again and that a conflict reload succeeds.
+
+`Recovered` requires the consumer to confirm durable progress after that poll.
+`SafeTrim` keeps the retention floor at or below the durable cursor.
+`Monotonic` protects a newer commit from the other consumer.
+The failing configurations skip the retry, assume the failed write succeeded, or overwrite a newer cursor.
+`TestIdleCursorRecovery` also checks delivery after a restart.
 
 ## PostgreSQL writes without a TTL
 

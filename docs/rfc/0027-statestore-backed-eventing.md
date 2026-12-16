@@ -105,6 +105,9 @@ The classic head is one-deployment-per-MQ-type (`MESSAGE_QUEUE_TYPE` selects the
 3. 2xx → if `ResponseTopic` is set, `Publish` the response body to it; advance the in-memory cursor.
 4. Failure → retry up to `MaxRetries` with backoff; still failing → `Publish` the original payload to `ErrorTopic` (existing mqtrigger semantics) and advance anyway — **poison isolation (E5)**: one bad event cannot wedge the subscription.
 5. Persist the cursor with a CAS `KVStore.Set` after each batch, under the house Scope convention: `Scope{Namespace: ns, Owner: "messagequeuetrigger/<name>", Keyspace: "cursor"}`, value = seq, `IfVersion` for the CAS.
+   If the write fails, retry the unconfirmed cursor on the next poll, even if the topic is idle.
+   If the response was lost, the version check detects the committed write and the subscriber reloads the durable cursor.
+   Retention uses only confirmed progress.
 
 A crash between delivery and cursor persist redelivers the tail of the batch — at-least-once (E2), the same contract as every other provider.
 The CAS write makes a split-brain double-consumer (e.g. during a leadership transition) safe: both deliver (at-least-once permits it), but the cursor never regresses.

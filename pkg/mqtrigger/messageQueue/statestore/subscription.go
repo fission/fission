@@ -120,23 +120,15 @@ func (sub *subscription) run(ctx context.Context) {
 			if ctx.Err() == nil {
 				sub.logger.Error(err, "reading topic stream", "stream", sub.stream, "cursor", cursor)
 			}
-			if !sleepCtx(ctx, sub.poll) {
-				return
-			}
-			continue
-		}
-		if len(events) == 0 {
-			if !sleepCtx(ctx, sub.poll) {
-				return
-			}
-			continue
+			events = nil
 		}
 		// Gap detection: a first event above cursor+1 means retention trimmed
 		// events this subscription never delivered (an age/size backstop
 		// overriding a stalled floor). The loss already happened — surface it
 		// HERE, at the subscriber that suffered it, or "my function missed
 		// events" is undebuggable later.
-		if gap := events[0].Seq - cursor - 1; gap > 0 {
+		if len(events) > 0 && events[0].Seq > cursor+1 {
+			gap := events[0].Seq - cursor - 1
 			recordGap(ctx, gap)
 			sub.logger.Error(nil, "topic events were trimmed before delivery to this subscription",
 				"stream", sub.stream, "cursor", cursor, "resumedAt", events[0].Seq, "missed", gap)
@@ -155,10 +147,13 @@ func (sub *subscription) run(ctx context.Context) {
 			cursor = ev.Seq
 			progressed = true
 		}
-		if progressed {
-			cursor, version = sub.commit(ctx, cursor, version)
-		} else if !sleepCtx(ctx, sub.poll) {
+		if !progressed && !sleepCtx(ctx, sub.poll) {
 			return
+		}
+		// Retry an unconfirmed tail even when no new events arrive. A lost
+		// response races the persisted version and commit reloads it.
+		if cursor > sub.committed.Load() {
+			cursor, version = sub.commit(ctx, cursor, version)
 		}
 	}
 }
@@ -222,9 +217,9 @@ func (sub *subscription) commit(ctx context.Context, cursor, version int64) (int
 		}
 	}
 	if ctx.Err() == nil {
-		sub.logger.Error(err, "persisting topic cursor; will retry after redelivery", "stream", sub.stream, "cursor", cursor)
+		sub.logger.Error(err, "persisting topic cursor; will retry on the next poll", "stream", sub.stream, "cursor", cursor)
 	}
-	// Keep the local position for this session; the next commit retries the CAS.
+	// Keep the local position for this session; the next poll retries the CAS.
 	return cursor, version
 }
 
