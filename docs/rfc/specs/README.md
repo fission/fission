@@ -49,6 +49,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `kvfast.tla` | PostgreSQL writes without a TTL | Statestore |
 | `kvrow.tla` | Key expiry during PostgreSQL row and insert conflicts | Statestore |
 | `kvwait.tla` | Key expiry while waiting for a SQL connection | Statestore |
 | `queuewait.tla` | Queue visibility during SQL connection waits | Statestore |
@@ -466,6 +467,19 @@ The three failing configurations each omit one target field from the key.
 Each omission lets a request receive another target's ID.
 The model assumes atomic enqueue and distinct encodings for distinct tuples.
 The queue model below checks the atomicity assumption separately.
+
+## PostgreSQL writes without a TTL
+
+`kvfast` checks that the guarded statement returns the same version or conflict as a locked write.
+It models an absent row, an expired row, and a live version 1 with or without an expiry.
+Zero denotes a conflict.
+Another writer can replace the row before the first attempt or the fallback.
+The model assumes a statement that changes zero rows leaves the key untouched.
+It treats the fallback as atomic.
+
+The failing configurations ignore expiry, ignore the expected version, or reuse a stale decision after a concurrent change.
+`TestPostgres_KVRowWait` covers changes to the expiry during lock waits.
+`BenchmarkPostgresKVWrite` compares overwrites, conditional updates, expiring writes and creates on a local test database.
 
 ## Key expiry during PostgreSQL writes
 

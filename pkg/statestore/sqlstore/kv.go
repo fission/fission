@@ -66,10 +66,43 @@ func lockKey(ctx context.Context, tx *sql.Tx, sc statestore.Scope, key string, r
 	}
 }
 
+// tryPermanentSet avoids a transaction when neither side has an expiry.
+// PostgreSQL checks the predicate on the locked row. Zero changed rows
+// leaves the key untouched, so the caller can use the full TTL and CAS path.
+func (k *kvStore) tryPermanentSet(ctx context.Context, sc statestore.Scope, key string, val []byte, expected *int64) (bool, error) {
+	const insert = `INSERT INTO state_kv (namespace, owner, keyspace, key, value, version)
+		VALUES ($1, $2, $3, $4, $5, 1) ON CONFLICT (namespace, owner, keyspace, key) `
+	var res sql.Result
+	var err error
+	switch {
+	case expected == nil:
+		res, err = k.s.db.ExecContext(ctx, insert+`DO UPDATE SET value = excluded.value,
+			version = state_kv.version + 1 WHERE state_kv.expires_at IS NULL`,
+			sc.Namespace, sc.Owner, sc.Keyspace, key, val)
+	case *expected == 0:
+		res, err = k.s.db.ExecContext(ctx, insert+"DO NOTHING", sc.Namespace, sc.Owner, sc.Keyspace, key, val)
+	default:
+		res, err = k.s.db.ExecContext(ctx, `UPDATE state_kv SET value = $5, version = version + 1
+			WHERE namespace = $1 AND owner = $2 AND keyspace = $3 AND key = $4
+			  AND version = $6 AND expires_at IS NULL`,
+			sc.Namespace, sc.Owner, sc.Keyspace, key, val, *expected)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // Set keeps the version predicate in the write itself. PostgreSQL also
 // locks the target before computing expiry. SQLite serializes on one connection.
 func (k *kvStore) Set(ctx context.Context, sc statestore.Scope, key string, val []byte, o statestore.SetOptions) error {
 	if k.s.dialect.Name == "postgres" {
+		if o.TTL <= 0 {
+			if applied, err := k.tryPermanentSet(ctx, sc, key, val, o.IfVersion); err != nil || applied {
+				return err
+			}
+		}
 		return k.s.inTx(ctx, func(tx *sql.Tx) error {
 			if err := lockKey(ctx, tx, sc, key, o.IfVersion == nil || *o.IfVersion == 0); err != nil {
 				return err

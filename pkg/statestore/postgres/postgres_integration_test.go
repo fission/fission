@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ import (
 
 // pgDSN returns a Postgres DSN: the STATESTORE_POSTGRES_TEST_DSN env var if set,
 // otherwise a throwaway container started via dockertest (Docker required).
-func pgDSN(t *testing.T) string {
+func pgDSN(t testing.TB) string {
 	t.Helper()
 	if dsn := os.Getenv("STATESTORE_POSTGRES_TEST_DSN"); dsn != "" {
 		return dsn
@@ -288,7 +289,7 @@ func TestPostgres_KVRowWait(t *testing.T) {
 	truncate(t, dsn)
 	sc := statestore.Scope{Namespace: "ns", Owner: "test", Keyspace: "row"}
 	const ttl = time.Minute
-	for _, op := range []string{"update", "delete", "create", "overwrite", "counted", "insert", "rollback"} {
+	for _, op := range []string{"update", "delete", "create", "overwrite", "counted", "insert", "rollback", "permanent", "cas-permanent", "create-permanent"} {
 		t.Run(op, func(t *testing.T) {
 			inserting := op == "insert" || op == "rollback"
 			if !inserting {
@@ -308,6 +309,12 @@ func TestPostgres_KVRowWait(t *testing.T) {
 			go func() {
 				opts := statestore.SetOptions{TTL: ttl}
 				switch op {
+				case "permanent":
+					opts.TTL = 0
+				case "cas-permanent":
+					opts = statestore.SetOptions{IfVersion: new(int64(1))}
+				case "create-permanent":
+					opts = statestore.SetOptions{IfVersion: new(int64)}
 				case "delete":
 					done <- kv.Delete(ctx, sc, op, 1)
 					return
@@ -333,11 +340,18 @@ func TestPostgres_KVRowWait(t *testing.T) {
 				require.NoError(t, tx.Commit())
 			}
 			err = <-done
-			if op == "update" || op == "delete" {
+			if op == "update" || op == "delete" || op == "cas-permanent" {
 				require.ErrorIs(t, err, statestore.ErrVersionConflict)
 				return
 			}
 			require.NoError(t, err)
+			if op == "permanent" || op == "create-permanent" {
+				v, err := kv.Get(ctx, sc, op)
+				require.NoError(t, err)
+				require.Equal(t, int64(1), v.Version)
+				require.Equal(t, "new", string(v.Data))
+				return
+			}
 			var version, expiry int64
 			require.NoError(t, db.QueryRowContext(ctx, "SELECT version, expires_at FROM state_kv WHERE key = $1", op).Scan(&version, &expiry))
 			require.Equal(t, int64(1), version)
@@ -352,4 +366,51 @@ func hasBlockedWriter(ctx context.Context, tx *sql.Tx) bool {
 					SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
 				)`).Scan(&waiting)
 	return err == nil && waiting
+}
+
+func BenchmarkPostgresKVWrite(b *testing.B) {
+	dsn := pgDSN(b)
+	db, err := sql.Open("pgx", dsn)
+	require.NoError(b, err)
+	defer db.Close()
+	store, err := postgres.New(b.Context(), dsn)
+	require.NoError(b, err)
+	defer store.Close()
+	kv, err := store.KV()
+	require.NoError(b, err)
+	value := []byte("payload")
+	for _, name := range []string{"overwrite", "cas", "ttl", "create"} {
+		b.Run(name, func(b *testing.B) {
+			sc := statestore.Scope{Namespace: "bench", Owner: "kv", Keyspace: fmt.Sprint(time.Now().UnixNano())}
+			ctx := b.Context()
+			defer func() {
+				_, err := db.ExecContext(ctx, "DELETE FROM state_kv WHERE namespace = $1 AND owner = $2 AND keyspace = $3",
+					sc.Namespace, sc.Owner, sc.Keyspace)
+				require.NoError(b, err)
+			}()
+			key := name
+			opts := statestore.SetOptions{}
+			version := int64(1)
+			if name == "ttl" {
+				opts.TTL = time.Hour
+			}
+			require.NoError(b, kv.Set(ctx, sc, key, value, opts))
+			if name == "cas" {
+				opts.IfVersion = &version
+			}
+			if name == "create" {
+				opts.IfVersion = new(int64)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if name == "create" {
+					key = strconv.FormatInt(version, 10)
+				}
+				if err := kv.Set(ctx, sc, key, value, opts); err != nil {
+					b.Fatal(err)
+				}
+				version++
+			}
+		})
+	}
 }
