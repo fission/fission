@@ -46,10 +46,17 @@ func (k *kvStore) Get(ctx context.Context, sc statestore.Scope, key string) (sta
 // concurrent CAS on the same key, and the WHERE re-check on the committed row is
 // what makes CAS linearizable (invariant K1).
 func (k *kvStore) Set(ctx context.Context, sc statestore.Scope, key string, val []byte, o statestore.SetOptions) error {
-	return k.setOn(ctx, k.s.db, sc, key, val, o)
+	// Even a write without a TTL must check whether the old key expired
+	// while waiting for a connection before deciding its next version.
+	conn, err := k.s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return k.setOn(ctx, conn, sc, key, val, o)
 }
 
-// setOn is Set against e (the pool or a transaction), so SetCounted can run
+// setOn is Set against e (a connection or a transaction), so SetCounted can run
 // the identical statements inside its quota transaction.
 func (k *kvStore) setOn(ctx context.Context, e execer, sc statestore.Scope, key string, val []byte, o statestore.SetOptions) error {
 	now := nowNanos()
@@ -192,7 +199,12 @@ func conflictIfNoRows(res sql.Result, err error) error {
 // between a version check and the delete.
 func (k *kvStore) Delete(ctx context.Context, sc statestore.Scope, key string, ifVersion int64) error {
 	if ifVersion > 0 {
-		res, err := k.s.exec(ctx,
+		conn, err := k.s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		res, err := k.s.execOn(ctx, conn,
 			`DELETE FROM state_kv
 			 WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?
 			   AND version = ? AND (expires_at IS NULL OR expires_at > ?)`,
@@ -217,13 +229,18 @@ func (k *kvStore) List(ctx context.Context, sc statestore.Scope, prefix string, 
 		 WHERE namespace = ? AND owner = ? AND keyspace = ? AND key LIKE ? ESCAPE '\'
 		   AND key > ?` + col + ` AND (expires_at IS NULL OR expires_at > ?)
 		 ORDER BY key` + col
+	conn, err := k.s.db.Conn(ctx)
+	if err != nil {
+		return statestore.KeyPage{}, err
+	}
+	defer conn.Close()
 	args := []any{sc.Namespace, sc.Owner, sc.Keyspace, escapeLikePrefix(prefix), page.Token, nowNanos()}
 	if page.Limit > 0 {
 		// Fetch one extra row to detect whether a further page exists.
 		query += ` LIMIT ?`
 		args = append(args, page.Limit+1)
 	}
-	rows, err := k.s.query(ctx, query, args...)
+	rows, err := conn.QueryContext(ctx, k.s.rebind(query), args...)
 	if err != nil {
 		return statestore.KeyPage{}, err
 	}

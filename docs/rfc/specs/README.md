@@ -49,6 +49,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `kvwait.tla` | Key expiry while waiting for a SQL connection | Statestore |
 | `queuewait.tla` | Queue visibility during SQL connection waits | Statestore |
 | `queuededup.tla` | Concurrent enqueue with one queue and key | Statestore |
 | `dlqlookup.tla` | Dead-letter lookup during a store upgrade | Router |
@@ -464,6 +465,19 @@ The three failing configurations each omit one target field from the key.
 Each omission lets a request receive another target's ID.
 The model assumes atomic enqueue and distinct encodings for distinct tuples.
 The queue model below checks the atomicity assumption separately.
+
+## Key expiry during SQL connection waits
+
+`kvwait` models one statement that runs before, at, or after the expiry of key a.
+Key b remains live.
+The caller acquires a connection and runs the statement in one step.
+The model excludes row lock waits and commit latency.
+
+The failing configurations sample the clock at request arrival.
+They show an update or delete accepting an expired version, a rejected create, an expired list entry, a wrong overwrite version, and a shortened TTL.
+The passing model checks expiry at connection acquisition.
+`TestKVConnectionWait` covers all six cases with an exact clock boundary in SQLite.
+`TestPostgres_KVWait` checks write, delete, and list on a single-connection pool.
 
 ## Queue visibility during SQL connection waits
 

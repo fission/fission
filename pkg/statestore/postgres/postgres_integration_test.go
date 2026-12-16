@@ -210,3 +210,66 @@ func TestPostgres_QueueWait(t *testing.T) {
 		})
 	}
 }
+
+// TestPostgres_KVWait expires the row on the only connection after the
+// operation has entered the pool wait. No wall-clock sleep controls expiry.
+func TestPostgres_KVWait(t *testing.T) {
+	dsn := pgDSN(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	db, err := sql.Open("pgx", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	store, err := sqlstore.Open(ctx, db, postgres.TestDialect)
+	require.NoError(t, err)
+	kv, err := store.KV()
+	require.NoError(t, err)
+	truncate(t, dsn)
+	sc := statestore.Scope{Namespace: "ns", Owner: "test", Keyspace: "wait"}
+	const ttl = time.Minute
+	for _, op := range []string{"write", "delete", "list"} {
+		t.Run(op, func(t *testing.T) {
+			require.NoError(t, kv.Set(ctx, sc, op, []byte("old"), statestore.SetOptions{}))
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer conn.Close()
+			waits := db.Stats().WaitCount
+			done := make(chan error, 1)
+			var page statestore.KeyPage
+			go func() {
+				var err error
+				switch op {
+				case "write":
+					err = kv.Set(ctx, sc, op, []byte("new"), statestore.SetOptions{TTL: ttl})
+				case "delete":
+					err = kv.Delete(ctx, sc, op, 1)
+				case "list":
+					page, err = kv.List(ctx, sc, op, statestore.Page{})
+				}
+				done <- err
+			}()
+			require.Eventually(t, func() bool {
+				return db.Stats().WaitCount > waits
+			}, 5*time.Second, 10*time.Millisecond)
+			_, err = conn.ExecContext(ctx, "UPDATE state_kv SET expires_at = $1 WHERE key = $2", time.Now().UnixNano(), op)
+			require.NoError(t, err)
+			earliest := time.Now().Add(ttl).UnixNano()
+			require.NoError(t, conn.Close())
+			err = <-done
+			switch op {
+			case "write":
+				require.NoError(t, err)
+				var version, expiry int64
+				require.NoError(t, db.QueryRowContext(ctx, "SELECT version, expires_at FROM state_kv WHERE key = $1", op).Scan(&version, &expiry))
+				require.Equal(t, int64(1), version)
+				require.GreaterOrEqual(t, expiry, earliest)
+			case "delete":
+				require.ErrorIs(t, err, statestore.ErrVersionConflict)
+			case "list":
+				require.NoError(t, err)
+				require.Empty(t, page.Keys)
+			}
+		})
+	}
+}
