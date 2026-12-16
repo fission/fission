@@ -391,3 +391,34 @@ func TestFunctionAttemptLimitAfterLeaseExpiry(t *testing.T) {
 		})
 	}
 }
+
+func TestRedrivePreservesMaxAge(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q := memQueue(t)
+		id := enqueueEnvelope(t, q, Envelope{
+			Version: EnvelopeVersion, Namespace: "ns", Function: "fn",
+			EnqueueTime: time.Now(), Policy: Policy{MaxAge: time.Minute},
+		})
+		var calls atomic.Int32
+		d := New(Options{
+			Queue: q, Logger: logr.Discard(),
+			Deliverer: delivererFunc(func(context.Context, Envelope, string, int) DeliveryResult {
+				calls.Add(1)
+				return DeliveryResult{StatusCode: 200}
+			}),
+		})
+		synctest.Sleep(2 * time.Minute)
+		require.Equal(t, 1, d.pollOnce(t.Context()))
+		count, err := q.Redrive(t.Context(), DefaultQueue, []string{id})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), count)
+		require.Equal(t, 1, d.pollOnce(t.Context()))
+		dead, err := q.DeadLetters(t.Context(), DefaultQueue, statestore.Page{})
+		require.NoError(t, err)
+		require.Len(t, dead, 1)
+		assert.Equal(t, ReasonExpired, dead[0].Reason)
+		assert.Equal(t, id, dead[0].ID)
+		assert.Zero(t, calls.Load())
+	})
+}
