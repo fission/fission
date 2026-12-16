@@ -11,7 +11,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
@@ -96,4 +100,55 @@ func TestCreateOrAdoptService(t *testing.T) {
 		require.NotNil(t, got)
 		assert.Equal(t, map[string]string{"fn": name}, got.Spec.Selector, "foreign-instance service should be re-adopted to desired spec")
 	})
+}
+
+func TestServiceCreationRace(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		race, terminating bool
+	}{
+		{name: "deleting service", terminating: true},
+		{name: "deleting winner", race: true, terminating: true},
+		{name: "winner needs adoption", race: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc := desiredService("worker", "previous")
+			svc.Namespace = "team"
+			svc.UID = "winner"
+			svc.Spec.Selector = map[string]string{"fn": "outdated"}
+			if tc.terminating {
+				now := metav1.Now()
+				svc.DeletionTimestamp = &now
+				svc.Finalizers = []string{"example.org/test"}
+			}
+			client := fake.NewClientset(svc)
+			if tc.race {
+				first := true
+				client.PrependReactor("get", "services", func(a ktesting.Action) (bool, runtime.Object, error) {
+					if first {
+						first = false
+						return true, nil, apierrors.NewNotFound(a.GetResource().GroupResource(), svc.Name)
+					}
+					return false, nil, nil
+				})
+			}
+			want := desiredService(svc.Name, "next")
+			got, created, err := CreateOrAdoptService(t.Context(), client, logr.Discard(), "next", svc.Namespace, want)
+			if tc.terminating {
+				assert.True(t, apierrors.IsConflict(err), "expected non-destructive conflict, got %v", err)
+				assert.Nil(t, got)
+				for _, a := range client.Actions() {
+					assert.NotEqual(t, "update", a.GetVerb())
+				}
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, created)
+			assert.Equal(t, svc.UID, got.UID)
+			assert.Equal(t, want.Spec.Selector, got.Spec.Selector)
+			assert.Equal(t, want.Annotations, got.Annotations)
+		})
+	}
 }
