@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"strings"
 	"time"
 
@@ -27,14 +28,23 @@ const holderAnnotation = "fission.io/executor-lease-holder"
 type executorRoutes struct {
 	client    kubernetes.Interface
 	pod       corev1.ObjectReference
+	port      int32
 	addresses map[discoveryv1.AddressType]string
 }
 
-func newExecutorRoutes(client kubernetes.Interface, ns, name, uid, ips string) (*executorRoutes, error) {
+func newExecutorRoutes(client kubernetes.Interface, ns, name, uid, ips string, port int) (*executorRoutes, error) {
 	if ns == "" || name == "" || uid == "" {
 		return nil, fmt.Errorf("missing executor pod identity")
 	}
-	r := &executorRoutes{client: client, pod: corev1.ObjectReference{APIVersion: "v1", Kind: "Pod", Namespace: ns, Name: name, UID: types.UID(uid)}, addresses: make(map[discoveryv1.AddressType]string)}
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid executor port %d", port)
+	}
+	r := &executorRoutes{
+		client:    client,
+		pod:       corev1.ObjectReference{APIVersion: "v1", Kind: "Pod", Namespace: ns, Name: name, UID: types.UID(uid)},
+		port:      int32(port),
+		addresses: make(map[discoveryv1.AddressType]string),
+	}
 	for raw := range strings.SplitSeq(ips, ",") {
 		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
 		if err != nil {
@@ -111,7 +121,7 @@ func (r *executorRoutes) reconcile(ctx context.Context, api *Executor, family di
 		return false, nil
 	}
 	holder := *lease.Spec.HolderIdentity
-	published := s.Annotations[holderAnnotation] == holder && len(s.Endpoints) == 1
+
 	if !api.isLeader.Load() {
 		// During an upgrade the incumbent may still use selector-based
 		// routing. Requiring it to populate this slice stalls the rollout.
@@ -121,14 +131,22 @@ func (r *executorRoutes) reconcile(ctx context.Context, api *Executor, family di
 		return false, nil
 	}
 	ip := r.addresses[family]
-	if published && r.owns(s) && len(s.Endpoints[0].Addresses) == 1 && s.Endpoints[0].Addresses[0] == ip {
+	endpoints := []discoveryv1.Endpoint{{
+		Addresses:  []string{ip},
+		TargetRef:  &r.pod,
+		Conditions: discoveryv1.EndpointConditions{Ready: new(true)},
+	}}
+	ports := []discoveryv1.EndpointPort{{Name: new(""), Protocol: new(corev1.ProtocolTCP), Port: &r.port}}
+	// A stale readiness condition or port also makes a matching address unusable.
+	if s.Annotations[holderAnnotation] == holder && reflect.DeepEqual(s.Endpoints, endpoints) && reflect.DeepEqual(s.Ports, ports) {
 		return true, nil
 	}
 	if s.Annotations == nil {
 		s.Annotations = map[string]string{}
 	}
 	s.Annotations[holderAnnotation] = holder
-	s.Endpoints = []discoveryv1.Endpoint{{Addresses: []string{ip}, TargetRef: &r.pod, Conditions: discoveryv1.EndpointConditions{Ready: new(true)}}}
+	s.Endpoints = endpoints
+	s.Ports = ports
 	_, err = r.client.DiscoveryV1().EndpointSlices(r.pod.Namespace).Update(ctx, s, metav1.UpdateOptions{})
 	return err == nil, err
 }

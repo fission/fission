@@ -506,7 +506,15 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 		if !leaderElectionEnabled {
 			return fmt.Errorf("executor Service publication requires leader election")
 		}
-		server.routes, err = newExecutorRoutes(kubernetesClient, os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"), os.Getenv("POD_UID"), ips)
+		port := opts.Port
+		if opts.Listener != nil {
+			addr, ok := opts.Listener.Addr().(*net.TCPAddr)
+			if !ok {
+				return fmt.Errorf("executor Service publication requires a TCP listener")
+			}
+			port = addr.Port
+		}
+		server.routes, err = newExecutorRoutes(kubernetesClient, os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"), os.Getenv("POD_UID"), ips, port)
 		if err != nil {
 			return err
 		}

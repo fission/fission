@@ -30,9 +30,9 @@ func TestExecutorRouteHandoff(t *testing.T) {
 			slice := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{discoveryv1.LabelServiceName: "executor", discoveryv1.LabelManagedBy: "executor.fission.io"}}, AddressType: family}
 			lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: executorLease, Namespace: ns}, Spec: coordinationv1.LeaseSpec{HolderIdentity: new("first_process")}}
 			client := fake.NewClientset(lease, slice)
-			a, err := newExecutorRoutes(client, ns, "first", "a", "10.1.0.1,fd00::1")
+			a, err := newExecutorRoutes(client, ns, "first", "a", "10.1.0.1,fd00::1", 8888)
 			require.NoError(t, err)
-			b, err := newExecutorRoutes(client, ns, "second", "b", "10.1.0.2,fd00::2")
+			b, err := newExecutorRoutes(client, ns, "second", "b", "10.1.0.2,fd00::2", 8888)
 			require.NoError(t, err)
 			api := &Executor{leaderElection: true}
 			read := func() *discoveryv1.EndpointSlice {
@@ -55,6 +55,26 @@ func TestExecutorRouteHandoff(t *testing.T) {
 			api.cachesSynced.Store(true)
 			check(a, true)
 			require.True(t, a.owns(read()))
+			// A matching IP and UID do not imply that the Service can route.
+			drift := read()
+			drift.Endpoints[0].Conditions.Ready = new(false)
+			update := func(slice *discoveryv1.EndpointSlice) {
+				t.Helper()
+				_, err := client.DiscoveryV1().EndpointSlices(ns).Update(ctx, slice, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				check(a, true)
+			}
+			update(drift)
+			assert.Equal(t, new(true), read().Endpoints[0].Conditions.Ready)
+			drift = read()
+			drift.Ports[0].Port = new(int32(9999))
+			update(drift)
+			assert.Equal(t, new(int32(8888)), read().Ports[0].Port)
+			client.ClearActions()
+			check(a, true)
+			for _, action := range client.Actions() {
+				assert.Equal(t, "get", action.GetVerb(), "stable routes need no writes")
+			}
 			check(b, false)
 			assert.True(t, a.owns(read()))
 			lease.Spec.HolderIdentity = new("second_new")
