@@ -98,6 +98,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
 | `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
 | `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
+| `executorha.tla` | Executor rollout readiness and leader endpoint ownership | Executor |
 | `warmhandoff.tla` | Provisioner shutdown and timer callbacks during an executor handoff | RFC-0026 |
 | `warmup.tla` | Provisioner workers across disable and re-enable | RFC-0026 |
 | `cpuscope.tla` | Pool CPU measurements after pod replacement | Pool manager |
@@ -957,6 +958,20 @@ The model combines a new Service UID and an updated resource version into one re
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
 
+## Executor Service handoff
+
+`executorha` models two healthy replicas and one Lease transfer with a gap between leaders.
+`RolloutReady` checks that both replicas can pass their Deployment probe once the leader publishes a route.
+`NoStandby` and `AfterSync` restrict publication to a synced leader.
+`PreserveLeader` checks two races when the outgoing process withdraws its endpoint.
+If it reads after the successor publishes, the pod UID prevents removal.
+If the successor publishes between read and write, the EndpointSlice resource version prevents removal.
+
+The model covers one address family and abstracts the Kubernetes update as a conditional write.
+It assumes accurate leadership observations and excludes network partitions, probe delays and client retries.
+An empty Lease or a pending route can interrupt requests.
+See `TestExecutorRouteHandoff`, `TestStandbyRejectsExecutorRPCs` and `TestExecutorLeaderElection`.
+
 ## Provisioner leadership handoff
 
 `warmhandoff` models one outgoing executor, a timer and a warmup worker.
@@ -1610,6 +1625,11 @@ are **expected to fail** — each documents why a guard exists:
 - `poolplacement-reference.cfg` uses an omitted reference namespace and violates `ServicePlaced`.
 - `poolplacement-owner.cfg` ignores a new Function UID before the read and violates `KeepReplacement`.
 - `poolplacement-race.cfg` deletes a Service that changed after the read and violates `KeepReplacement`.
+- `executorha-readiness.cfg` requires every replica to be leader and violates `RolloutReady`.
+- `executorha-leader.cfg` permits a standby to publish and violates `NoStandby`.
+- `executorha-sync.cfg` publishes before cache sync and violates `AfterSync`.
+- `executorha-owner.cfg` removes another pod's endpoint and violates `PreserveLeader`.
+- `executorha-version.cfg` applies a stale withdrawal and violates `PreserveLeader`.
 - `warmhandoff-gate.cfg` admits a queued callback after shutdown and violates `NoLateEntry`.
 - `warmhandoff-retired.cfg` accepts a retired schedule after a delayed read and violates `NoRevival`.
 - `warmhandoff-cancel.cfg` publishes a late result and violates `NoLateWrite`.
