@@ -9,10 +9,8 @@ package common_test
 import (
 	"archive/zip"
 	"context"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -34,7 +32,7 @@ const coldGoBuildTimeout = 5 * time.Minute
 //     wire up both a poolmgr fn and a newdeploy fn pointing at the same
 //     package, hit each via HTTP and assert "Hello".
 //  2. Multi-file Go module: zip up module-example/ (main.go + go.mod +
-//     go.sum, depending on golang.org/x/example), build it, swap both
+//     go.sum and a file proxy for example.org/stringutil), build it, swap both
 //     fns to the new package via `fn update --pkg`, and assert "Vendor".
 //
 // Two consecutive package builds + a go-mod download in CI; budget the
@@ -83,17 +81,12 @@ func TestGoEnv(t *testing.T) {
 	bodyND := f.Router(t).GetEventually(t, ctx, "/"+fnND, framework.BodyContains("Hello"))
 	require.Contains(t, bodyND, "Hello")
 
-	// Phase 2 — multi-file go module. main.go + go.mod + go.sum at the
-	// archive root (no top-level dir; mirrors `cd module-example && zip -r out *`).
-	//
-	// The vendored fixtures are stored as go.mod.txt / go.sum.txt because
-	// Go's //go:embed excludes files from a nested module — a literal
-	// `go.mod` would make `module_example/` look like a separate module
-	// and the entire directory would be skipped on embed.
+	// Phase 2 exercises the normal Go builder with a local module proxy.
+	// The package still requires a module download and checksum validation.
 	pkgV2 := "go-pkg-v2-" + ns.ID
 	modZip := zipModuleExample(t)
 	ns.CreatePackage(t, ctx, framework.PackageOptions{
-		Name: pkgV2, Env: envName, Src: modZip,
+		Name: pkgV2, Env: envName, Src: modZip, BuildCmd: "sh build.sh",
 	})
 	ns.WaitForPackageBuildSucceeded(t, ctx, pkgV2)
 
@@ -106,9 +99,9 @@ func TestGoEnv(t *testing.T) {
 	require.Contains(t, bodyND, "Vendor")
 }
 
-// zipModuleExample packs testdata/go/module_example/* into a flat zip,
-// stripping the `.txt` suffix from go.mod.txt / go.sum.txt so the builder
-// sees a real Go module on disk.
+// zipModuleExample includes a one-version file proxy so the builder needs
+// no external DNS or network access. Store module files with a .txt suffix
+// because go:embed skips nested modules.
 func zipModuleExample(t *testing.T) string {
 	t.Helper()
 	dst := filepath.Join(t.TempDir(), "module.zip")
@@ -116,24 +109,33 @@ func zipModuleExample(t *testing.T) string {
 	require.NoError(t, err)
 	defer out.Close()
 	zw := zip.NewWriter(out)
-	require.NoError(t, fs.WalkDir(testdata.FS, "go/module_example", func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		b, err := testdata.FS.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		name := strings.TrimSuffix(filepath.Base(p), ".txt")
-		fh := &zip.FileHeader{Name: name, Method: zip.Deflate}
-		fh.SetMode(0o644)
-		w, err := zw.CreateHeader(fh)
-		if err != nil {
-			return err
-		}
-		_, err = w.Write(b)
-		return err
-	}))
+	add := func(z *zip.Writer, name string, data []byte) {
+		t.Helper()
+		w, err := z.Create(name)
+		require.NoError(t, err)
+		_, err = w.Write(data)
+		require.NoError(t, err)
+	}
+	read := func(name string) []byte {
+		t.Helper()
+		data, err := testdata.FS.ReadFile("go/module_example/" + name)
+		require.NoError(t, err)
+		return data
+	}
+	add(zw, "main.go", read("main.go"))
+	add(zw, "go.mod", read("go.mod.txt"))
+	add(zw, "go.sum", read("go.sum.txt"))
+	add(zw, "build.sh", read("build.sh"))
+	const prefix = "proxy/example.org/stringutil/@v/v1.0.0"
+	mod := read("dependency/go.mod.txt")
+	add(zw, prefix+".mod", mod)
+	add(zw, prefix+".info", []byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`))
+	archive, err := zw.Create(prefix + ".zip")
+	require.NoError(t, err)
+	module := zip.NewWriter(archive)
+	add(module, "example.org/stringutil@v1.0.0/go.mod", mod)
+	add(module, "example.org/stringutil@v1.0.0/reverse.go", read("dependency/reverse.go.txt"))
+	require.NoError(t, module.Close())
 	require.NoError(t, zw.Close())
 	return dst
 }
