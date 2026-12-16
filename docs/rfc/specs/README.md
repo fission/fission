@@ -64,6 +64,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
 | `coldowner.tla` | Function identity after pool specialization | Executor |
 | `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
+| `fetchrecovery.tla` | Recovery of interrupted fetches after container restart | Fetcher |
 | `fetchstage.tla` | Overlapping archive downloads and publication | Fetcher |
 | `buildfiles.tla` | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
@@ -563,6 +564,24 @@ The parent drains a shared pipe and waits for the command before returning.
 The model excludes descendants that leave the process group, I/O errors and a blocked pod log sink.
 `TestBuildOutput` exercises the real pipes.
 `TestCancelBuildProcessGroup` checks that cancellation also closes the child's output.
+
+## Fetcher restart
+
+`fetchrecovery` models a fetcher restart while the pod volume survives.
+The fetcher takes a nonblocking exclusive lock before it writes the directory name into a marker.
+A process exit releases the lock.
+Startup skips live requests and directories without a matching marker.
+It checks that the marker in the directory still identifies the locked file before removing payloads.
+`Protected` checks that cleanup leaves active, unrelated and replaced payloads alone.
+`Recoverable` checks that the marker survives until all temporary payloads are gone.
+`Reclaimed` checks that a completed scan removes stale payloads.
+`Progress` checks that a scan cannot get stuck before completion.
+The model permits another restart between removals.
+It assumes successful filesystem operations, cooperating fetchers and a filesystem that supports advisory locks.
+It excludes host failure, power loss, empty directories and unmarked files from older images.
+A filesystem without supported locks gets normal deferred cleanup only.
+`TestFetchRestart` exits a child process during a download and starts a new fetcher on the same volume.
+`TestFetchRecoveryOwnership`, `TestFetchRecoveryAfterPartialCleanup` and `TestFetchRecoveryReplacedDirectory` check the file operations at the modeled boundaries.
 
 ## Overlapping archive downloads
 
@@ -1365,6 +1384,10 @@ are **expected to fail** — each documents why a guard exists:
 - `buildlog-sender.cfg` sends an oversized response and violates `SmallReply`.
 - `buildlog-legacy.cfg` stores an oversized legacy reply and violates `FitsStatus`.
 - `buildlog-head.cfg` loses the final diagnostic and violates `Diagnostic`.
+- `fetchrecovery-active.cfg` ignores the lock and violates `Protected`.
+- `fetchrecovery-foreign.cfg` accepts a missing marker and violates `Protected`.
+- `fetchrecovery-swap.cfg` skips the marker identity check and violates `Protected`.
+- `fetchrecovery-early.cfg` removes the marker before the payloads and violates `Reclaimed` after another restart.
 - `fetchstage-shared.cfg` lets a late writer change the published file and violates `StableBytes`.
 - `fetchstage-race.cfg` allows two destination checks before either rename and violates `FirstWins`.
 - `fetchstage-blind.cfg` skips the destination check under the lock and violates `FirstWins`.
