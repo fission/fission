@@ -120,6 +120,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
+| `slotconfirm.tla` | Lost address replies and confirmation timeouts | Executor and router |
 | `poolrelease.tla` | Pool admission IDs, UnTap replay and address reuse | Executor and router |
 | `routerretry.tla` | Router retry, stream drain and UnTap ownership | Router |
 | `addressdelivery.tla` | Local pool slot release and router handoff | Pool manager |
@@ -964,9 +965,36 @@ The model combines a new Service UID and an updated resource version into one re
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
 
+## Pool address confirmation
+
+The router sends X-Fission-Confirm-Admission with value 1 alongside X-Fission-Admission.
+An upgraded executor returns one JSON object with the address and ID.
+The router must receive a successful POST /v2/confirmAdmission response before dialing.
+This adds one internal round trip for pool address RPCs.
+Router-local admission skips this exchange.
+An executor that returns a plain address uses the earlier protocol described below.
+
+The executor schedules a timeout 30 seconds after binding the ID.
+The timeout returns the slot only while it is pending.
+Confirmation and expiry serialize under the pool lock.
+Confirmation retries succeed for a confirmed ID and fail after release.
+A confirmed long-running request has no expiry timer.
+After a failed confirmation the router sends an independent UnTap in case only the reply was lost.
+
+The slotconfirm model separates timer scheduling from callback execution.
+NoOrphan checks the result after timeout or cleanup.
+OwnBeforeDial checks that only confirmed slots serve traffic.
+It assumes delivery of compensating releases and excludes executor restart.
+It does not guarantee that a timer runs or recover slots after a confirmed router crashes.
+See TestLostAddressResponse and TestAddressConfirmation.
+
+- The lost variant leaves a pending slot charged after its timer fires.
+- The timer variant lets a queued callback release a confirmed slot.
+- The late variant allows a dial after expiry.
+
 ## Pool admission IDs
 
-A router sends X-Fission-Admission with value 1 on a pool address request.
+A router that supports IDs alone sends X-Fission-Admission with value 1 on a pool address request.
 A supporting executor returns a fresh ID in that response header.
 The router includes the ID in the UnTap body.
 The executor removes the ID and decrements the request count under the same lock.
