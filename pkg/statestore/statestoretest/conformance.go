@@ -455,6 +455,37 @@ func runQueue(t *testing.T, newCaps Factory) {
 		require.Equal(t, id1, id2)
 	})
 
+	t.Run("DeadLetterByID", func(t *testing.T) {
+		q := queueOrSkip(t, newCaps)
+		ctx := t.Context()
+		const name = "lookup"
+		for _, payload := range []string{"one", "two"} {
+			_, err := q.Enqueue(ctx, name, statestore.Message{Body: []byte(payload)}, statestore.EnqueueOptions{})
+			require.NoError(t, err)
+		}
+		msgs, err := q.Lease(ctx, name, 2, time.Minute)
+		require.NoError(t, err)
+		require.Len(t, msgs, 2)
+		for _, m := range msgs {
+			require.NoError(t, q.Kill(ctx, m.Receipt, "permanent"))
+		}
+		all, err := q.DeadLetters(ctx, name, statestore.Page{})
+		require.NoError(t, err)
+		require.Len(t, all, 2)
+		page := statestore.Page{DeadLetterID: all[1].ID, Limit: 1}
+		got, err := q.DeadLetters(ctx, name, page)
+		require.NoError(t, err)
+		assert.Equal(t, all[1:], got)
+		got, err = q.DeadLetters(ctx, "other", page)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		_, err = q.Redrive(ctx, name, []string{page.DeadLetterID})
+		require.NoError(t, err)
+		got, err = q.DeadLetters(ctx, name, page)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
 	t.Run("NackToDeadThenRedrive", func(t *testing.T) {
 		q := queueOrSkip(t, newCaps)
 		ctx := t.Context()

@@ -37,9 +37,7 @@ const (
 	dlqPathRedrive = "/v1/async/dlq/redrive"
 	dlqPathPurge   = "/v1/async/dlq/purge"
 
-	// dlqDefaultLimit / dlqMaxLimit bound a list page; dlqShowScanCap bounds the
-	// scan a show performs looking for one id (the Queue has no get-by-id), so a
-	// large dead set cannot turn a single show into unbounded work.
+	// Bound the fallback scan when a legacy store ignores DeadLetterID.
 	dlqDefaultLimit = 100
 	dlqMaxLimit     = 1000
 	dlqShowScanCap  = 10000
@@ -167,9 +165,9 @@ func (ts *HTTPTriggerSet) dlqList(w http.ResponseWriter, r *http.Request) {
 	dlqWriteJSON(w, ts, resp)
 }
 
-// dlqShow returns the full decoded envelope for one dead-lettered invocation by
-// id. The Queue has no get-by-id, so it scans the dead set (bounded by
-// dlqShowScanCap) — a rare operator action on a set operators keep small.
+// dlqShow requests a single durable ID. During a rolling upgrade an older
+// store may ignore the filter. Verify every returned ID and continue paging
+// only when the response contains a full unfiltered page.
 func (ts *HTTPTriggerSet) dlqShow(w http.ResponseWriter, r *http.Request) {
 	q, ok := ts.dlqQueue(w)
 	if !ok {
@@ -187,7 +185,7 @@ func (ts *HTTPTriggerSet) dlqShow(w http.ResponseWriter, r *http.Request) {
 	token := ""
 	scanned := 0
 	for scanned < dlqShowScanCap {
-		dead, err := q.DeadLetters(r.Context(), queueName, statestore.Page{Token: token, Limit: dlqDefaultLimit})
+		dead, err := q.DeadLetters(r.Context(), queueName, statestore.Page{DeadLetterID: id, Token: token, Limit: dlqDefaultLimit})
 		if err != nil {
 			ts.logger.Error(err, "reading async dead letters")
 			http.Error(w, "reading dead letters", http.StatusInternalServerError)
@@ -211,7 +209,7 @@ func (ts *HTTPTriggerSet) dlqShow(w http.ResponseWriter, r *http.Request) {
 	if scanned >= dlqShowScanCap {
 		// Distinguish "absent" from "beyond the scan bound" so an operator does not
 		// conclude a still-present message is gone.
-		http.Error(w, "dead-lettered message not found within the first "+strconv.Itoa(dlqShowScanCap)+" scanned; narrow the dead set (redrive/purge) and retry", http.StatusNotFound)
+		http.Error(w, "dead-lettered message not found within the first "+strconv.Itoa(dlqShowScanCap)+" scanned; check the statestore version", http.StatusNotFound)
 		return
 	}
 	http.Error(w, "dead-lettered message not found", http.StatusNotFound)

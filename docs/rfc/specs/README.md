@@ -49,6 +49,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `dlqlookup.tla` | Dead-letter lookup during a store upgrade | Router |
 | `dlqredrive.tla` | Batched dead-letter redrive and confirmed counts | CLI |
 | `asyncattempts.tla` | Function attempt limits across worker loss and redrive | Router |
 | `asynclease.tla` | Async delivery budget after a delayed lease reply | Router |
@@ -449,6 +450,17 @@ The model assumes a successful refresh trigger and covers shared references.
 It checks that a repeat observation keeps the pod warm.
 A generation change or a separate configuration refresh must recycle the pod.
 The model excludes alias retention and assumes a stable Function UID.
+
+## Dead-letter lookup
+
+`dlqlookup` checks a stable queue of five records, one missing ID and a legacy scan limit of four records.
+A current store filters by ID in one request.
+The router checks the returned ID because a legacy store ignores the filter.
+The legacy scan guarantees retrieval only within the scan limit.
+See `TestDLQShowBeyondScanLimit` and the shared `DeadLetterByID` conformance test.
+
+- The scan variant omits the ID filter and violates `Reachable`.
+- The first variant trusts an unrelated result from a legacy store and violates `Exact`.
 
 ## Batched dead-letter redrive
 

@@ -250,8 +250,13 @@ func (q *queueStore) DeadLetters(ctx context.Context, queue string, page statest
 	}
 	col := q.s.dialect.Collate
 	query := `SELECT id, body, reason, attempts, enqueued_at, died_at FROM state_queue
-		 WHERE queue = ? AND state = ? AND id > ?` + col + ` ORDER BY id` + col
+		 WHERE queue = ? AND state = ? AND id > ?` + col
 	args := []any{queue, stDead, page.Token}
+	if page.DeadLetterID != "" {
+		query += ` AND id = ?`
+		args = append(args, page.DeadLetterID)
+	}
+	query += ` ORDER BY id` + col
 	if page.Limit > 0 {
 		query += ` LIMIT ?`
 		args = append(args, page.Limit)
