@@ -152,6 +152,17 @@ var executorWireOpts = jsonv1.DefaultOptionsV1()
 // the address body that older routers parse as a host.
 const AdmissionHeader = "X-Fission-Admission"
 
+// ConfirmAdmissionHeader opts into a pending slot that expires if
+// delivery fails before the router can acknowledge it.
+const ConfirmAdmissionHeader = "X-Fission-Confirm-Admission"
+
+// PendingAdmission keeps the address and ID together. Losing a response
+// header cannot silently turn a pending slot into a legacy address.
+type PendingAdmission struct {
+	Address string
+	ID      string
+}
+
 type admissionKey struct{}
 
 // WithAdmission opts one address RPC into identified release. The client
@@ -165,6 +176,7 @@ func requestAdmission(req *http.Request) *string {
 	id, _ := req.Context().Value(admissionKey{}).(*string)
 	if id != nil {
 		req.Header.Set(AdmissionHeader, "1")
+		req.Header.Set(ConfirmAdmissionHeader, "1")
 	}
 	return id
 }
@@ -201,10 +213,7 @@ func (c *client) GetServiceForFunction(ctx context.Context, fn *fv1.Function) (s
 		return "", fmt.Errorf("error reading response body from getting service for function: %w", err)
 	}
 
-	if id != nil {
-		*id = resp.Header.Get(AdmissionHeader)
-	}
-	return string(svcName), nil
+	return c.acceptAddress(ctx, fn, id, resp.Header.Get(AdmissionHeader), string(svcName))
 }
 
 // EnsureCapacity asks the executor to specialize one more pod for the
@@ -247,15 +256,49 @@ func (c *client) EnsureCapacity(ctx context.Context, fn *fv1.Function, observedR
 		return "", fmt.Errorf("error reading response body from ensuring capacity for function: %w", err)
 	}
 
-	if id != nil {
-		*id = resp.Header.Get(AdmissionHeader)
+	return c.acceptAddress(ctx, fn, id, resp.Header.Get(AdmissionHeader), string(svcName))
+}
+
+// A successful write to the executor's HTTP buffer does not prove that
+// the router received an address. Confirm before exposing it to a dial.
+func (c *client) acceptAddress(ctx context.Context, fn *fv1.Function, id *string, legacyID, addr string) (string, error) {
+	if !strings.HasPrefix(addr, "{") {
+		if id != nil {
+			*id = legacyID
+		}
+		return addr, nil
 	}
-	return string(svcName), nil
+	var offer PendingAdmission
+	if id == nil || json.Unmarshal([]byte(addr), &offer) != nil || offer.ID == "" || offer.Address == "" {
+		return "", fmt.Errorf("invalid pending pool admission")
+	}
+	target, err := url.Parse("http://" + offer.Address)
+	if err != nil || target.Host != offer.Address {
+		return "", fmt.Errorf("invalid pending pool address")
+	}
+	req := TapServiceRequest{
+		FnMetadata:     metav1.ObjectMeta{UID: fn.UID, Generation: fn.Generation},
+		FnExecutorType: fv1.ExecutorTypePoolmgr, ServiceURL: offer.Address, AdmissionID: offer.ID,
+	}
+	if err := c.postAdmission(ctx, "confirmAdmission", req); err != nil {
+		// Confirmation may have succeeded even if the reply was lost.
+		// Never dial after an ambiguous result. Return the ID independently
+		// of the canceled request. A duplicate release is harmless.
+		go func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if releaseErr := c.postAdmission(cleanup, "unTapService", req); releaseErr != nil {
+				c.logger.Error(releaseErr, "failed to return unconfirmed admission")
+			}
+		}()
+		return "", fmt.Errorf("confirming pool admission: %w", err)
+	}
+	*id = offer.ID
+	return offer.Address, nil
 }
 
 // UnTapService sends a request to /v2/unTapService.
 func (c *client) UnTapService(ctx context.Context, fnMeta metav1.ObjectMeta, executorType fv1.ExecutorType, serviceURL *url.URL) error {
-	url := c.executorURL + "/v2/unTapService"
 	tapSvc := TapServiceRequest{
 		FnMetadata:     fnMeta,
 		FnExecutorType: executorType,
@@ -265,19 +308,24 @@ func (c *client) UnTapService(ctx context.Context, fnMeta metav1.ObjectMeta, exe
 	if id, _ := ctx.Value(admissionKey{}).(*string); id != nil {
 		tapSvc.AdmissionID = *id
 	}
+	return c.postAdmission(ctx, "unTapService", tapSvc)
+}
+
+func (c *client) postAdmission(ctx context.Context, operation string, tapSvc TapServiceRequest) error {
+	url := c.executorURL + "/v2/" + operation
 	body, err := json.Marshal(tapSvc, executorWireOpts)
 	if err != nil {
-		return fmt.Errorf("could not marshal request body for getting service for function: %w", err)
+		return fmt.Errorf("marshal %s: %w", operation, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("could not create request for untap service for function: %w", err)
+		return fmt.Errorf("create %s request: %w", operation, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("error posting to getting service for function: %w", err)
+		return fmt.Errorf("post %s: %w", operation, err)
 	}
 	defer resp.Body.Close()
 

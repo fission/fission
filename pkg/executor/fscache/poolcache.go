@@ -30,8 +30,8 @@ type (
 		websocket       bool
 		websocketAt     time.Time
 		val             *FuncSvc
-		admissions      map[string]struct{} // outstanding identified requests, a subset of activeRequests
-		activeRequests  int                 // number of requests served by function pod
+		admissions      map[string]*time.Timer // nil timer means confirmed, absent means released
+		activeRequests  int                    // number of requests served by function pod
 		cpuSampleAt     time.Time
 		currentCPUUsage resource.Quantity // current cpu usage of the specialized function pod
 		cpuLimit        resource.Quantity // if currentCPUUsage is more than cpuLimit cache miss occurs in getValue request
@@ -441,11 +441,12 @@ func (c *PoolCache) ReleaseLocalRequest(svc *FuncSvc) {
 // BindAdmission attaches a fresh ID to one already charged request.
 // The ID lives only until release or pod eviction. A replacement at the
 // same address cannot inherit the original pod's outstanding IDs.
-func (c *PoolCache) BindAdmission(svc *FuncSvc) string {
+func (c *PoolCache) BindAdmission(svc *FuncSvc, pending bool) string {
 	id := rand.Text()
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	group := c.cache[crd.CacheKeyUGFromMeta(svc.Function)]
+	key := crd.CacheKeyUGFromMeta(svc.Function)
+	group := c.cache[key]
 	if group == nil {
 		return ""
 	}
@@ -454,10 +455,41 @@ func (c *PoolCache) BindAdmission(svc *FuncSvc) string {
 		return ""
 	}
 	if info.admissions == nil {
-		info.admissions = make(map[string]struct{})
+		info.admissions = make(map[string]*time.Timer)
 	}
-	info.admissions[id] = struct{}{}
+	var timer *time.Timer
+	if pending {
+		address := svc.Address
+		timer = time.AfterFunc(30*time.Second, func() {
+			c.lock.Lock()
+			defer c.lock.Unlock()
+			// Stop may race with a callback already waiting for this lock.
+			// A confirmed ID must survive even if that callback runs.
+			if info.admissions[id] != nil {
+				c.markAvailableLocked(key, address, nil, id)
+			}
+		})
+	}
+	info.admissions[id] = timer
 	return id
+}
+
+// ConfirmAdmission transfers a pending slot to the router. A retry
+// after a lost reply is safe. An expired ID cannot be resurrected.
+func (c *PoolCache) ConfirmAdmission(key crd.CacheKeyUG, address, id string) bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	group := c.cache[key]
+	if group == nil || group.svcs[address] == nil {
+		return false
+	}
+	ids := group.svcs[address].admissions
+	timer, ok := ids[id]
+	if timer != nil {
+		timer.Stop()
+		ids[id] = nil
+	}
+	return ok
 }
 
 // ReleaseAdmission consumes an ID at most once, including across RPC retries.
@@ -471,6 +503,10 @@ func (c *PoolCache) markAvailable(function crd.CacheKeyUG, address string, expec
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	c.markAvailableLocked(function, address, expected, id)
+}
+
+func (c *PoolCache) markAvailableLocked(function crd.CacheKeyUG, address string, expected *FuncSvc, id string) {
 	funcSvcGroup, ok := c.cache[function]
 	if !ok {
 		return
@@ -480,8 +516,10 @@ func (c *PoolCache) markAvailable(function crd.CacheKeyUG, address string, expec
 		return
 	}
 	if id != "" {
-		if _, ok := svcInfo.admissions[id]; !ok {
+		if timer, ok := svcInfo.admissions[id]; !ok {
 			return
+		} else if timer != nil {
+			timer.Stop()
 		}
 		delete(svcInfo.admissions, id)
 	} else if len(svcInfo.admissions) > 0 && svcInfo.activeRequests <= len(svcInfo.admissions) {
@@ -540,6 +578,14 @@ func (c *PoolCache) indexPod(info *funcSvcInfo) {
 }
 
 func (c *PoolCache) unindexPod(info *funcSvcInfo) {
+	if info != nil {
+		for _, timer := range info.admissions {
+			if timer != nil {
+				timer.Stop()
+			}
+		}
+		info.admissions = nil
+	}
 	if info == nil || info.val == nil || len(info.val.KubernetesObjects) == 0 {
 		return
 	}

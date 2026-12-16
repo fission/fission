@@ -25,6 +25,7 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/crd"
 	ferror "github.com/fission/fission/pkg/error"
+	"github.com/fission/fission/pkg/executor/client"
 	"github.com/fission/fission/pkg/executor/dispatch"
 	"github.com/fission/fission/pkg/executor/executortype"
 	"github.com/fission/fission/pkg/executor/fscache"
@@ -167,8 +168,13 @@ func TestDefaultPoolDispatch(t *testing.T) {
 }
 
 // BindAdmission identifies a pool slot for a router that supports release IDs.
-func (r *reservationExecutor) BindAdmission(svc *fscache.FuncSvc) string {
-	return r.pool.BindAdmission(svc)
+func (r *reservationExecutor) BindAdmission(svc *fscache.FuncSvc, pending bool) string {
+	return r.pool.BindAdmission(svc, pending)
+}
+
+// ConfirmAdmission transfers a pending slot to its router.
+func (r *reservationExecutor) ConfirmAdmission(key crd.CacheKeyUG, address, id string) bool {
+	return r.pool.ConfirmAdmission(key, address, id)
 }
 
 // ReleaseAdmission returns only the matching pool slot.
@@ -351,5 +357,60 @@ func TestDelayedUnTap(t *testing.T) {
 			_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
 			assert.True(t, ferror.IsTooManyRequests(err), "an unrelated release freed the current slot")
 		})
+	}
+}
+
+func TestLostAddressResponse(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"/v2/getServiceForFunction", "/v2/ensureCapacity"} {
+		for mode, confirm := range map[string]bool{"lost": false, "confirmed": true} {
+			t.Run(mode+path, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					e, r := reservationFixture()
+					fn := poolmgrFn("fn")
+					key := crd.CacheKeyUGFromMeta(&fn.ObjectMeta)
+					b, err := json.Marshal(fn)
+					require.NoError(t, err)
+					body := bytes.NewBuffer(b)
+					if path == "/v2/ensureCapacity" {
+						body = capacityBody(t, fn)
+					}
+					req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, body)
+					req.Header.Set("X-Fission-Admission", "1")
+					req.Header.Set("X-Fission-Confirm-Admission", "1")
+					rec := httptest.NewRecorder()
+					e.GetHandler().ServeHTTP(rec, req)
+					require.Equal(t, http.StatusOK, rec.Code)
+					var offer client.PendingAdmission
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &offer))
+					require.NotEmpty(t, offer.ID)
+					require.Equal(t, "new", offer.Address)
+					send := func(op string, want int) {
+						t.Helper()
+						data, err := json.Marshal(client.TapServiceRequest{FnMetadata: fn.ObjectMeta, FnExecutorType: fn.GetExecutorType(), ServiceURL: offer.Address, AdmissionID: offer.ID})
+						require.NoError(t, err)
+						w := httptest.NewRecorder()
+						e.GetHandler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v2/"+op, bytes.NewReader(data)))
+						require.Equal(t, want, w.Code)
+					}
+					if confirm {
+						send("confirmAdmission", http.StatusOK)
+					}
+					// Advance beyond the pending deadline, even if the response was lost.
+					time.Sleep(time.Minute)
+					synctest.Wait()
+					if confirm {
+						send("confirmAdmission", http.StatusOK)
+						_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
+						require.True(t, ferror.IsTooManyRequests(err), "confirmed slot expired during a long invocation")
+						send("unTapService", http.StatusOK)
+					}
+					send("confirmAdmission", http.StatusConflict)
+					_, err = r.pool.GetSvcValue(t.Context(), key, 1, 1)
+					require.NoError(t, err, "a lost address left the only slot busy")
+				})
+			})
+		}
 	}
 }

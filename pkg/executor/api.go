@@ -37,7 +37,8 @@ import (
 )
 
 type admissionPool interface {
-	BindAdmission(*fscache.FuncSvc) string
+	BindAdmission(*fscache.FuncSvc, bool) string
+	ConfirmAdmission(crd.CacheKeyUG, string, string) bool
 	ReleaseAdmission(crd.CacheKeyUG, string, string)
 }
 
@@ -45,7 +46,7 @@ type admissionRequest struct{}
 
 func addressContext(r *http.Request) context.Context {
 	if r.Header.Get(client.AdmissionHeader) == "1" {
-		return context.WithValue(r.Context(), admissionRequest{}, true)
+		return context.WithValue(r.Context(), admissionRequest{}, r.Header.Get(client.ConfirmAdmissionHeader) == "1")
 	}
 	return r.Context()
 }
@@ -173,20 +174,33 @@ func (executor *Executor) writeResponse(ctx context.Context, w http.ResponseWrit
 	}
 	var id string
 	pool, ok := executor.executorTypes[fv1.ExecutorTypePoolmgr].(admissionPool)
-	if ok && fn.GetExecutorType() == fv1.ExecutorTypePoolmgr && ctx.Value(admissionRequest{}) == true {
-		id = pool.BindAdmission(svc)
+	payload := []byte(svc.Address)
+	pending, identified := ctx.Value(admissionRequest{}).(bool)
+	if ok && fn.GetExecutorType() == fv1.ExecutorTypePoolmgr && identified {
+		id = pool.BindAdmission(svc, pending)
 		if id == "" {
 			// The pod disappeared before handoff. A legacy address-only
 			// response here would let the router release its successor.
 			http.Error(w, "pool admission expired", http.StatusServiceUnavailable)
 			return
 		}
-		w.Header().Set(client.AdmissionHeader, id)
+		if pending {
+			var err error
+			payload, err = json.Marshal(client.PendingAdmission{Address: svc.Address, ID: id})
+			if err != nil {
+				pool.ReleaseAdmission(crd.CacheKeyUGFromMeta(svc.Function), svc.Address, id)
+				http.Error(w, "invalid pool address", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+		} else {
+			w.Header().Set(client.AdmissionHeader, id)
+		}
 	}
 	// An explicit length lets the router detect a truncated address.
-	w.Header().Set("Content-Length", strconv.Itoa(len(svc.Address)))
-	n, err := w.Write([]byte(svc.Address))
-	if n < len(svc.Address) {
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	n, err := w.Write(payload)
+	if n < len(payload) {
 		if id != "" {
 			pool.ReleaseAdmission(crd.CacheKeyUGFromMeta(svc.Function), svc.Address, id)
 		} else {
@@ -196,8 +210,8 @@ func (executor *Executor) writeResponse(ctx context.Context, w http.ResponseWrit
 			err = io.ErrShortWrite
 		}
 	}
-	// Once the writer accepts the entire address the router may already
-	// be using it. Do not release again on a late cancellation.
+	// After a complete write, negotiated admissions await confirmation.
+	// Legacy callers may already be using the address.
 	if err != nil {
 		executor.logger.Error(err, "error writing HTTP response", "function", fn.Name)
 	}
@@ -406,6 +420,21 @@ func (executor *Executor) readyzHandler(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusOK)
 }
 
+func (executor *Executor) confirmAdmission(w http.ResponseWriter, r *http.Request) {
+	var req client.TapServiceRequest
+	body, err := io.ReadAll(r.Body)
+	if err != nil || json.Unmarshal(body, &req) != nil || req.AdmissionID == "" || req.ServiceURL == "" || req.FnExecutorType != fv1.ExecutorTypePoolmgr {
+		http.Error(w, "invalid pool admission", http.StatusBadRequest)
+		return
+	}
+	pool, ok := executor.executorTypes[fv1.ExecutorTypePoolmgr].(admissionPool)
+	if !ok || !pool.ConfirmAdmission(crd.CacheKeyUGFromMeta(&req.FnMetadata), req.ServiceURL, req.AdmissionID) {
+		http.Error(w, "pool admission expired", http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 func (executor *Executor) unTapService(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	body, err := io.ReadAll(r.Body)
@@ -480,6 +509,7 @@ func (executor *Executor) GetHandler() http.Handler {
 	m.HandleFunc("/v2/getServiceForFunction", executor.getServiceForFunctionAPI).Methods("POST")
 	m.HandleFunc("/v2/ensureCapacity", executor.ensureCapacityHandler).Methods("POST")
 	m.HandleFunc("/v2/tapServices", executor.tapServices).Methods("POST")
+	m.HandleFunc("/v2/confirmAdmission", executor.confirmAdmission).Methods("POST")
 	m.HandleFunc("/v2/unTapService", executor.unTapService).Methods("POST")
 	m.HandleFunc("/v2/debugInfo", executor.dumpDebugInfo).Methods("GET")
 	m.HandleFunc("/healthz", executor.healthHandler).Methods("GET")

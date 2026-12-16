@@ -346,8 +346,13 @@ func (fsc *FunctionServiceCache) RetirePoolPod(uid types.UID) {
 }
 
 // BindAdmission identifies a pool slot for a router that supports release IDs.
-func (fsc *FunctionServiceCache) BindAdmission(svc *FuncSvc) string {
-	return fsc.connFunctionCache.BindAdmission(svc)
+func (fsc *FunctionServiceCache) BindAdmission(svc *FuncSvc, pending bool) string {
+	return fsc.connFunctionCache.BindAdmission(svc, pending)
+}
+
+// ConfirmAdmission transfers a pending slot to its router.
+func (fsc *FunctionServiceCache) ConfirmAdmission(key crd.CacheKeyUG, address, id string) bool {
+	return fsc.connFunctionCache.ConfirmAdmission(key, address, id)
 }
 
 // ReleaseAdmission returns only the matching pool slot.

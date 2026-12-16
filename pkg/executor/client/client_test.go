@@ -7,11 +7,15 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -192,6 +196,80 @@ func TestAdmissionRoundTrip(t *testing.T) {
 				require.Equal(t, "pod:8888", addr)
 				require.Equal(t, want, id)
 				require.NoError(t, c.UnTapService(WithAdmission(t.Context(), &id), fn.ObjectMeta, fn.GetExecutorType(), &url.URL{Scheme: "http", Host: addr}))
+			})
+		}
+	}
+}
+
+type admissionTransport func(*http.Request) (*http.Response, error)
+
+func (f admissionTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAddressConfirmation(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"getServiceForFunction", "ensureCapacity"} {
+		for _, mode := range []string{"success", "lostReply", "expired"} {
+			t.Run(path+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					c := newTestClient(&errorRecordingSink{}, "http://executor")
+					fn := &fv1.Function{Name: "fn", Namespace: "default"}
+					fn.UID = "test"
+					fn.Generation = 3
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					var calls []string
+					c.httpClient.Transport = admissionTransport(func(r *http.Request) (*http.Response, error) {
+						defer r.Body.Close()
+						calls = append(calls, r.URL.Path)
+						resp := &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}
+						switch r.URL.Path {
+						case "/v2/" + path:
+							assert.Equal(t, "1", r.Header.Get(ConfirmAdmissionHeader))
+							resp.Body = io.NopCloser(strings.NewReader(`{"Address":"[::1]:8888","ID":"offer"}`))
+						case "/v2/confirmAdmission", "/v2/unTapService":
+							var req TapServiceRequest
+							assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+							assert.Equal(t, "offer", req.AdmissionID)
+							assert.Equal(t, "[::1]:8888", req.ServiceURL)
+							assert.Equal(t, fn.UID, req.FnMetadata.UID)
+							assert.Equal(t, fn.Generation, req.FnMetadata.Generation)
+							if r.URL.Path == "/v2/confirmAdmission" {
+								switch mode {
+								case "lostReply":
+									cancel()
+									return nil, errors.New("lost response")
+								case "expired":
+									resp.StatusCode = http.StatusConflict
+								}
+							} else {
+								assert.NoError(t, r.Context().Err())
+							}
+						}
+						return resp, nil
+					})
+					var addr, id string
+					var err error
+					ctx = WithAdmission(ctx, &id)
+					if path == "ensureCapacity" {
+						addr, err = c.EnsureCapacity(ctx, fn, 1, 1)
+					} else {
+						addr, err = c.GetServiceForFunction(ctx, fn)
+					}
+					synctest.Wait()
+					want := []string{"/v2/" + path, "/v2/confirmAdmission"}
+					if mode == "success" {
+						require.NoError(t, err)
+						assert.Equal(t, "[::1]:8888", addr)
+						assert.Equal(t, "offer", id)
+					} else {
+						require.Error(t, err)
+						assert.Empty(t, addr)
+						assert.Empty(t, id)
+						want = append(want, "/v2/unTapService")
+					}
+					assert.Equal(t, want, calls)
+				})
 			})
 		}
 	}

@@ -415,8 +415,13 @@ func (gpm *GenericPoolManager) ReserveCapacity(ctx context.Context, fnMeta *meta
 }
 
 // BindAdmission identifies a pool slot for a router that supports release IDs.
-func (gpm *GenericPoolManager) BindAdmission(svc *fscache.FuncSvc) string {
-	return gpm.fsCache.BindAdmission(svc)
+func (gpm *GenericPoolManager) BindAdmission(svc *fscache.FuncSvc, pending bool) string {
+	return gpm.fsCache.BindAdmission(svc, pending)
+}
+
+// ConfirmAdmission transfers a pending slot to its router.
+func (gpm *GenericPoolManager) ConfirmAdmission(key crd.CacheKeyUG, address, id string) bool {
+	return gpm.fsCache.ConfirmAdmission(key, address, id)
 }
 
 // ReleaseAdmission returns only the matching pool slot.
