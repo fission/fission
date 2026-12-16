@@ -49,6 +49,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 | `poolrotate.tla` | Configuration refresh across environments | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `queuededup.tla` | Concurrent enqueue with one queue and key | Statestore |
 | `dlqlookup.tla` | Dead-letter lookup during a store upgrade | Router |
 | `dlqredrive.tla` | Batched dead-letter redrive and confirmed counts | CLI |
 | `asyncattempts.tla` | Function attempt limits across worker loss and redrive | Router |
@@ -450,6 +451,20 @@ The model assumes a successful refresh trigger and covers shared references.
 It checks that a repeat observation keeps the pod warm.
 A generation change or a separate configuration refresh must recycle the pod.
 The model excludes alias retention and assumes a stable Function UID.
+
+## Concurrent enqueue
+
+Two writers use the same queue and deduplication key.
+An insert can commit or abort.
+A consumer can settle a message after commit.
+`OneActive` permits at most one unsettled message.
+`DurableID` requires each successful call to return an ID that committed.
+Settlement permits reuse of the key.
+
+The `race` configuration lets both writers miss the same lookup.
+The `snapshot` configuration serializes writers but lets the second writer read a snapshot from before the first commit.
+Both violate `OneActive`.
+The passing model serializes the lookup and insert and reads a fresh snapshot after the lock.
 
 ## Dead-letter lookup
 

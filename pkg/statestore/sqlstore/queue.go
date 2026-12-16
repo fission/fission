@@ -56,30 +56,42 @@ func (q *queueStore) reap(ctx context.Context, e execer, queue string, now int64
 
 // Enqueue implements statestore.Queue, collapsing a not-yet-settled DedupKey.
 func (q *queueStore) Enqueue(ctx context.Context, queue string, msg statestore.Message, o statestore.EnqueueOptions) (string, error) {
-	now := nowNanos()
-	if o.DedupKey != "" {
-		// Best-effort collapse: two truly-concurrent enqueues with the same key on
-		// Postgres can both miss and both insert (dedup is a hint on an
-		// at-least-once queue; consumers must still be idempotent). SQLite
-		// serializes, so it always collapses.
-		var id string
-		err := q.s.queryRow(ctx,
-			`SELECT id FROM state_queue WHERE queue = ? AND dedup_key = ? AND state IN (?, ?) LIMIT 1`,
+	if o.DedupKey == "" {
+		return q.insertMessage(ctx, q.s.db, queue, msg, o)
+	}
+
+	// SQLite serializes transactions on the store's single connection.
+	// PostgreSQL needs a lock even when no row exists. Read committed gives
+	// the lookup a fresh snapshot after the previous writer releases it.
+	var id string
+	err := q.s.inTx(ctx, func(tx *sql.Tx) error {
+		if q.s.dialect.Name == "postgres" {
+			// Hash collisions only serialize unrelated writers. The lookup
+			// compares the full queue and key before returning an existing ID.
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, queue, o.DedupKey); err != nil {
+				return err
+			}
+		}
+		err := tx.QueryRowContext(ctx, q.s.rebind(
+			`SELECT id FROM state_queue WHERE queue = ? AND dedup_key = ? AND state IN (?, ?) LIMIT 1`),
 			queue, o.DedupKey, stQueued, stLeased,
 		).Scan(&id)
-		if err == nil {
-			return id, nil
+		if errors.Is(err, sql.ErrNoRows) {
+			id, err = q.insertMessage(ctx, tx, queue, msg, o)
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return "", err
-		}
+		return err
+	})
+	if err != nil {
+		return "", err
 	}
+	return id, nil
+}
+
+func (q *queueStore) insertMessage(ctx context.Context, e execer, queue string, msg statestore.Message, o statestore.EnqueueOptions) (string, error) {
+	now := nowNanos()
 	id := newMessageID(queue)
-	var dedup sql.NullString
-	if o.DedupKey != "" {
-		dedup = sql.NullString{String: o.DedupKey, Valid: true}
-	}
-	_, err := q.s.exec(ctx,
+	dedup := sql.NullString{String: o.DedupKey, Valid: o.DedupKey != ""}
+	_, err := q.s.execOn(ctx, e,
 		`INSERT INTO state_queue (id, queue, body, state, visible_at, attempts, epoch, dedup_key, enqueued_at)
 		 VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)`,
 		id, queue, msg.Body, stQueued, now+o.Delay.Nanoseconds(), dedup, now,
