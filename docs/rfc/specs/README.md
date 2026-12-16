@@ -120,6 +120,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
+| `poolrelease.tla` | Pool admission IDs, UnTap replay and address reuse | Executor and router |
 | `routerretry.tla` | Router retry, stream drain and UnTap ownership | Router |
 | `addressdelivery.tla` | Local pool slot release and router handoff | Pool manager |
 | `leaderreserve.tla` | Reservation ownership and rejection during leadership changes | Pool manager |
@@ -962,6 +963,27 @@ Deletion must check the Function UID and preserve a replacement Service or a cha
 The model combines a new Service UID and an updated resource version into one replacement event.
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
+
+## Pool admission IDs
+
+A router sends X-Fission-Admission with value 1 on a pool address request.
+A supporting executor returns a fresh ID in that response header.
+The router includes the ID in the UnTap body.
+The executor removes the ID and decrements the request count under the same lock.
+A short write consumes the ID locally.
+A replacement pod starts with an empty set of IDs.
+Without negotiation, legacy releases can consume only unidentified slots.
+
+The poolrelease model explores two identified admissions and one address replacement.
+NoForeignRelease protects the count of identified owners.
+Tracked compares the executor ID set with the remaining owners.
+The model permits lost releases and does not prove eventual delivery.
+It excludes protection between two legacy requests.
+See TestDelayedUnTap, TestAddressDelivery and TestAdmissionRoundTrip.
+
+- The retry variant retains consumed IDs and accepts a duplicate release.
+- The reuse variant accepts an unknown ID after pod replacement or replay.
+- The legacy variant lets an unidentified release consume an identified slot.
 
 ## Router retry accounting
 
