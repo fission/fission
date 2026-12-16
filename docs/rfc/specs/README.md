@@ -17,6 +17,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
+| `mqstatus.tla` | Subscription status during provider handoff | MQ trigger |
 | `cursoridentity.tla` | Topic cursor ownership during an upgrade | MQ trigger |
 | `cursorretry.tla` | Topic cursor recovery after the last delivery | MQ trigger |
 | `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
@@ -469,6 +470,19 @@ The three failing configurations each omit one target field from the key.
 Each omission lets a request receive another target's ID.
 The model assumes atomic enqueue and distinct encodings for distinct tuples.
 The queue model below checks the atomicity assumption separately.
+
+## Subscription status during provider handoff
+
+`mqstatus` models a delayed result and one change to a trigger.
+A replacement has a new UID and the same generation.
+A provider change retains the UID and advances the generation.
+The model tracks only conditions for the current generation.
+It treats a guarded status update as atomic and omits persistent API failures.
+
+`Current` rejects an old result applied to a replacement or newer specification.
+`OwnerWins` protects a subscription result from a late release by the previous provider.
+The failing configurations omit one guard each.
+`TestTriggerStatusConflict` exercises the resource version conflict and retry paths with a fake client.
 
 ## Topic cursor ownership
 

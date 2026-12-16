@@ -6,13 +6,17 @@ package mqtrigger
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	ktesting "k8s.io/client-go/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -236,6 +240,12 @@ func TestReconcilerOwnership(t *testing.T) {
 	kafkaMqt.Spec.MessageQueueType = fv1.MessageQueueTypeStatestore
 	kafkaMqt.Generation = 2
 	require.NoError(t, c.Update(ctx, kafkaMqt))
+	// The cached and live clients must observe the same updated spec.
+	live, err := fissionClient.CoreV1().MessageQueueTriggers(kafkaMqt.Namespace).Get(ctx, kafkaMqt.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	live.Spec, live.Generation = kafkaMqt.Spec, kafkaMqt.Generation
+	_, err = fissionClient.CoreV1().MessageQueueTriggers(kafkaMqt.Namespace).Update(ctx, live, metav1.UpdateOptions{})
+	require.NoError(t, err)
 	reconcile("kafka-mqt")
 	assert.False(t, mgr.checkTriggerSubscription(kafkaMqt), "type change away from this head unsubscribes")
 
@@ -248,4 +258,151 @@ func TestReconcilerOwnership(t *testing.T) {
 	ready := meta.FindStatusCondition(cur.Status.Conditions, fv1.MessageQueueTriggerConditionReady)
 	require.NotNil(t, ready)
 	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+}
+
+type switchingQueue struct {
+	fakeMessageQueue
+	fail bool
+}
+
+func (q *switchingQueue) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTrigger) (messageQueue.Subscription, error) {
+	if q.fail {
+		return nil, ErrSubscriptionNil
+	}
+	return q.fakeMessageQueue.Subscribe(ctx, trigger)
+}
+
+func TestTriggerStatusUpdate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tr := &fv1.MessageQueueTrigger{
+		Name: "orders", Namespace: "default", UID: "a", Generation: 1,
+		Spec: fv1.MessageQueueTriggerSpec{Topic: "old", MessageQueueType: fv1.MessageQueueTypeKafka},
+	}
+	client := fissionfake.NewSimpleClientset(tr.DeepCopy())
+	api := client.CoreV1().MessageQueueTriggers(tr.Namespace)
+	queue := &switchingQueue{}
+	mgr := MakeMessageQueueTriggerManager(loggerfactory.GetLogger(), client, fv1.MessageQueueTypeKafka, queue)
+	mgr.bind(ctx)
+	require.NoError(t, mgr.RegisterTrigger(tr))
+	check := func(status metav1.ConditionStatus, reason string) {
+		t.Helper()
+		cur, err := api.Get(ctx, tr.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		for _, typ := range []string{fv1.MessageQueueTriggerConditionBindingReady, fv1.MessageQueueTriggerConditionReady} {
+			c := meta.FindStatusCondition(cur.Status.Conditions, typ)
+			require.NotNil(t, c)
+			assert.Equal(t, tr.Generation, c.ObservedGeneration)
+			assert.Equal(t, status, c.Status)
+			assert.Equal(t, reason, c.Reason)
+		}
+	}
+	change := func(topic string) {
+		t.Helper()
+		cur, err := api.Get(ctx, tr.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		cur.Spec.Topic = topic
+		cur.Generation++
+		tr, err = api.Update(ctx, cur, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
+	change("new")
+	require.NoError(t, mgr.RegisterTrigger(tr))
+	check(metav1.ConditionTrue, fv1.MessageQueueTriggerReasonSubscribed)
+	change("broken")
+	queue.fail = true
+	require.ErrorIs(t, mgr.RegisterTrigger(tr), ErrSubscriptionNil)
+	assert.False(t, mgr.checkTriggerSubscription(tr), "a stopped consumer must not remain registered")
+	check(metav1.ConditionFalse, "SubscribeFailed")
+	queue.fail = false
+	require.NoError(t, mgr.RegisterTrigger(tr))
+	check(metav1.ConditionTrue, fv1.MessageQueueTriggerReasonSubscribed)
+}
+
+func TestTriggerStatusOwnership(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"replacement", "generation", "handoff"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			tr := &fv1.MessageQueueTrigger{
+				Name: "orders", Namespace: "default", UID: "a", Generation: 2,
+				Spec: fv1.MessageQueueTriggerSpec{Topic: "orders", MessageQueueType: fv1.MessageQueueTypeKafka},
+			}
+			live := tr.DeepCopy()
+			switch scenario {
+			case "replacement":
+				live.UID = "b"
+			case "generation":
+				live.Generation++
+				live.Spec.Topic = "other"
+			case "handoff":
+				tr.Spec.MessageQueueType = fv1.MessageQueueTypeStatestore
+				live.Spec = tr.Spec
+			}
+			client := fissionfake.NewSimpleClientset(live)
+			mgr := MakeMessageQueueTriggerManager(loggerfactory.GetLogger(), client, fv1.MessageQueueTypeKafka, fakeMessageQueue{})
+			if scenario == "handoff" {
+				owner := MakeMessageQueueTriggerManager(loggerfactory.GetLogger(), client, fv1.MessageQueueTypeStatestore, fakeMessageQueue{})
+				owner.markMessageQueueTriggerBound(ctx, live)
+				mgr.markMessageQueueTriggerNotOwned(ctx, tr)
+			} else {
+				mgr.markMessageQueueTriggerBound(ctx, tr)
+			}
+			cur, err := client.CoreV1().MessageQueueTriggers(tr.Namespace).Get(ctx, tr.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if scenario == "handoff" {
+				assert.True(t, meta.IsStatusConditionTrue(cur.Status.Conditions, fv1.MessageQueueTriggerConditionReady))
+			} else {
+				assert.Empty(t, cur.Status.Conditions)
+			}
+		})
+	}
+}
+
+func TestTriggerStatusConflict(t *testing.T) {
+	t.Parallel()
+	for _, handoff := range []bool{false, true} {
+		name := "retry binding"
+		if handoff {
+			name = "preserve incoming owner"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			tr := &fv1.MessageQueueTrigger{
+				Name: "orders", Namespace: "default", UID: "a", Generation: 2,
+				Spec: fv1.MessageQueueTriggerSpec{Topic: "orders", MessageQueueType: fv1.MessageQueueTypeStatestore},
+			}
+			client := fissionfake.NewSimpleClientset(tr.DeepCopy())
+			writes := 0
+			client.PrependReactor("update", "messagequeuetriggers", func(a ktesting.Action) (bool, runtime.Object, error) {
+				writes++
+				if writes > 1 {
+					return false, nil, nil
+				}
+				if handoff {
+					current := tr.DeepCopy()
+					current.Status.Conditions = []metav1.Condition{{
+						Type: fv1.MessageQueueTriggerConditionReady, Status: metav1.ConditionTrue,
+						Reason: fv1.MessageQueueTriggerReasonSubscribed, ObservedGeneration: tr.Generation,
+					}}
+					require.NoError(t, client.Tracker().Update(a.GetResource(), current, tr.Namespace))
+				}
+				return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), tr.Name, errors.New("concurrent status update"))
+			})
+			if handoff {
+				mgr := MakeMessageQueueTriggerManager(loggerfactory.GetLogger(), client, fv1.MessageQueueTypeKafka, fakeMessageQueue{})
+				mgr.markMessageQueueTriggerNotOwned(ctx, tr)
+				assert.Equal(t, 1, writes)
+			} else {
+				mgr := MakeMessageQueueTriggerManager(loggerfactory.GetLogger(), client, fv1.MessageQueueTypeStatestore, fakeMessageQueue{})
+				mgr.markMessageQueueTriggerBound(ctx, tr)
+				assert.Equal(t, 2, writes)
+			}
+			cur, err := client.CoreV1().MessageQueueTriggers(tr.Namespace).Get(ctx, tr.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.True(t, meta.IsStatusConditionTrue(cur.Status.Conditions, fv1.MessageQueueTriggerConditionReady))
+		})
+	}
 }

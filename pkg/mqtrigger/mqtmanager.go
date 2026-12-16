@@ -6,10 +6,12 @@ package mqtrigger
 
 import (
 	"context"
+	"errors"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	k8sCache "k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/go-logr/logr"
 
@@ -194,45 +196,6 @@ func (mqt *MessageQueueTriggerManager) delTriggerSubscription(trigger *fv1.Messa
 	return resp.err
 }
 
-func (mqt *MessageQueueTriggerManager) updateTrigger(trigger *fv1.MessageQueueTrigger) error {
-	oldTriggerSubscription := mqt.getTriggerSubscription(trigger)
-	if oldTriggerSubscription == nil {
-		mqt.logger.Info("Trigger subscrption does not exist", "trigger_name", trigger.Name)
-		return ErrTriggerNotFound
-	}
-
-	// unsubscribe the messagequeue
-	err := mqt.messageQueue.Unsubscribe(oldTriggerSubscription.subscription)
-	if err != nil {
-		mqt.logger.Error(err, "failed to unsubscribe from message queue trigger", "trigger_name", trigger.Name)
-		return err
-	}
-
-	// subscribe using the updated message queue trigger
-	sub, err := mqt.messageQueue.Subscribe(mqt.ctx, trigger)
-	if err != nil {
-		mqt.logger.Error(err, "failed to re-subscribe to message queue trigger", "trigger_name", trigger.Name)
-		return err
-	}
-	if sub == nil {
-		mqt.logger.Error(nil, "subscription is nil", "trigger_name", trigger.Name)
-		return ErrSubscriptionNil
-	}
-	newTriggerSubscription := triggerSubscription{
-		trigger:      *trigger,
-		subscription: sub,
-	}
-
-	// update our list
-	err = mqt.updateTriggerSubscription(&newTriggerSubscription)
-	if err != nil {
-		mqt.logger.Error(err, "updating message queue trigger failed", "trigger_name", trigger.Name)
-		return err
-	}
-	mqt.logger.Info("message queue trigger updated", "trigger_name", trigger.Name)
-	return nil
-}
-
 // Owns reports whether this head's manager consumes trigger: a classic
 // (non-KEDA) trigger of this head's MESSAGE_QUEUE_TYPE. One classic head runs
 // per MQ type (mqtrigger-kafka, mqtrigger-statestore, ...) and all of them
@@ -248,45 +211,36 @@ func (mqt *MessageQueueTriggerManager) Owns(trigger *fv1.MessageQueueTrigger) bo
 // the reconciler calls; the delete path is unsubscribe. Subscriptions use the
 // manager-wide ctx so they survive the reconcile that created them.
 func (mqt *MessageQueueTriggerManager) RegisterTrigger(trigger *fv1.MessageQueueTrigger) error {
-	isPresent := mqt.checkTriggerSubscription(trigger)
-	if isPresent {
-		mqt.logger.V(1).Info("updating message queue trigger", "trigger_name", trigger.Name)
-		err := mqt.updateTrigger(trigger)
-		if err != nil {
-			mqt.logger.Error(err, "error updating messagequeuetrigger")
+	previous := mqt.getTriggerSubscription(trigger)
+	if previous != nil {
+		if err := mqt.messageQueue.Unsubscribe(previous.subscription); err != nil {
 			return err
 		}
-		return nil
 	}
 
-	// actually subscribe using the message queue client impl
 	sub, err := mqt.messageQueue.Subscribe(mqt.ctx, trigger)
+	if err == nil && sub == nil {
+		err = ErrSubscriptionNil
+	}
 	if err != nil {
-		mqt.logger.Error(err, "failed to subscribe to message queue trigger", "trigger_name", trigger.Name)
-		return err
-	}
-	if sub == nil {
-		mqt.logger.Error(nil, "subscription is nil", "trigger_name", trigger.Name)
-		return ErrSubscriptionNil
-	}
-	triggerSub := triggerSubscription{
-		trigger:      *trigger,
-		subscription: sub,
-	}
-	// add to our list
-	err = mqt.addTrigger(&triggerSub)
-	if err != nil {
-		mqt.logger.Error(err, "adding message queue trigger failed", "trigger_name", trigger.Name)
-		// Roll back the subscription we just created so we don't leak a consumer
-		// goroutine for a trigger we failed to record; the reconciler requeues.
-		if unsubErr := mqt.messageQueue.Unsubscribe(sub); unsubErr != nil {
-			mqt.logger.Error(unsubErr, "failed to roll back subscription after add failure", "trigger_name", trigger.Name)
+		if previous != nil {
+			// The old consumer has stopped. A retry must not close it again.
+			err = errors.Join(err, mqt.delTriggerSubscription(trigger))
 		}
+		mqt.setSubscriptionStatus(mqt.ctx, trigger, fv1.MessageQueueTriggerReasonSubscribeFailed,
+			"could not subscribe to topic "+trigger.Spec.Topic, "subscription failed")
 		return err
 	}
-	mqt.logger.Info("message queue trigger created", "trigger_name", trigger.Name)
-	// Use the manager-wide ctx so dangling status writes cancel on
-	// manager shutdown.
+	entry := &triggerSubscription{trigger: *trigger, subscription: sub}
+	if previous != nil {
+		err = mqt.updateTriggerSubscription(entry)
+	} else {
+		err = mqt.addTrigger(entry)
+	}
+	if err != nil {
+		// Do not leak a consumer that the manager cannot track.
+		return errors.Join(err, mqt.messageQueue.Unsubscribe(sub))
+	}
 	mqt.markMessageQueueTriggerBound(mqt.ctx, trigger)
 	return nil
 }
@@ -313,84 +267,63 @@ func (mqt *MessageQueueTriggerManager) unsubscribe(key types.NamespacedName) (bo
 	return true, nil
 }
 
-// markMessageQueueTriggerNotOwned overwrites the Subscribed conditions this
-// head wrote after it tears down the subscription of a trigger it no longer
-// owns (spec moved to another MQ type/kind). Without this the CR keeps a stale
-// Ready=True — for delivery infrastructure, an affirmative lie. Best-effort,
-// like markMessageQueueTriggerBound.
+// markMessageQueueTriggerNotOwned clears the previous generation's status
+// when this head releases a trigger that moved to a different provider.
 func (mqt *MessageQueueTriggerManager) markMessageQueueTriggerNotOwned(ctx context.Context, trigger *fv1.MessageQueueTrigger) {
-	if mqt.fissionClient == nil {
-		return
-	}
-	wantBind := metav1.Condition{
-		Type: fv1.MessageQueueTriggerConditionBindingReady, Status: metav1.ConditionFalse,
-		ObservedGeneration: trigger.Generation,
-		Reason:             fv1.MessageQueueTriggerReasonNotOwned,
-		Message:            "subscription released: trigger moved to MQ type " + string(trigger.Spec.MessageQueueType) + "/" + trigger.Spec.MqtKind,
-	}
-	wantReady := metav1.Condition{
-		Type: fv1.MessageQueueTriggerConditionReady, Status: metav1.ConditionFalse,
-		ObservedGeneration: trigger.Generation,
-		Reason:             fv1.MessageQueueTriggerReasonNotOwned,
-		Message:            "not dispatching: waiting for the owning head to subscribe",
-	}
-	if conditions.IsAt(trigger.Status.Conditions, wantBind) && conditions.IsAt(trigger.Status.Conditions, wantReady) {
-		return
-	}
-	cur, err := mqt.fissionClient.CoreV1().MessageQueueTriggers(trigger.Namespace).Get(ctx, trigger.Name, metav1.GetOptions{})
-	if err != nil {
-		mqt.logger.V(1).Info("mqtrigger status: get failed", "name", trigger.Name, "namespace", trigger.Namespace, "error", err)
-		return
-	}
-	wantBind.ObservedGeneration = cur.Generation
-	wantReady.ObservedGeneration = cur.Generation
-	if conditions.IsAt(cur.Status.Conditions, wantBind) && conditions.IsAt(cur.Status.Conditions, wantReady) {
-		return
-	}
-	conditions.Set(&cur.Status.Conditions, wantBind)
-	conditions.Set(&cur.Status.Conditions, wantReady)
-	if _, err := mqt.fissionClient.CoreV1().MessageQueueTriggers(trigger.Namespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
-		mqt.logger.V(1).Info("mqtrigger status: update failed", "name", trigger.Name, "namespace", trigger.Namespace, "error", err)
-	}
+	mqt.setSubscriptionStatus(ctx, trigger, fv1.MessageQueueTriggerReasonNotOwned,
+		"subscription released: trigger moved to MQ type "+string(trigger.Spec.MessageQueueType)+"/"+trigger.Spec.MqtKind,
+		"not dispatching: waiting for the owning head to subscribe")
 }
 
-// markMessageQueueTriggerBound writes BindingReady + Ready on a
-// MessageQueueTrigger after subscribe-and-add succeeds. Best-effort; queue
-// subscription is the source of truth and is not gated on status writes.
-// Fast-path skips the apiserver call when the trigger's in-memory
-// conditions already match the desired state.
 func (mqt *MessageQueueTriggerManager) markMessageQueueTriggerBound(ctx context.Context, trigger *fv1.MessageQueueTrigger) {
+	mqt.setSubscriptionStatus(ctx, trigger, fv1.MessageQueueTriggerReasonSubscribed,
+		"subscribed to topic "+trigger.Spec.Topic, "trigger is dispatching messages")
+}
+
+// Status is best-effort. Recheck ownership on every conflict so a stale
+// reconcile cannot report success for a different object or specification.
+func (mqt *MessageQueueTriggerManager) setSubscriptionStatus(ctx context.Context, trigger *fv1.MessageQueueTrigger, reason, binding, ready string) {
 	if mqt.fissionClient == nil {
 		return
 	}
+	status := metav1.ConditionFalse
+	if reason == fv1.MessageQueueTriggerReasonSubscribed {
+		status = metav1.ConditionTrue
+	}
 	wantBind := metav1.Condition{
-		Type: fv1.MessageQueueTriggerConditionBindingReady, Status: metav1.ConditionTrue,
-		ObservedGeneration: trigger.Generation,
-		Reason:             fv1.MessageQueueTriggerReasonSubscribed,
-		Message:            "subscribed to topic " + trigger.Spec.Topic,
+		Type: fv1.MessageQueueTriggerConditionBindingReady, Status: status,
+		ObservedGeneration: trigger.Generation, Reason: reason, Message: binding,
 	}
 	wantReady := metav1.Condition{
-		Type: fv1.MessageQueueTriggerConditionReady, Status: metav1.ConditionTrue,
-		ObservedGeneration: trigger.Generation,
-		Reason:             fv1.MessageQueueTriggerReasonSubscribed,
-		Message:            "trigger is dispatching messages",
+		Type: fv1.MessageQueueTriggerConditionReady, Status: status,
+		ObservedGeneration: trigger.Generation, Reason: reason, Message: ready,
 	}
-	if conditions.IsAt(trigger.Status.Conditions, wantBind) && conditions.IsAt(trigger.Status.Conditions, wantReady) {
-		return
-	}
-	cur, err := mqt.fissionClient.CoreV1().MessageQueueTriggers(trigger.Namespace).Get(ctx, trigger.Name, metav1.GetOptions{})
+	api := mqt.fissionClient.CoreV1().MessageQueueTriggers(trigger.Namespace)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		cur, err := api.Get(ctx, trigger.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if cur.UID != trigger.UID || cur.Generation != trigger.Generation || cur.DeletionTimestamp != nil {
+			return nil
+		}
+		if reason == fv1.MessageQueueTriggerReasonNotOwned {
+			// The new owner may already have reported this generation.
+			for _, typ := range []string{wantBind.Type, wantReady.Type} {
+				if c := conditions.Find(cur.Status.Conditions, typ); c != nil && c.ObservedGeneration == cur.Generation {
+					return nil
+				}
+			}
+		}
+		if conditions.IsAt(cur.Status.Conditions, wantBind) && conditions.IsAt(cur.Status.Conditions, wantReady) {
+			return nil
+		}
+		conditions.Set(&cur.Status.Conditions, wantBind)
+		conditions.Set(&cur.Status.Conditions, wantReady)
+		_, err = api.UpdateStatus(ctx, cur, metav1.UpdateOptions{})
+		return err
+	})
 	if err != nil {
-		mqt.logger.V(1).Info("mqtrigger status: get failed", "name", trigger.Name, "namespace", trigger.Namespace, "error", err)
-		return
-	}
-	wantBind.ObservedGeneration = cur.Generation
-	wantReady.ObservedGeneration = cur.Generation
-	if conditions.IsAt(cur.Status.Conditions, wantBind) && conditions.IsAt(cur.Status.Conditions, wantReady) {
-		return
-	}
-	conditions.Set(&cur.Status.Conditions, wantBind)
-	conditions.Set(&cur.Status.Conditions, wantReady)
-	if _, err := mqt.fissionClient.CoreV1().MessageQueueTriggers(trigger.Namespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
 		mqt.logger.V(1).Info("mqtrigger status: update failed", "name", trigger.Name, "namespace", trigger.Namespace, "error", err)
 	}
 }
