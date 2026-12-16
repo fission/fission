@@ -46,7 +46,8 @@ func CreateOrAdoptService(ctx context.Context, kubeClient kubernetes.Interface, 
 		if k8serrors.IsAlreadyExists(err) {
 			// The winner needs the same validation and adoption as an initial hit.
 			svc, err = services.Get(ctx, desired.Name, metav1.GetOptions{})
-			if k8serrors.IsNotFound(err) {
+			// A failed read after AlreadyExists gives us no authority to delete the winner.
+			if err != nil {
 				return nil, false, k8serrors.NewConflict(apiv1.Resource("services"), desired.Name, err)
 			}
 		}
@@ -68,7 +69,7 @@ func CreateOrAdoptService(ctx context.Context, kubeClient kubernetes.Interface, 
 	svc.Spec.Selector = desired.Spec.Selector
 	svc.Spec.Type = desired.Spec.Type
 	svc, err = services.Update(ctx, svc, metav1.UpdateOptions{})
-	if k8serrors.IsNotFound(err) {
+	if k8serrors.IsNotFound(err) || (createPath && err != nil) {
 		return nil, false, k8serrors.NewConflict(apiv1.Resource("services"), desired.Name, err)
 	}
 	if err != nil {

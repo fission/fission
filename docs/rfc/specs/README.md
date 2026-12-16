@@ -100,6 +100,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
 | `deploymentcache.tla` | Address sharing and deletion of deployment cache entries | Newdeploy and container executors |
 | `deployhit.tla` | Cached Service and Deployment identity | Container and newdeploy executors |
+| `createrace.tla` | Concurrent creation of Services, Deployments and autoscalers | Container and newdeploy executors |
 | `scalestart.tla` | Cold starts and concurrent scaling | Container and newdeploy executors |
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
@@ -896,6 +897,16 @@ Each object must still have its recorded UID and be free of a deletion timestamp
 The model checks the two observations separately.
 A later change can still invalidate the address.
 
+## Concurrent creation
+
+`createrace` models one worker that finds an object, creates it, or loses a race to create it.
+After an `AlreadyExists` response, the worker reads the object again.
+If the read fails or the object is terminating, the worker must retry without deleting the object by name.
+The same protection applies if a Service adoption update fails after a create conflict.
+Only a worker that created a Deployment can request cleanup after a readiness timeout.
+An autoscaler must have the requested replica limits and target before the worker returns it.
+The model abstracts the other worker into the outcome of the Kubernetes API calls.
+
 ## Deployment scale-up
 
 `scalestart` models a cold start that requests a minimum replica count and a function update that preserves the count.
@@ -1100,6 +1111,11 @@ are **expected to fail** — each documents why a guard exists:
 - `deployhit-requirepair.cfg` accepts an incomplete pair of object references and violates `Complete`.
 - `deployhit-matchuid.cfg` accepts a replacement with the same name and violates `Identity`.
 - `deployhit-checkdeletion.cfg` accepts an object pending deletion and violates `Active`.
+- `createrace-trackcreator.cfg` allows the losing worker to remove a Deployment after a timeout and violates `OwnedCleanup`.
+- `createrace-recheckwinner.cfg` skips the scale limits check after a create conflict and violates `Bounds`.
+- `createrace-rejectdeleting.cfg` accepts a terminating object and violates `Live`.
+- `createrace-protectmissing.cfg` permits cleanup after a failed read of the winning object and violates `OwnedCleanup`.
+- `createrace-fixtarget.cfg` leaves the autoscaler pointed at the wrong Deployment and violates `Target`.
 - `scalestart-scaleversion.cfg` scales from a stale deployment read and violates `PreserveScale`.
 - `scalestart-specversion.cfg` writes a stale replica count with a function update and violates `PreserveScale`.
 - `scalestart-checkminimum.cfg` ignores a higher replica count after a conflict and violates `PreserveScale`.

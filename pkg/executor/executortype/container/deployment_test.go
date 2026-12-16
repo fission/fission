@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -537,4 +538,28 @@ func TestContainerResourceIsolation(t *testing.T) {
 	delete(got.Requests, apiv1.ResourceCPU)
 	delete(got.Limits, apiv1.ResourceMemory)
 	assert.Equal(t, before.Spec.Resources, fn.Spec.Resources)
+}
+
+func TestDeploymentCreateRaceTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		mgr := newTestContainer()
+		mgr.instanceID = "executor"
+		winner := &appsv1.Deployment{Name: "worker", Namespace: "default", UID: "winner", Annotations: map[string]string{fv1.EXECUTOR_INSTANCEID_LABEL: mgr.instanceID}}
+		winner.Spec.Replicas = new(int32(1))
+		client := fake.NewClientset(winner)
+		mgr.kubernetesClient = client
+		first := true
+		client.PrependReactor("get", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if first {
+				first = false
+				return true, nil, apierrors.NewNotFound(a.GetResource().GroupResource(), winner.Name)
+			}
+			return false, nil, nil
+		})
+		_, err := mgr.createOrGetDeployment(t.Context(), newTestContainerFunction(), winner.Name, nil, winner.Annotations, winner.Namespace)
+		require.ErrorIs(t, err, util.ErrDeploymentNotAvailable)
+		assert.ErrorIs(t, err, util.ErrDeploymentWaitTimeout)
+		assert.False(t, destroyOnCreateError(err), "a losing create must never remove the winner on timeout")
+	})
 }

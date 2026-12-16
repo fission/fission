@@ -6,24 +6,20 @@ package container
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
-	k8s_err "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/util"
 	"github.com/fission/fission/pkg/utils"
-	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
 
 func (cn *Container) createOrGetDeployment(ctx context.Context, fn *fv1.Function, deployName string, deployLabels map[string]string, deployAnnotations map[string]string, deployNamespace string) (*appsv1.Deployment, error) {
-	logger := otelUtils.LoggerWithTraceID(ctx, cn.logger)
 
 	// The specializationTimeout here refers to the creation of the pod and not the loading of function
 	// as in other executors.
@@ -42,81 +38,7 @@ func (cn *Container) createOrGetDeployment(ctx context.Context, fn *fv1.Function
 		return nil, err
 	}
 
-	existingDepl, err := cn.kubernetesClient.AppsV1().Deployments(deployNamespace).Get(ctx, deployName, metav1.GetOptions{})
-	if err != nil && !k8s_err.IsNotFound(err) {
-		return nil, err
-	}
-
-	// Create new deployment if one does not previously exist
-	if k8s_err.IsNotFound(err) {
-		depl, err := cn.kubernetesClient.AppsV1().Deployments(deployNamespace).Create(ctx, deployment, metav1.CreateOptions{})
-		if err != nil {
-			if k8s_err.IsAlreadyExists(err) {
-				depl, err = cn.kubernetesClient.AppsV1().Deployments(deployNamespace).Get(ctx, deployName, metav1.GetOptions{})
-			}
-			if err != nil {
-				logger.Error(err, "error while creating function deployment", "function", fn.Name,
-					"deployment_name", deployName,
-					"deployment_namespace", deployNamespace)
-				return nil, err
-			}
-		}
-		otelUtils.SpanTrackEvent(ctx, "deploymentCreated", otelUtils.GetAttributesForDeployment(depl)...)
-		if minScale > 0 {
-			depl, err = util.WaitForDeployment(ctx, cn.kubernetesClient, cn.logger, depl, minScale, specializationTimeout)
-		}
-		return depl, err
-	}
-
-	if existingDepl.DeletionTimestamp != nil {
-		return nil, util.DeploymentConflict(existingDepl)
-	}
-	// Try to adopt orphan deployment created by the old executor.
-	if existingDepl.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != cn.instanceID {
-		existingDepl.Annotations = deployment.Annotations
-		existingDepl.Labels = deployment.Labels
-		existingDepl.OwnerReferences = deployment.OwnerReferences
-		util.AdoptConfigRevision(existingDepl, deployment)
-		existingDepl.Spec.Template.Spec.Containers = deployment.Spec.Template.Spec.Containers
-		existingDepl.Spec.Template.Spec.ServiceAccountName = deployment.Spec.Template.Spec.ServiceAccountName
-		existingDepl.Spec.Template.Spec.TerminationGracePeriodSeconds = deployment.Spec.Template.Spec.TerminationGracePeriodSeconds
-
-		// Update with the latest deployment spec. Kubernetes will trigger
-		// rolling update if spec is different from the one in the cluster.
-		existingDepl, err = cn.kubernetesClient.AppsV1().Deployments(deployNamespace).Update(ctx, existingDepl, metav1.UpdateOptions{})
-		if err != nil {
-			logger.Error(err, "error adopting cn", "cn", deployName, "ns", deployNamespace)
-			return nil, err
-		}
-		// In this case, we just return without waiting for it for fast bootstraping.
-		return existingDepl, nil
-	}
-
-	// existingDepl was read before any scale request: its spec can predate the
-	// scale-up and its status can still count the pod the idle reaper is
-	// tearing down. Gate the wait on the same predicate the cache path uses,
-	// so a stale status waits here instead of being re-cached and re-invalidated.
-	err = util.EnsureDeploymentMinScale(ctx, cn.kubernetesClient, cn.logger, existingDepl, minScale)
-	if err != nil {
-		logger.Error(err, "error scaling up function deployment", "function", fn.Name)
-		return nil, err
-	}
-	if !util.DeploymentAvailable(existingDepl, minScale) {
-		existingDepl, err = util.WaitForDeployment(ctx, cn.kubernetesClient, cn.logger, existingDepl, minScale, specializationTimeout)
-		if err != nil {
-			// Only a timeout — the wait's own window or the caller's deadline —
-			// marks the error non-destructive: the deployment predates this
-			// request and may still be serving (a paused rollout or a stalled
-			// deployment controller holds the status behind the spec past the
-			// whole window). Polling and API failures keep their original
-			// classification and still trigger cleanup.
-			if errors.Is(err, util.ErrDeploymentNotAvailable) || errors.Is(err, context.DeadlineExceeded) {
-				err = fmt.Errorf("%w: %w", util.ErrDeploymentWaitTimeout, err)
-			}
-		}
-	}
-
-	return existingDepl, err
+	return util.CreateOrGetDeployment(ctx, cn.kubernetesClient, cn.logger, cn.instanceID, deployNamespace, deployment, specializationTimeout)
 }
 
 func (cn *Container) updateDeployment(ctx context.Context, deployment *appsv1.Deployment, ns string) error {

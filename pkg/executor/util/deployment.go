@@ -27,6 +27,71 @@ import (
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
 
+// CreateOrGetDeployment waits for a new Deployment or reconciles the current one.
+// Only the worker whose Create succeeded owns cleanup on a readiness timeout.
+func CreateOrGetDeployment(ctx context.Context, kube kubernetes.Interface, logger logr.Logger, instanceID, namespace string, desired *appsv1.Deployment, timeout int) (*appsv1.Deployment, error) {
+	deployments := kube.AppsV1().Deployments(namespace)
+	minScale := desiredReplicas(desired)
+	current, err := deployments.Get(ctx, desired.Name, metav1.GetOptions{})
+	var raceErr error
+	if k8serrors.IsNotFound(err) {
+		current, err = deployments.Create(ctx, desired, metav1.CreateOptions{})
+		if err == nil {
+			otelUtils.SpanTrackEvent(ctx, "deploymentCreated", otelUtils.GetAttributesForDeployment(current)...)
+			return WaitForDeployment(ctx, kube, logger, current, minScale, timeout)
+		}
+		if k8serrors.IsAlreadyExists(err) {
+			raceErr = err
+			current, err = deployments.Get(ctx, desired.Name, metav1.GetOptions{})
+		}
+	}
+	if err == nil {
+		current, err = reconcileDeployment(ctx, kube, logger, instanceID, current, desired, minScale, timeout)
+	}
+	if err != nil {
+		// Preserve AlreadyExists so a failed read or update cannot trigger deletion by name.
+		if raceErr != nil {
+			return nil, fmt.Errorf("%w: reconciling deployment: %w", raceErr, err)
+		}
+		return nil, err
+	}
+	return current, nil
+}
+
+func reconcileDeployment(ctx context.Context, kube kubernetes.Interface, logger logr.Logger, instanceID string, current, desired *appsv1.Deployment, minScale int32, timeout int) (*appsv1.Deployment, error) {
+	if current.DeletionTimestamp != nil {
+		return nil, DeploymentConflict(current)
+	}
+	if current.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != instanceID {
+		// Adopt without waiting for the rollout during executor bootstrap.
+		current.Annotations = desired.Annotations
+		current.Labels = desired.Labels
+		current.OwnerReferences = desired.OwnerReferences
+		AdoptConfigRevision(current, desired)
+		spec := &current.Spec.Template.Spec
+		spec.Containers = desired.Spec.Template.Spec.Containers
+		spec.ServiceAccountName = desired.Spec.Template.Spec.ServiceAccountName
+		spec.TerminationGracePeriodSeconds = desired.Spec.Template.Spec.TerminationGracePeriodSeconds
+		updated, err := kube.AppsV1().Deployments(current.Namespace).Update(ctx, current, metav1.UpdateOptions{})
+		if k8serrors.IsNotFound(err) {
+			return nil, DeploymentConflict(current)
+		}
+		return updated, err
+	}
+	if err := EnsureDeploymentMinScale(ctx, kube, logger, current, minScale); err != nil {
+		return nil, err
+	}
+	// Status may still count a pod that the idle reaper is removing.
+	if DeploymentAvailable(current, minScale) {
+		return current, nil
+	}
+	latest, err := WaitForDeployment(ctx, kube, logger, current, minScale, timeout)
+	if errors.Is(err, ErrDeploymentNotAvailable) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("%w: %w", ErrDeploymentWaitTimeout, err)
+	}
+	return latest, err
+}
+
 // ScaleDeployment requests an exact count for the named deployment. A concurrent
 // change is returned to the caller as a conflict.
 func ScaleDeployment(ctx context.Context, kubeClient kubernetes.Interface, logger logr.Logger, ns, name string, replicas int32) error {

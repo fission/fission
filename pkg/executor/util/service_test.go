@@ -107,10 +107,13 @@ func TestServiceCreationRace(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		race, terminating bool
+		failure           string
 	}{
 		{name: "deleting service", terminating: true},
 		{name: "deleting winner", race: true, terminating: true},
 		{name: "winner needs adoption", race: true},
+		{name: "winner read timeout", race: true, failure: "get"},
+		{name: "winner adoption timeout", race: true, failure: "update"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -125,6 +128,11 @@ func TestServiceCreationRace(t *testing.T) {
 			}
 			client := fake.NewClientset(svc)
 			if tc.race {
+				if tc.failure != "" {
+					client.PrependReactor(tc.failure, "services", func(ktesting.Action) (bool, runtime.Object, error) {
+						return true, nil, apierrors.NewTimeoutError("API timeout", 1)
+					})
+				}
 				first := true
 				client.PrependReactor("get", "services", func(a ktesting.Action) (bool, runtime.Object, error) {
 					if first {
@@ -136,6 +144,13 @@ func TestServiceCreationRace(t *testing.T) {
 			}
 			want := desiredService(svc.Name, "next")
 			got, created, err := CreateOrAdoptService(t.Context(), client, logr.Discard(), "next", svc.Namespace, want)
+			if tc.failure != "" {
+				require.Error(t, err)
+				assert.True(t, apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err), "unsafe cleanup after %s: %v", tc.failure, err)
+				assert.ErrorContains(t, err, "API timeout")
+				assert.Nil(t, got)
+				return
+			}
 			if tc.terminating {
 				assert.True(t, apierrors.IsConflict(err), "expected non-destructive conflict, got %v", err)
 				assert.Nil(t, got)
