@@ -102,6 +102,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `deployhit.tla` | Cached Service and Deployment identity | Container and newdeploy executors |
 | `createrace.tla` | Concurrent creation of Services, Deployments and autoscalers | Container and newdeploy executors |
 | `createrollback.tla` | Rollback after failed specialization | Container and newdeploy executors |
+| `objectteardown.tla` | Deletion of a function or version | Container and newdeploy executors |
 | `scalestart.tla` | Cold starts and concurrent scaling | Container and newdeploy executors |
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
@@ -917,6 +918,16 @@ The model allows one replacement before deletion and an expired request context.
 It assumes the API processes each delete with its UID precondition within the cleanup deadline.
 It excludes changes to an object that retains its UID and explicit function deletion.
 
+## Function and version deletion
+
+`objectteardown` examines a single object at a name shared with a matching object of another kind.
+The worker must check the identity labels for each kind, including when a list fails and the worker reads a known name.
+The model assumes that the controller sets the identity labels and that a Function supplies its own version label.
+The worker can encounter one concurrent replacement, ownership change or deletion.
+The model checks the UID and resource version independently to expose a missing precondition.
+It assumes that the initial function or version selector is current.
+It does not model a second publication of the same version name before selection.
+
 ## Deployment scale-up
 
 `scalestart` models a cold start that requests a minimum replica count and a function update that preserves the count.
@@ -1129,6 +1140,11 @@ are **expected to fail** — each documents why a guard exists:
 - `createrollback-record.cfg` schedules deletion of objects the worker did not create and violates `OwnsDeletes`.
 - `createrollback-uid.cfg` deletes a replacement by name and violates `PreserveReplacement`.
 - `createrollback-context.cfg` reuses an expired context and violates `FinishCleanup`.
+- `objectteardown-kind.cfg` uses a Service match to select a different kind and violates `SelectedKind`.
+- `objectteardown-fallback.cfg` trusts a cached name without checking labels and violates `SelectedKind`.
+- `objectteardown-labels.cfg` lets custom metadata replace identity labels and violates `SelectedKind`.
+- `objectteardown-uid.cfg` removes the UID check and violates `SameObject`.
+- `objectteardown-version.cfg` ignores an ownership change on the same object and violates `SameOwner`.
 - `scalestart-scaleversion.cfg` scales from a stale deployment read and violates `PreserveScale`.
 - `scalestart-specversion.cfg` writes a stale replica count with a function update and violates `PreserveScale`.
 - `scalestart-checkminimum.cfg` ignores a higher replica count after a conflict and violates `PreserveScale`.

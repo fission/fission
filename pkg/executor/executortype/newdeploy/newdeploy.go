@@ -6,14 +6,12 @@ package newdeploy
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
-	k8s_err "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -49,15 +47,6 @@ func (deploy *NewDeploy) createOrGetDeployment(ctx context.Context, fn *fv1.Func
 func (deploy *NewDeploy) updateDeployment(ctx context.Context, deployment *appsv1.Deployment, ns string) error {
 	_, err := deploy.kubernetesClient.AppsV1().Deployments(ns).Update(ctx, deployment, metav1.UpdateOptions{})
 	return err
-}
-
-func (deploy *NewDeploy) deleteDeployment(ctx context.Context, ns string, name string) error {
-	// DeletePropagationBackground deletes the object immediately and dependent are deleted later
-	// DeletePropagationForeground not advisable; it marks for deletion and API can still serve those objects
-	deletePropagation := metav1.DeletePropagationBackground
-	return deploy.kubernetesClient.AppsV1().Deployments(ns).Delete(ctx, name, metav1.DeleteOptions{
-		PropagationPolicy: &deletePropagation,
-	})
 }
 
 func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function, env *fv1.Environment, targetReplicas *int32,
@@ -398,36 +387,4 @@ func (deploy *NewDeploy) createOrGetSvc(ctx context.Context, fn *fv1.Function, d
 		return svc, svc.UID, nil
 	}
 	return svc, "", nil
-}
-
-func (deploy *NewDeploy) deleteSvc(ctx context.Context, ns string, name string) error {
-	return deploy.kubernetesClient.CoreV1().Services(ns).Delete(ctx, name, metav1.DeleteOptions{})
-}
-
-// cleanupNewdeploy cleans all kubernetes objects related to function
-func (deploy *NewDeploy) cleanupNewdeploy(ctx context.Context, ns string, name string) error {
-	var result error
-
-	err := deploy.deleteSvc(ctx, ns, name)
-	if err != nil && !k8s_err.IsNotFound(err) {
-		deploy.logger.Error(err, "error deleting service for newdeploy function", "function_name", name,
-			"function_namespace", ns)
-		result = errors.Join(result, err)
-	}
-
-	err = deploy.hpaops.DeleteHpa(ctx, ns, name)
-	if err != nil && !k8s_err.IsNotFound(err) {
-		deploy.logger.Error(err, "error deleting HPA for newdeploy function", "function_name", name,
-			"function_namespace", ns)
-		result = errors.Join(result, err)
-	}
-
-	err = deploy.deleteDeployment(ctx, ns, name)
-	if err != nil && !k8s_err.IsNotFound(err) {
-		deploy.logger.Error(err, "error deleting deployment for newdeploy function", "function_name", name,
-			"function_namespace", ns)
-		result = errors.Join(result, err)
-	}
-
-	return result
 }

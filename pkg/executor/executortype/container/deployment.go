@@ -47,15 +47,6 @@ func (cn *Container) updateDeployment(ctx context.Context, deployment *appsv1.De
 	return err
 }
 
-func (cn *Container) deleteDeployment(ctx context.Context, ns string, name string) error {
-	// DeletePropagationBackground deletes the object immediately and dependent are deleted later
-	// DeletePropagationForeground not advisable; it marks for deletion and API can still serve those objects
-	deletePropagation := metav1.DeletePropagationBackground
-	return cn.kubernetesClient.AppsV1().Deployments(ns).Delete(ctx, name, metav1.DeleteOptions{
-		PropagationPolicy: &deletePropagation,
-	})
-}
-
 func (cn *Container) getDeploymentSpec(ctx context.Context, fn *fv1.Function, targetReplicas *int32,
 	deployName string, deployNamespace string, deployLabels map[string]string, deployAnnotations map[string]string) (*appsv1.Deployment, error) {
 

@@ -645,7 +645,7 @@ func (caaf *Container) fnDelete(ctx context.Context, fn *fv1.Function) error {
 	objNames := map[string]struct{}{computedName: {}}
 	fsvcs := caaf.fsCache.ListByFunctionUID(fn.UID)
 	if len(fsvcs) == 0 {
-		caaf.logger.V(1).Info("fsvc not in cache, cleaning up by computed name",
+		caaf.logger.V(1).Info("fsvc not in cache, using computed name for fallback lookup",
 			"function", k8sCache.MetaObjectToName(fn), "obj_name", computedName)
 	}
 	for _, fsvc := range fsvcs {
@@ -669,17 +669,8 @@ func (caaf *Container) fnDelete(ctx context.Context, fn *fv1.Function) error {
 	selector := labels.Set{
 		fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypeContainer),
 		fv1.FUNCTION_UID:  string(fn.UID),
-	}.AsSelector().String()
-	listed, listErr := executorUtils.FunctionObjectNames(ctx, caaf.kubernetesClient, ns, selector)
-	multierr = errors.Join(multierr, listErr)
-	for objName := range listed {
-		objNames[objName] = struct{}{}
-	}
-
-	for objName := range objNames {
-		multierr = errors.Join(multierr, caaf.cleanupContainer(ctx, ns, objName))
-	}
-	return multierr
+	}.AsSelector()
+	return errors.Join(multierr, executorUtils.DeleteFunctionObjects(ctx, caaf.kubernetesClient, ns, selector, objNames))
 }
 
 // CleanupFunctionVersion tears down the per-version Deployment/Service/HPA
@@ -694,7 +685,7 @@ func (caaf *Container) CleanupFunctionVersion(ctx context.Context, fnNamespace, 
 
 	// Cache first: evict the projection's entry so the idle reaper stops
 	// tracking a service whose backing objects are about to vanish, and so
-	// its object name is torn down even if a list below fails.
+	// its name is available for a fallback GET if a list fails.
 	objNames := make(map[string]struct{})
 	for _, fsvc := range caaf.fsCache.ListByFunctionVersion(fnNamespace, versionName) {
 		objNames[fsvc.Name] = struct{}{}
@@ -708,18 +699,8 @@ func (caaf *Container) CleanupFunctionVersion(ctx context.Context, fnNamespace, 
 		fv1.EXECUTOR_TYPE:      string(fv1.ExecutorTypeContainer),
 		fv1.FUNCTION_NAMESPACE: fnNamespace,
 		fv1.FUNCTION_VERSION:   versionName,
-	}.AsSelector().String()
-	listed, listErr := executorUtils.FunctionObjectNames(ctx, caaf.kubernetesClient, ns, selector)
-	errs = errors.Join(errs, listErr)
-	for objName := range listed {
-		objNames[objName] = struct{}{}
-	}
-
-	for objName := range objNames {
-		errs = errors.Join(errs, caaf.cleanupContainer(ctx, ns, objName))
-	}
-
-	return errs
+	}.AsSelector()
+	return errors.Join(errs, executorUtils.DeleteFunctionObjects(ctx, caaf.kubernetesClient, ns, selector, objNames))
 }
 
 // getObjName returns a unique name for kubernetes objects of function. A

@@ -800,7 +800,7 @@ func (deploy *NewDeploy) fnDelete(ctx context.Context, fn *fv1.Function) error {
 	objNames := map[string]struct{}{computedName: {}}
 	fsvcs := deploy.fsCache.ListByFunctionUID(fn.UID)
 	if len(fsvcs) == 0 {
-		deploy.logger.V(1).Info("fsvc not in cache, cleaning up by computed name",
+		deploy.logger.V(1).Info("fsvc not in cache, using computed name for fallback lookup",
 			"function", k8sCache.MetaObjectToName(fn), "obj_name", computedName)
 	}
 	for _, fsvc := range fsvcs {
@@ -824,18 +824,8 @@ func (deploy *NewDeploy) fnDelete(ctx context.Context, fn *fv1.Function) error {
 	selector := labels.Set{
 		fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypeNewdeploy),
 		fv1.FUNCTION_UID:  string(fn.UID),
-	}.AsSelector().String()
-	listed, listErr := executorUtils.FunctionObjectNames(ctx, deploy.kubernetesClient, ns, selector)
-	errs = errors.Join(errs, listErr)
-	for objName := range listed {
-		objNames[objName] = struct{}{}
-	}
-
-	for objName := range objNames {
-		errs = errors.Join(errs, deploy.cleanupNewdeploy(ctx, ns, objName))
-	}
-
-	return errs
+	}.AsSelector()
+	return errors.Join(errs, executorUtils.DeleteFunctionObjects(ctx, deploy.kubernetesClient, ns, selector, objNames))
 }
 
 // CleanupFunctionVersion tears down the per-version Deployment/Service/HPA
@@ -866,7 +856,7 @@ func (deploy *NewDeploy) CleanupFunctionVersion(ctx context.Context, fnNamespace
 
 	// Cache first: evict the projection's entry so the idle reaper stops
 	// tracking a service whose backing objects are about to vanish, and so
-	// its object name is torn down even if a list below fails.
+	// its name is available for a fallback GET if a list fails.
 	objNames := make(map[string]struct{})
 	for _, fsvc := range deploy.fsCache.ListByFunctionVersion(fnNamespace, versionName) {
 		objNames[fsvc.Name] = struct{}{}
@@ -880,18 +870,8 @@ func (deploy *NewDeploy) CleanupFunctionVersion(ctx context.Context, fnNamespace
 		fv1.EXECUTOR_TYPE:      string(fv1.ExecutorTypeNewdeploy),
 		fv1.FUNCTION_NAMESPACE: fnNamespace,
 		fv1.FUNCTION_VERSION:   versionName,
-	}.AsSelector().String()
-	listed, listErr := executorUtils.FunctionObjectNames(ctx, deploy.kubernetesClient, ns, selector)
-	errs = errors.Join(errs, listErr)
-	for objName := range listed {
-		objNames[objName] = struct{}{}
-	}
-
-	for objName := range objNames {
-		errs = errors.Join(errs, deploy.cleanupNewdeploy(ctx, ns, objName))
-	}
-
-	return errs
+	}.AsSelector()
+	return errors.Join(errs, executorUtils.DeleteFunctionObjects(ctx, deploy.kubernetesClient, ns, selector, objNames))
 }
 
 // getObjName returns a unique name for kubernetes objects of function. A
@@ -906,7 +886,12 @@ func (deploy *NewDeploy) getObjName(fn *fv1.Function) string {
 }
 
 func (deploy *NewDeploy) getDeployLabels(fnMeta metav1.ObjectMeta, envMeta metav1.ObjectMeta) map[string]string {
-	deployLabels := map[string]string{
+	// Only a Function projection can supply a version. Apply the controller's
+	// identity fields last so user metadata cannot redirect teardown.
+	deployLabels := maps.CopyStringMap(envMeta.Labels)
+	delete(deployLabels, fv1.FUNCTION_VERSION)
+	maps.MergeStringMap(deployLabels, fnMeta.Labels)
+	maps.MergeStringMap(deployLabels, map[string]string{
 		fv1.EXECUTOR_TYPE:         string(fv1.ExecutorTypeNewdeploy),
 		fv1.ENVIRONMENT_NAME:      envMeta.Name,
 		fv1.ENVIRONMENT_NAMESPACE: envMeta.Namespace,
@@ -914,9 +899,7 @@ func (deploy *NewDeploy) getDeployLabels(fnMeta metav1.ObjectMeta, envMeta metav
 		fv1.FUNCTION_NAME:         fnMeta.Name,
 		fv1.FUNCTION_NAMESPACE:    fnMeta.Namespace,
 		fv1.FUNCTION_UID:          string(fnMeta.UID),
-	}
-	maps.MergeStringMap(deployLabels, envMeta.Labels)
-	maps.MergeStringMap(deployLabels, fnMeta.Labels)
+	})
 	return deployLabels
 }
 

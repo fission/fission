@@ -120,7 +120,7 @@ func TestVersionGCEndToEndNewdeployTeardown(t *testing.T) {
 	require.True(t, ok, "the newdeploy manager must implement VersionObjectCleaner")
 
 	seed := func(name string, lbls map[string]string) {
-		meta := metav1.ObjectMeta{Name: name, Namespace: "default", Labels: lbls}
+		meta := metav1.ObjectMeta{Name: name, Namespace: "default", Labels: lbls, UID: "seed", ResourceVersion: "1"}
 		_, err := kubeClient.AppsV1().Deployments("default").Create(t.Context(), &appsv1.Deployment{ObjectMeta: meta}, metav1.CreateOptions{})
 		require.NoError(t, err)
 		_, err = kubeClient.CoreV1().Services("default").Create(t.Context(), &apiv1.Service{ObjectMeta: meta}, metav1.CreateOptions{})

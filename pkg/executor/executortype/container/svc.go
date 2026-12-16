@@ -82,7 +82,3 @@ func (cn *Container) createOrGetSvc(ctx context.Context, fn *fv1.Function, deplo
 	}
 	return svc, "", nil
 }
-
-func (cn *Container) deleteSvc(ctx context.Context, ns string, name string) error {
-	return cn.kubernetesClient.CoreV1().Services(ns).Delete(ctx, name, metav1.DeleteOptions{})
-}
