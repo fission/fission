@@ -96,13 +96,9 @@ func createAndConverge(ctx context.Context, mgr funcManager, fn *fv1.Function) e
 	return mgr.reconcileDeploymentSpec(ctx, fn)
 }
 
-// ReconcileEnvironment satisfies executortype.EnvReconciler: it propagates an
-// environment's runtime-image change to the deployments of its newdeploy
-// functions. It acts only on an image change (the informer handler it replaced
-// treated Add/Delete as no-ops), so first sight (old == nil) caches only and a
-// later event rolls the functions only when the image actually changed. It asks
-// for no periodic requeue (0); the shared dispatcher's requeue is driven by the
-// pool manager's resync.
+// ReconcileEnvironment checks live runtime images when the environment spec
+// changes. The shared dispatcher retains the last successful generation on
+// failure, so an intervening rollback can have the same image as old.
 func (deploy *NewDeploy) ReconcileEnvironment(ctx context.Context, old, env *fv1.Environment) (time.Duration, error) {
 	return reconcileNewdeployEnv(ctx, deploy, old, env)
 }
@@ -120,7 +116,7 @@ func reconcileNewdeployEnv(ctx context.Context, up envFunctionUpdater, old, env 
 		// environment. Matches the old AddFunc no-op.
 		return 0, nil
 	}
-	if old.Spec.Runtime.Image != env.Spec.Runtime.Image {
+	if old.Spec.Runtime.Image != env.Spec.Runtime.Image || old.Generation != env.Generation {
 		if err := up.updateEnvFunctions(ctx, env); err != nil {
 			return 0, err
 		}

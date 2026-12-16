@@ -67,6 +67,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
+| `envroll.tla` | Partial image rollouts, retries and rollback | Newdeploy |
 | `envscope.tla` | Environment references and runtime image changes | Builder manager, newdeploy and CLI |
 | `pkgscope.tla` | Package references with an omitted namespace | Builder manager, versioning, executors and CLI |
 | `pkgrollback.tla` | Interrupted deployment and rollback | Builder manager, RFC-0029 |
@@ -573,6 +574,16 @@ The CLI can also change the environment in the same request.
 The package must become ready without a build, unless a later source revision supersedes the deployment.
 The model treats a guarded status write as atomic.
 It excludes propagation to individual Functions and storage failures.
+
+## Partial runtime image rollouts
+
+`envroll` models two live functions with stable selectors and a shared environment.
+One function overrides CPU and the other inherits the environment default.
+Each pass visits both functions in either order.
+A function read, a deployment write, or a concurrent scale can interrupt one update.
+On retry the controller sees either the same target or a new generation that restores the original image.
+The model checks the resulting images, isolation of resource settings, preservation of scale changes and absence of duplicate writes.
+It assumes the retry succeeds and the executor retains its live function cache.
 
 ## Environment reference namespaces
 
@@ -1246,6 +1257,11 @@ are **expected to fail** — each documents why a guard exists:
 - `prebuilt-respectinput.cfg` rebuilds an explicit deployment after an environment edit and violates `NoBuild`.
 - `prebuilt-checkrevision.cfg` clears a later source build and violates `Current`.
 - `prebuilt-setready.cfg` leaves the readiness condition false and violates `Ready`.
+- `envroll-retry.cfg` acknowledges a failed function read or deployment write and violates `Converged`.
+- `envroll-checkgeneration.cfg` skips a rollback to the last successful image and violates `Converged`.
+- `envroll-skipcurrent.cfg` rewrites a deployment already on the target image and violates `NoRepeat`.
+- `envroll-protectscale.cfg` overwrites a concurrent scale operation and violates `ScaleSafe`.
+- `envroll-copydefaults.cfg` applies a function override to shared defaults and violates `Isolated`.
 - `envscope-resolvebuild.cfg` looks up the environment with an empty namespace and violates `BuildScope`.
 - `envscope-resolvedelete.cfg` allows deletion despite a local reference and violates `InUse`.
 - `envscope-resolvewatch.cfg` skips a local function during an image update and violates `Coverage`.

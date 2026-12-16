@@ -309,34 +309,35 @@ func (deploy *NewDeploy) getEnvFunctions(ctx context.Context, m *metav1.ObjectMe
 	return related, nil
 }
 
-// updateEnvFunctions rebuilds the deployments of all newdeploy functions of the
-// given environment after its runtime image changed. It drives the Environment
-// reconciler (replacing the EnvEventHandlers UpdateFunc body). A per-function
-// failure is logged and skipped rather than failing the whole environment sweep:
-// requeuing the environment would re-roll every (including already-updated)
-// function, which is the amplification the informer handler avoided.
+// updateEnvFunctions tries every live function and reports failures together.
+// Returning an error keeps the previous generation available for a retry.
 func (deploy *NewDeploy) updateEnvFunctions(ctx context.Context, env *fv1.Environment) error {
 	deploy.logger.V(1).Info("updating functions of environment with changed image", "environment", env.ObjectMeta)
 	functions, err := deploy.getEnvFunctions(ctx, &env.ObjectMeta)
 	if err != nil {
 		return err
 	}
+	var failures error
 	for _, f := range functions {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(failures, err)
+		}
 		function, err := deploy.fissionClient.CoreV1().Functions(f.Namespace).Get(ctx, f.Name, metav1.GetOptions{})
 		if err != nil {
-			deploy.logger.Error(err, "error getting function while updating environment functions", "function", f.ObjectMeta)
+			if !k8sErrs.IsNotFound(err) {
+				failures = errors.Join(failures, fmt.Errorf("reading function %s/%s: %w", f.Namespace, f.Name, err))
+			}
 			continue
 		}
 		// A function can change environments or be recreated between List and Get.
 		if function.UID != f.UID || !usesNewDeployEnvironment(function, &env.ObjectMeta) {
 			continue
 		}
-		if err := deploy.updateFuncDeployment(ctx, function, env); err != nil {
-			deploy.logger.Error(err, "error updating function deployment after environment image change", "function", function.ObjectMeta)
-			continue
+		if err := deploy.updateFuncDeployment(ctx, function, env, true); err != nil {
+			failures = errors.Join(failures, fmt.Errorf("updating runtime image for %s/%s: %w", f.Namespace, f.Name, err))
 		}
 	}
-	return nil
+	return failures
 }
 
 // resourcesExist reports whether the function's backing Deployment and Service
@@ -686,7 +687,7 @@ func (deploy *NewDeploy) updateFunction(ctx context.Context, oldFn *fv1.Function
 			deploy.updateStatus(oldFn, err, "failed to get environment while updating function")
 			return err
 		}
-		return deploy.updateFuncDeployment(ctx, newFn, env)
+		return deploy.updateFuncDeployment(ctx, newFn, env, false)
 	}
 
 	return nil
@@ -727,14 +728,27 @@ func (deploy *NewDeploy) reconcileDeploymentSpec(ctx context.Context, fn *fv1.Fu
 	deploy.logger.Info("reconciling stale deployment to current function spec",
 		"function", fn.Name, "deployment", fsvc.Name,
 		"deployment_rv", deplRV, "function_rv", fn.ResourceVersion)
-	return deploy.updateFuncDeployment(ctx, fn, env)
+	return deploy.updateFuncDeployment(ctx, fn, env, false)
 }
 
-func (deploy *NewDeploy) updateFuncDeployment(ctx context.Context, fn *fv1.Function, env *fv1.Environment) error {
+func runtimeImage(deployment *appsv1.Deployment, name string) string {
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == name {
+			return container.Image
+		}
+	}
+	return ""
+}
+
+func (deploy *NewDeploy) updateFuncDeployment(ctx context.Context, fn *fv1.Function, env *fv1.Environment, imageOnly bool) error {
 	// Live entry only — see updateFunction: versioned projections' entries
 	// share the UID but must keep their pinned spec.
 	fsvc, err := deploy.fsCache.GetLiveByFunctionUID(fn.UID)
 	if err != nil {
+		if imageOnly && ferror.IsNotFound(err) {
+			// A cold function will use the current environment on first invocation.
+			return nil
+		}
 		return fmt.Errorf("error updating function due to unable to find function service cache: %s: %w", k8sCache.MetaObjectToName(fn), err)
 	}
 	fnObjName := fsvc.Name
@@ -789,6 +803,21 @@ func (deploy *NewDeploy) updateFuncDeployment(ctx context.Context, fn *fv1.Funct
 		return nil
 	}
 
+	if imageOnly {
+		// Compare the effective image after applying custom runtime overrides.
+		main, err := deploy.mainContainerName(env)
+		if err != nil {
+			return err
+		}
+		if image := runtimeImage(newDeployment, main); image != "" && image == runtimeImage(existingDepl, main) {
+			return nil
+		}
+	}
+
+	// The replica count came from this read. A concurrent scale or replacement
+	// must force a fresh read instead of being overwritten by an unconditional PUT.
+	newDeployment.ResourceVersion = existingDepl.ResourceVersion
+	newDeployment.UID = existingDepl.UID
 	err = deploy.updateDeployment(ctx, newDeployment, ns)
 	if err != nil {
 		deploy.updateStatus(fn, err, "failed to update deployment while updating function")
