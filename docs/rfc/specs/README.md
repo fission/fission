@@ -120,6 +120,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
+| `tapbatch.tla` | Batched router liveness updates during an executor stall | Executor client |
 | `slotconfirm.tla` | Lost address replies and confirmation timeouts | Executor and router |
 | `poolrelease.tla` | Pool admission IDs, UnTap replay and address reuse | Executor and router |
 | `routerretry.tla` | Router retry, stream drain and UnTap ownership | Router |
@@ -964,6 +965,27 @@ Deletion must check the Function UID and preserve a replacement Service or a cha
 The model combines a new Service UID and an updated resource version into one replacement event.
 It assumes successful reads and excludes propagation delays and selector repair.
 See `TestPoolPlacement`, `TestPoolServiceDeletion` and `TestDynamicTenantLifecycle`.
+
+## Batched router liveness updates
+
+The first update starts a worker that sends one batch every five seconds.
+The worker swaps the pending map before the RPC so producers can keep recording updates.
+The same five-second budget covers the HTTP request and retries.
+On completion the worker checks for new updates under the producer lock.
+It exits when the map is empty.
+
+The tapbatch model explores three updates to two addresses with a silent executor.
+It splits the retirement decision into two steps to test a producer arriving between them.
+SingleFlight limits outstanding batches to one.
+BoundedWait checks the result of a timeout event.
+HasWorker protects queued updates during retirement.
+With fair ticks, timeout events and retirement, Quiesces checks eventual worker exit.
+The model assumes transport cancellation works and does not guarantee delivery.
+See TestTapBatchDeadline and TestTapWorkerHandoff.
+
+- The stall variant leaves a silent call outstanding after its deadline.
+- The overlap variant starts a second batch while the first is outstanding.
+- The retire variant loses a wakeup by retiring from an outdated empty check.
 
 ## Pool address confirmation
 
