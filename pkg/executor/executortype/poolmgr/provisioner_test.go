@@ -53,10 +53,8 @@ type fakeGPM struct {
 	// reserves a pending slot. Count both callbacks to detect over-release.
 	untaps       atomic.Int64
 	markFailures atomic.Int64
-	// lastUntapAddr records the svcHost the last UnTapService was called with,
-	// so a test can prove the release is keyed on the FuncSvc the call
-	// returned rather than on some other address.
-	lastUntapAddr atomic.Value
+	// Retain the exact service to check the pod UID as well as its address.
+	lastRelease atomic.Pointer[fscache.FuncSvc]
 }
 
 func (f *fakeGPM) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
@@ -82,9 +80,9 @@ func (f *fakeGPM) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.Fu
 	return f.svc, f.err
 }
 
-func (f *fakeGPM) UnTapService(ctx context.Context, fnMeta *metav1.ObjectMeta, svcHost string) {
+func (f *fakeGPM) ReleaseLocalRequest(svc *fscache.FuncSvc) {
 	f.untaps.Add(1)
-	f.lastUntapAddr.Store(svcHost)
+	f.lastRelease.Store(svc)
 }
 
 func (f *fakeGPM) MarkSpecializationFailure(ctx context.Context, fnMeta *metav1.ObjectMeta) {
@@ -715,8 +713,7 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 		// reaped once its provisioned label is cleared, and with the default
 		// requestsPerPod=1 it is never handed to real traffic either.
 		assert.Equal(t, int64(1), gpm.untaps.Load(), "must release the booked slot exactly once")
-		assert.Equal(t, "10.0.0.1:8888", gpm.lastUntapAddr.Load(),
-			"release must use the address of the FuncSvc that booked the slot")
+		assert.Same(t, gpm.svc, gpm.lastRelease.Load(), "release must retain the original pod identity")
 		// The provisioner never owned a pending specialization.
 		assert.Zero(t, gpm.markFailures.Load(), "success path must not mark a specialization failure")
 	})

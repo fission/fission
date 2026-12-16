@@ -43,7 +43,7 @@ import (
 // interface implicitly.
 type funcSvcGetter interface {
 	GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error)
-	UnTapService(ctx context.Context, fnMeta *metav1.ObjectMeta, svcHost string)
+	ReleaseLocalRequest(*fscache.FuncSvc)
 	MarkSpecializationFailure(ctx context.Context, fnMeta *metav1.ObjectMeta)
 }
 
@@ -639,7 +639,8 @@ func (p *Provisioner) eagerSpecialize(ctx context.Context, fn *fv1.Function, tic
 		return fmt.Errorf("funSvc is nil")
 	}
 	if funSvc.Function != nil {
-		defer p.gpm.UnTapService(ctx, funSvc.Function, funSvc.Address)
+		// A pod can be replaced while the provisioned label is patched.
+		defer p.gpm.ReleaseLocalRequest(funSvc)
 	}
 	// Serialize the final check and write with disable and deletion.
 	// Never hold this lock across specialization.
