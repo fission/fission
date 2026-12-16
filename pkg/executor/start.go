@@ -174,6 +174,9 @@ type executorControllers struct {
 func (c *executorControllers) NeedLeaderElection() bool { return true }
 
 func (c *executorControllers) Start(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return nil
+	}
 	gm := &errgroup.Group{}
 
 	for _, et := range c.executorTypes {
@@ -192,22 +195,18 @@ func (c *executorControllers) Start(ctx context.Context) error {
 
 	runAdoptCleanup(ctx, c.executorTypes, c.adoptResources)
 
-	c.api.isLeader.Store(true)
-	go c.markSyncedWhenCachesWarm(ctx)
-
-	<-ctx.Done()
-	c.api.isLeader.Store(false)
-	_ = gm.Wait()
-	return nil
-}
-
-// markSyncedWhenCachesWarm flips the readiness bit once the Manager cache has
-// synced, so /readyz starts reporting ready on the leader.
-func (c *executorControllers) markSyncedWhenCachesWarm(ctx context.Context) {
-	if c.waitForSync(ctx) {
+	// The manager already started the cache. Keep sync and shutdown
+	// in this runnable so a late sync cannot restore readiness after exit.
+	if ctx.Err() == nil && c.waitForSync(ctx) && ctx.Err() == nil {
 		c.api.cachesSynced.Store(true)
+		c.api.isLeader.Store(true)
 		c.logger.Info("executor caches synced; ready to serve")
 	}
+	<-ctx.Done()
+	c.api.isLeader.Store(false)
+	c.api.cachesSynced.Store(false)
+	_ = gm.Wait()
+	return nil
 }
 
 // executorAPIServer serves the executor HTTP API (getServiceForFunction plus the
@@ -234,8 +233,7 @@ func (a *executorAPIServer) Start(ctx context.Context) error {
 // adoptCleanupMaxWait caps how long startup readiness waits for the adopt +
 // cleanup pass before proceeding. It's a safety bound only: the pass itself is
 // context-bound and continues in the background if it outlasts this, and
-// CleanupOldExecutorObjects runs after AdoptExistingResources within each
-// goroutine regardless, so it never reaps objects adopt hasn't re-stamped.
+// cleanup only starts while the leader context is active.
 const adoptCleanupMaxWait = 30 * time.Second
 
 // runAdoptCleanup adopts pre-existing resources (optional) and cleans up stale
@@ -247,7 +245,9 @@ func runAdoptCleanup(ctx context.Context, executorTypes map[fv1.ExecutorType]exe
 			if adopt {
 				et.AdoptExistingResources(ctx)
 			}
-			et.CleanupOldExecutorObjects(ctx)
+			if ctx.Err() == nil {
+				et.CleanupOldExecutorObjects(ctx)
+			}
 		})
 	}
 	// Wait for the pass, but honour ctx (executor shutdown / leader-lease loss)
