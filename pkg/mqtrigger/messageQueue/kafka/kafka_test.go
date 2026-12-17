@@ -278,3 +278,41 @@ func TestKafkaSubscriptionInvalidReference(t *testing.T) {
 	_, err := (Kafka{}).Subscribe(t.Context(), tr)
 	require.ErrorContains(t, err, "unsupported function reference")
 }
+
+type assignedSession struct {
+	lifecycleSession
+	ctx context.Context
+}
+
+func (s assignedSession) Context() context.Context { return s.ctx }
+func (assignedSession) Claims() map[string][]int32 { return map[string][]int32{"in": {10, 11}} }
+
+type assignedClaim struct {
+	deliveryClaim
+	partition int32
+}
+
+func (c assignedClaim) Partition() int32 { return c.partition }
+
+func TestKafkaReadyAfterAllClaims(t *testing.T) {
+	t.Parallel()
+	ch := NewMqtConsumerGroupHandler(sarama.V3_6_0_0, logr.Discard(), nameRefTrigger(), nil, "http://router")
+	session := assignedSession{ctx: t.Context()}
+	require.NoError(t, ch.Setup(session))
+	defer func() { assert.NoError(t, ch.Cleanup(session)) }()
+	messages := make(chan *sarama.ConsumerMessage)
+	close(messages)
+	for _, partition := range session.Claims()["in"] {
+		select {
+		case <-ch.ready:
+			t.Fatalf("ready before partition %d opened", partition)
+		default:
+		}
+		require.NoError(t, ch.ConsumeClaim(session, assignedClaim{deliveryClaim{messages: messages}, partition}))
+	}
+	select {
+	case <-ch.ready:
+	default:
+		t.Fatal("subscription still waiting after both claims opened")
+	}
+}

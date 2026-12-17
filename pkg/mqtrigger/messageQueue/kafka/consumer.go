@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -64,6 +65,7 @@ type MqtConsumerGroupHandler struct {
 	fnUrl          string
 	ready          chan struct{}
 	signalReady    func()
+	pendingClaims  *atomic.Int64
 	// httpClient invokes the function via the router. It signs each
 	// request when FISSION_INTERNAL_AUTH_SECRET is set, so the
 	// router's internal-listener HMAC verifier accepts it.
@@ -77,13 +79,14 @@ func NewMqtConsumerGroupHandler(version sarama.KafkaVersion,
 	routerUrl string) MqtConsumerGroupHandler {
 	ready := make(chan struct{})
 	ch := MqtConsumerGroupHandler{
-		version:     version,
-		logger:      logger,
-		trigger:     trigger,
-		producer:    producer,
-		ready:       ready,
-		signalReady: sync.OnceFunc(func() { close(ready) }),
-		httpClient:  newKafkaHTTPClient(),
+		version:       version,
+		logger:        logger,
+		trigger:       trigger,
+		producer:      producer,
+		ready:         ready,
+		pendingClaims: new(atomic.Int64),
+		signalReady:   sync.OnceFunc(func() { close(ready) }),
+		httpClient:    newKafkaHTTPClient(),
 	}
 	// Generate the Headers
 	ch.fissionHeaders = map[string]string{
@@ -112,8 +115,18 @@ func (ch MqtConsumerGroupHandler) Setup(session sarama.ConsumerGroupSession) err
 		"generationID", session.GenerationID(),
 		"claims", fmt.Sprintf("%v", session.Claims()),
 	).Info("consumer group session setup")
-	// Sarama calls Setup again after each rebalance.
-	ch.signalReady()
+	// Sarama resolves OffsetNewest after Setup. Reporting readiness here
+	// could skip records published before each partition opens. Sarama
+	// starts one ConsumeClaim per assignment and joins them before the
+	// next session. An idle group member has no claims to wait for.
+	var pending int64
+	for _, partitions := range session.Claims() {
+		pending += int64(len(partitions))
+	}
+	ch.pendingClaims.Store(pending)
+	if pending == 0 {
+		ch.signalReady()
+	}
 	return nil
 }
 
@@ -139,6 +152,9 @@ func (ch MqtConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSessi
 	topic := claim.Topic()
 	partition := strconv.FormatInt(int64(claim.Partition()), 10)
 	ctx := session.Context()
+	if ch.pendingClaims.Add(-1) == 0 {
+		ch.signalReady()
+	}
 
 	// initially set message lag count
 	mqtrigger.SetMessageLagCount(trigger, triggerNamespace, topic, partition, claim.HighWaterMarkOffset()-claim.InitialOffset())

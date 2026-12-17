@@ -17,6 +17,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
+| `kafkaready.tla` | Kafka partition offsets at startup | MQ trigger |
 | `mqshutdown.tla` | MQ consumer startup and shutdown during leadership loss | MQ trigger |
 | `mqstatus.tla` | Subscription status during provider handoff | MQ trigger |
 | `cursoridentity.tla` | Topic cursor ownership during an upgrade | MQ trigger |
@@ -471,6 +472,23 @@ The three failing configurations each omit one target field from the key.
 Each omission lets a request receive another target's ID.
 The model assumes atomic enqueue and distinct encodings for distinct tuples.
 The queue model below checks the atomicity assumption separately.
+
+## Kafka startup
+
+`kafkaready` models a new consumer group with two assigned partitions and no committed offsets.
+With `OffsetNewest`, each partition skips records that arrive before Sarama selects its starting offset.
+The publisher sends one record per partition after `Subscribe` returns.
+`NoSkip` checks that neither record falls before its starting offset.
+`AllReady` checks that readiness coincides with the last partition opening.
+The `setup` and `first` cases show how signaling in `Setup` or on the first claim can lose a record.
+
+The handler counts assigned partitions in `Setup` and signals when all have entered `ConsumeClaim`.
+An idle member is ready immediately.
+This model covers the initial assignment of one member.
+It excludes delivery failures, rebalances and offset commits.
+
+To test startup, group changes and cancellation, set `FISSION_KAFKA_TEST_BROKER` to a disposable broker that allows topic creation and deletion.
+Run `go test -race -tags=integration -count=1 -run TestKafkaLiveLifecycle ./pkg/mqtrigger/messageQueue/kafka`.
 
 ## MQ shutdown
 
