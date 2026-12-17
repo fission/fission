@@ -144,10 +144,27 @@ func getEnvVarlist(ctx context.Context, mqt *fv1.MessageQueueTrigger, routerURL 
 			Value: mqt.Spec.ContentType,
 		},
 	}
-	// Metadata Fields
+	// Metadata often repeats TOPIC. Emit each name once, preserving the
+	// effective precedence of secret references over metadata over defaults.
+	// The router destination always comes from the function reference.
+	positions := make(map[string]int, len(envVars))
+	for i, v := range envVars {
+		positions[v.Name] = i
+	}
+	setEnv := func(v apiv1.EnvVar) {
+		if v.Name == "HTTP_ENDPOINT" {
+			return
+		}
+		if i, ok := positions[v.Name]; ok {
+			envVars[i] = v
+			return
+		}
+		positions[v.Name] = len(envVars)
+		envVars = append(envVars, v)
+	}
 	for _, key := range slices.Sorted(maps.Keys(mqt.Spec.Metadata)) {
 		value := mqt.Spec.Metadata[key]
-		envVars = append(envVars, apiv1.EnvVar{
+		setEnv(apiv1.EnvVar{
 			Name:  toEnvVar(key),
 			Value: value,
 		})
@@ -169,7 +186,7 @@ func getEnvVarlist(ctx context.Context, mqt *fv1.MessageQueueTrigger, routerURL 
 			return nil, err
 		}
 		for _, key := range slices.Sorted(maps.Keys(secret.Data)) {
-			envVars = append(envVars, apiv1.EnvVar{
+			setEnv(apiv1.EnvVar{
 				Name: toEnvVar(key),
 				ValueFrom: &apiv1.EnvVarSource{
 					SecretKeyRef: &apiv1.SecretKeySelector{

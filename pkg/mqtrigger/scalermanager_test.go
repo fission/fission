@@ -210,10 +210,6 @@ func Test_getEnvVarlist(t *testing.T) {
 			Name:  "CONSUMER_GROUP",
 			Value: "my-group",
 		},
-		{
-			Name:  "TOPIC",
-			Value: "topic",
-		},
 		secretEnv("KEY", "test-kafka-secrets", "key"),
 		secretEnv("AUTH_MODE", "test-kafka-secrets", "authMode"),
 		secretEnv("USERNAME", "test-kafka-secrets", "username"),
@@ -473,4 +469,22 @@ func Test_getAuthTriggerSpec(t *testing.T) {
 
 		})
 	}
+}
+
+func TestConnectorEnvCollisions(t *testing.T) {
+	t.Parallel()
+	tr := mqtForKind("orders", MqtKindKeda)
+	tr.Spec.Metadata = map[string]string{"topic": "events", "region": "east", "httpEndpoint": "ignored"}
+	tr.Spec.Secret = "connector"
+	secret := &apiv1.Secret{Name: tr.Spec.Secret, Namespace: tr.Namespace, Data: map[string][]byte{"region": nil, "HTTP_ENDPOINT": nil}}
+	vars, err := getEnvVarlist(t.Context(), tr, "http://router.fission", fake.NewClientset(secret))
+	require.NoError(t, err)
+	byName := make(map[string]apiv1.EnvVar)
+	for _, v := range vars {
+		require.NotContains(t, byName, v.Name)
+		byName[v.Name] = v
+	}
+	assert.Equal(t, "events", byName["TOPIC"].Value)
+	assert.Equal(t, secretEnv("REGION", "connector", "region"), byName["REGION"])
+	assert.Equal(t, "http://router.fission/fission-function/test-func", byName["HTTP_ENDPOINT"].Value)
 }
