@@ -208,9 +208,15 @@ The reconcile loop is a pure fold:
 
 1. Load the fold **checkpoint** (folded machine state + last-consumed seq, a KV entry at `Scope{Namespace: ns, Owner: "workflowrun/<name>", Keyspace: "checkpoint"}`), then `Read` only the stream tail past it and fold forward — re-folding a whole stream on every tick is O(events) and a 1000-item Map would re-fold 1000+ branch events per reconcile.
    Checkpoints are refreshed opportunistically (every N events); losing one only costs a longer re-fold, never correctness.
+   Replay requires consecutive sequence numbers.
+   A worker that loses an append race stops if a missing event could hide a terminal event or an earlier result.
 2. Compute the next actions (schedule step, complete run, arm timer).
 3. For each action, `Append` a `StepScheduled{state, attempt, inputHash}` event with `expectedSeq` = the fold's last seq.
    A concurrent writer loses the CAS and simply re-reconciles — **correctness never depends on leader election**; the deployment still runs a single replica in v1 for simplicity (leader election can be added for HA later, purely as an optimization).
+   Before sending a batch of invocations or timers, the engine checks that the stream head still matches the folded sequence.
+   If the head advanced, the engine reads the new events and decides again.
+   If cleanup removed those events, the engine stops the reconcile.
+   Cancellation after this check can still race with delivery.
 4. The invocation worker pool (above — never the reconciler) invokes the function: POST to the router internal listener at `utils.UrlForFunction(name, namespace)` (which folds the default namespace — never hand-build the path), signed with the `ServiceRouterInternal` HMAC key derived from `FISSION_INTERNAL_AUTH_SECRET`, exactly like the timer/mqtrigger publishers.
    Request body = the state's shaped input; per-step `Timeout` on the request context.
 5. The worker `Append`s `StepSucceeded{outputRef}` or `StepFailed{errorType, cause}` (classified per the error model above) with CAS again, and pushes the wake channel; the next reconcile continues the fold.

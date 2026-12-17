@@ -489,6 +489,11 @@ func appendGuarded(ctx context.Context, el statestore.EventLog, stream string, e
 				return head, nil
 			}
 			for _, raced := range events {
+				if raced.Seq != seq+1 {
+					// A partial trim can hide a terminal or the winning
+					// result even when a later event is still readable.
+					return head, nil
+				}
 				decoded, err := decodeEvent(raced)
 				if err != nil {
 					return 0, err

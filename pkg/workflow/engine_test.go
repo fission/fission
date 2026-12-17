@@ -551,3 +551,110 @@ func TestEngineRetryThenCatchAndReturn(t *testing.T) {
 	}
 	assert.Equal(t, []int32{1}, timers, "only the retry before Catch needs backoff")
 }
+
+// Pause a reader at the last empty page while another controller closes
+// the run. The reader still holds a valid scheduled task in memory.
+type afterTailRead struct {
+	statestore.EventLog
+	once     sync.Once
+	closeRun func()
+}
+
+func (l *afterTailRead) Read(ctx context.Context, stream string, from int64, limit int) ([]statestore.Event, error) {
+	page, err := l.EventLog.Read(ctx, stream, from, limit)
+	if err == nil && len(page) == 0 {
+		l.once.Do(l.closeRun)
+	}
+	return page, err
+}
+
+func TestDispatchAfterTailRead(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"cancel", "cleanup"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, pipelineSpec())
+			ctx := t.Context()
+			run := h.run
+			stream := streamName(run)
+			// Loop until a scheduled task falls on a real checkpoint boundary.
+			task := h.spec.States["a"]
+			task.Next = "a"
+			h.spec.States["a"] = task
+			events := []Event{{Type: EvRunStarted, Spec: h.spec}}
+			for attempt := int32(1); len(events) < checkpointEvery; attempt++ {
+				events = append(events, Event{Type: EvStepScheduled, State: "a", Attempt: attempt})
+				if len(events) < checkpointEvery {
+					events = append(events, Event{Type: EvStepSucceeded, State: "a", Attempt: attempt, Output: []byte("null")})
+				}
+			}
+			head, err := h.el.Append(ctx, stream, 0, wfLog(t, events...))
+			require.NoError(t, err)
+			checkpoint := newRunState()
+			require.NoError(t, h.engine.foldTail(ctx, stream, checkpoint, nil))
+			h.engine.saveCheckpoint(ctx, run, checkpoint)
+			restored, err := h.engine.loadCheckpoint(ctx, run)
+			require.NoError(t, err)
+			require.EqualValues(t, checkpointEvery, restored.LastSeq)
+			e := h.newEngine()
+			e.el = &afterTailRead{EventLog: h.el, closeRun: func() {
+				if mode == "cleanup" {
+					require.NoError(t, h.engine.CleanupRun(ctx, run.Namespace, run.Name, run.UID))
+				} else {
+					_, err := h.engine.appendAt(ctx, stream, head, Event{Type: EvRunCancelled})
+					require.NoError(t, err)
+				}
+			}}
+			s, err := e.Reconcile(ctx, run, h.fetch)
+			e.invoker.mu.Lock()
+			_, dispatched := e.invoker.done[string(run.UID)]
+			e.invoker.mu.Unlock()
+			assert.False(t, dispatched, "dispatched a task after %s", mode)
+			if mode == "cleanup" {
+				require.ErrorContains(t, err, "missing events")
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, fv1.WorkflowRunCancelled, s.Terminal)
+			}
+		})
+	}
+}
+
+func TestWorkflowHistoryGap(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newHarness(t, pipelineSpec())
+	stream := streamName(h.run)
+	history := wfLog(t, Event{Type: EvRunStarted, Spec: h.spec}, Event{Type: EvRunCancelled},
+		Event{Type: EvTimerFired, State: "a", Attempt: 1})
+	head, err := h.el.Append(ctx, stream, 0, history)
+	require.NoError(t, err)
+	require.NoError(t, h.el.Trim(ctx, stream, head))
+	state := newRunState()
+	require.NoError(t, state.fold(history[:1], nil))
+	assert.ErrorContains(t, h.engine.foldTail(ctx, stream, state, nil), "sequence")
+	_, err = appendGuarded(ctx, h.el, stream, 1, Event{Type: EvTimerFired}, func(ev Event) bool {
+		return isTerminalEvent(ev.Type)
+	})
+	require.NoError(t, err)
+	after, err := h.el.Head(ctx, stream)
+	require.NoError(t, err)
+	assert.Equal(t, head, after, "retried across a missing terminal event")
+}
+
+func TestNoTimerAfterCleanup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	spec := waitSpec()
+	spec.States["pause"].Duration.Duration = 0
+	h := newHarness(t, spec)
+	e := h.newEngine()
+	_, err := h.el.Append(ctx, streamName(h.run), 0, wfLog(t, Event{Type: EvRunStarted, Spec: spec}))
+	require.NoError(t, err)
+	e.el = &afterTailRead{EventLog: h.el, closeRun: func() {
+		require.NoError(t, h.engine.CleanupRun(ctx, h.run.Namespace, h.run.Name, h.run.UID))
+	}}
+	_, err = e.Reconcile(ctx, h.run, h.fetch)
+	require.ErrorContains(t, err, "missing events")
+	assert.Zero(t, e.timerPollOnce(ctx), "stale timer reached the queue")
+}

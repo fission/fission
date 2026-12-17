@@ -118,6 +118,20 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 			return s, nil
 
 		case actInvoke, actArmTimer:
+			// Dispatch has no append CAS. Validate the entire batch against
+			// the durable head before starting work. A concurrent cleanup
+			// can remove the terminal payload but cannot lower the head.
+			head, err := e.el.Head(ctx, stream)
+			if err != nil {
+				return nil, fmt.Errorf("checking %s before dispatch: %w", stream, err)
+			}
+			if head < s.LastSeq {
+				return nil, fmt.Errorf("stream %s head %d is behind folded seq %d", stream, head, s.LastSeq)
+			}
+			if head > s.LastSeq {
+				conflictHead = head
+				continue
+			}
 			// Pure dispatches — a parallel region may carry several; process
 			// them ALL, then wait for wakes (decide sorts appends first, so
 			// reaching here means no append is pending).

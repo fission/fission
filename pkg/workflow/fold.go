@@ -126,8 +126,8 @@ func stepKey(state string, attempt int32) string {
 // fail loud, never guess.
 func (s *RunState) fold(events []statestore.Event, deref derefFn) error {
 	for _, se := range events {
-		if se.Seq <= s.LastSeq {
-			return fmt.Errorf("fold: event seq %d not past checkpoint %d", se.Seq, s.LastSeq)
+		if se.Seq != s.LastSeq+1 {
+			return fmt.Errorf("fold: event sequence %d does not follow %d", se.Seq, s.LastSeq)
 		}
 		e, err := decodeEvent(se)
 		if err != nil {
