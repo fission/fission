@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/go-logr/logr"
+
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/statestore"
 )
@@ -43,15 +45,41 @@ func runKeyPrefix(uid string) string {
 	return "uid/" + uid + "/"
 }
 
+type runWriter struct {
+	kv     statestore.KVStore
+	el     statestore.EventLog
+	logger logr.Logger
+}
+
+// Every spill and checkpoint follows RunStarted. Cleanup trims the stream
+// before listing keys, so either its scan sees this write or our read sees
+// the trim. A read error proves nothing: keep the bytes, since another
+// worker may already have committed the same content hash.
+func (w runWriter) set(ctx context.Context, scope statestore.Scope, uid, key string, data []byte) error {
+	key = runKeyPrefix(uid) + key
+	if err := w.kv.Set(ctx, scope, key, data, statestore.SetOptions{}); err != nil {
+		return err
+	}
+	first, err := w.el.Read(ctx, streamNameForUID(uid), 0, 1)
+	if err != nil {
+		w.logger.Error(err, "checking for workflow cleanup after write", "uid", uid, "keyspace", scope.Keyspace)
+	} else if len(first) == 0 {
+		if err := w.kv.Delete(ctx, scope, key, 0); err != nil && !errors.Is(err, statestore.ErrNotFound) {
+			w.logger.Error(err, "removing late workflow write", "uid", uid, "keyspace", scope.Keyspace)
+		}
+	}
+	return nil
+}
+
 // Workers spill before the log accepts one result. Key by content so a
 // losing worker or a later visit cannot change bytes referenced by history.
 // Run cleanup reclaims unreferenced writes along with accepted results.
-func spill(ctx context.Context, kv statestore.KVStore, namespace, runName, uid string, doc jsontext.Value) (string, error) {
-	key := runKeyPrefix(uid) + fmt.Sprintf("sha256/%x", sha256.Sum256(doc))
-	if err := kv.Set(ctx, ioScope(namespace, runName), key, doc, statestore.SetOptions{}); err != nil {
+func (w runWriter) spill(ctx context.Context, namespace, runName, uid string, doc jsontext.Value) (string, error) {
+	key := fmt.Sprintf("sha256/%x", sha256.Sum256(doc))
+	if err := w.set(ctx, ioScope(namespace, runName), uid, key, doc); err != nil {
 		return "", fmt.Errorf("spilling %s: %w", key, err)
 	}
-	return key, nil
+	return runKeyPrefix(uid) + key, nil
 }
 
 // derefFor builds the fold's spill resolver for one run.
@@ -114,7 +142,8 @@ func (e *Engine) saveCheckpoint(ctx context.Context, run *fv1.WorkflowRun, s *Ru
 		e.logger.Error(err, "encoding checkpoint", "run", run.Name)
 		return
 	}
-	if err := e.kv.Set(ctx, checkpointScope(run.Namespace, run.Name), runKeyPrefix(string(run.UID))+"state", data, statestore.SetOptions{}); err != nil {
+	w := runWriter{e.kv, e.el, e.logger}
+	if err := w.set(ctx, checkpointScope(run.Namespace, run.Name), string(run.UID), "state", data); err != nil {
 		e.logger.V(1).Info("checkpoint write failed (harmless)", "run", run.Name, "error", err)
 	}
 }

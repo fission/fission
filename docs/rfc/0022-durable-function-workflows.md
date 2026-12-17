@@ -256,7 +256,10 @@ The parallel-region protocol is modeled in [`specs/workflowbranch.tla`](specs/wo
   Upgrade all cleanup workers before reusing run names because older workers delete the entire name-based scope.
   The sweeper adds a missing finalizer before requesting deletion and uses the observed UID and resource version as preconditions.
   Equal finish times are ordered by ascending run name so replicas retain the same runs.
-  A worker that writes after cleanup can leave an unreferenced key for the old UID.
+  After writing a checkpoint or large output, the worker reads one event from the start of the run.
+  If the stream is empty, cleanup has trimmed it and the worker removes its own key.
+  If the read fails, the worker keeps the data because another worker can already reference it.
+  A worker crash or storage failure during this check can leave an unreferenced key for the old UID.
   Precisely: `EventLog.Trim` reclaims every event payload, but the stream-head marker (one tiny row per deleted run) remains — an `EventLog.DeleteStream` capability is an RFC-0021 follow-up, not a growing leak.
 
 ### CLI

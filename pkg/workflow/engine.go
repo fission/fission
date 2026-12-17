@@ -252,7 +252,7 @@ func (e *Engine) assembleJoin(ctx context.Context, run *fv1.WorkflowRun, s *RunS
 		return Event{}, fmt.Errorf("encoding join output: %w", err)
 	}
 	if len(raw) > spillThreshold {
-		ref, err := spill(ctx, e.kv, run.Namespace, run.Name, string(run.UID), raw)
+		ref, err := runWriter{e.kv, e.el, e.logger}.spill(ctx, run.Namespace, run.Name, string(run.UID), raw)
 		if err != nil {
 			return Event{}, err
 		}

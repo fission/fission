@@ -6,6 +6,7 @@ package workflow
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +31,7 @@ func TestCleanupRunReclaimsStreamAndKV(t *testing.T) {
 	require.Equal(t, fv1.WorkflowRunSucceeded, s.Terminal)
 
 	// Seed a spill + checkpoint entry so the cleanup has something to do.
-	_, err := spill(t.Context(), h.kv, h.run.Namespace, h.run.Name, string(h.run.UID), []byte(`"blob"`))
+	_, err := runWriter{h.kv, h.el, h.engine.logger}.spill(t.Context(), h.run.Namespace, h.run.Name, string(h.run.UID), []byte(`"blob"`))
 	require.NoError(t, err)
 
 	require.NoError(t, h.engine.CleanupRun(t.Context(), h.run.Namespace, h.run.Name, h.run.UID))
@@ -196,14 +197,18 @@ func TestCleanupRunRecreatedName(t *testing.T) {
 	h := newHarness(t, pipelineSpec())
 	ctx := t.Context()
 	run := h.run
-	ref, err := spill(ctx, h.kv, run.Namespace, run.Name, string(run.UID), []byte(`"replacement"`))
+	for _, uid := range []string{string(run.UID), "old-uid"} {
+		_, err := h.el.Append(ctx, streamNameForUID(uid), 0, wfLog(t, Event{Type: EvRunStarted}))
+		require.NoError(t, err)
+	}
+	ref, err := runWriter{h.kv, h.el, h.engine.logger}.spill(ctx, run.Namespace, run.Name, string(run.UID), []byte(`"replacement"`))
 	require.NoError(t, err)
 	state := newRunState()
 	state.LastSeq = checkpointEvery
 	h.engine.saveCheckpoint(ctx, run, state)
 	previous := run.DeepCopy()
 	previous.UID = "old-uid"
-	oldRef, err := spill(ctx, h.kv, run.Namespace, run.Name, string(previous.UID), []byte(`"replacement"`))
+	oldRef, err := runWriter{h.kv, h.el, h.engine.logger}.spill(ctx, run.Namespace, run.Name, string(previous.UID), []byte(`"replacement"`))
 	require.NoError(t, err)
 	require.NotEqual(t, ref, oldRef)
 	h.engine.saveCheckpoint(ctx, previous, state)
@@ -260,4 +265,60 @@ func TestCleanupLegacyTimerTail(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, head, after, "cleanup must not append a second terminal")
 	assert.Empty(t, h.log(t))
+}
+
+func TestCleanupRunLateWrites(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newHarness(t, pipelineSpec())
+	run := h.run
+	stream := streamName(run)
+	head, err := h.el.Append(ctx, stream, 0, wfLog(t,
+		Event{Type: EvRunStarted}, Event{Type: EvStepScheduled, State: "a", Attempt: 1},
+	))
+	require.NoError(t, err)
+	iv := invocation{
+		runKey: client.ObjectKeyFromObject(run), namespace: run.Namespace,
+		runUID: string(run.UID), stream: stream, expectedSeq: head,
+		state: "a", stateSpec: h.spec.States["a"], attempt: 1,
+	}
+	require.NoError(t, h.engine.CleanupRun(ctx, run.Namespace, run.Name, run.UID))
+	body := []byte(`"` + strings.Repeat("a", spillThreshold+1) + `"`)
+	_, err = h.engine.invoker.appendResult(iv, outcome{succeeded: true, body: body})
+	require.NoError(t, err)
+	state := newRunState()
+	state.LastSeq = checkpointEvery
+	h.engine.saveCheckpoint(ctx, run, state)
+	assert.Empty(t, h.log(t))
+	for _, scope := range []statestore.Scope{ioScope(run.Namespace, run.Name), checkpointScope(run.Namespace, run.Name)} {
+		page, err := h.kv.List(ctx, scope, "", statestore.Page{})
+		require.NoError(t, err)
+		assert.Empty(t, page.Keys, "late write recreated %s", scope.Keyspace)
+	}
+}
+
+type unreadableRunLog struct{ statestore.EventLog }
+
+func (unreadableRunLog) Read(context.Context, string, int64, int) ([]statestore.Event, error) {
+	return nil, statestore.ErrClosed
+}
+
+func TestLateWriteReadFailurePreservesLiveData(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, pipelineSpec())
+	ctx := t.Context()
+	run := h.run
+	_, err := h.el.Append(ctx, streamName(run), 0, wfLog(t, Event{Type: EvRunStarted}))
+	require.NoError(t, err)
+	w := runWriter{h.kv, h.el, h.engine.logger}
+	body := []byte(`"shared"`)
+	ref, err := w.spill(ctx, run.Namespace, run.Name, string(run.UID), body)
+	require.NoError(t, err)
+	// A second worker writes the same bytes but cannot check the log.
+	w.el = unreadableRunLog{h.el}
+	_, err = w.spill(ctx, run.Namespace, run.Name, string(run.UID), body)
+	require.NoError(t, err)
+	got, err := h.engine.derefFor(run)(ref)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(body), string(got))
 }

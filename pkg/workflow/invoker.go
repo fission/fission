@@ -398,7 +398,7 @@ func (inv *Invoker) appendResult(iv invocation, res outcome) (int64, error) {
 				return 0, err
 			}
 		} else if len(nextDoc) > spillThreshold {
-			ref, err := spill(inv.baseCtx, inv.kv, iv.namespace, iv.runKey.Name, iv.runUID, nextDoc)
+			ref, err := runWriter{inv.kv, inv.el, inv.logger}.spill(inv.baseCtx, iv.namespace, iv.runKey.Name, iv.runUID, nextDoc)
 			if err != nil {
 				return 0, err
 			}
