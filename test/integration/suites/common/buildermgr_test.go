@@ -78,7 +78,7 @@ func TestBuilderMgr(t *testing.T) {
 		prevBuildTs := ns.PackageBuildTimestamp(t, ctx, pkgName)
 		ns.CLI(t, ctx, "fn", "update", "--name", fnName, "--src", srcZip)
 
-		ns.WaitForPackageRebuiltSince(t, ctx, pkgName, prevBuildTs)
+		ns.WaitForPackageRebuiltSince(t, ctx, pkgName, prevBuildTs, 3*time.Minute)
 
 		body := f.Router(t).GetEventually(t, ctx, routePath, framework.BodyContains("a: 1"))
 		require.Contains(t, body, "a: 1", "router response should still contain rendered yaml after rebuild")

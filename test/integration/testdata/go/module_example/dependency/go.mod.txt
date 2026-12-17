@@ -1,0 +1,3 @@
+module example.org/stringutil
+
+go 1.16

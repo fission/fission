@@ -165,12 +165,12 @@ func (ns *TestNamespace) PackageBuildTimestamp(t *testing.T, ctx context.Context
 // and re-runs the build, advancing LastUpdateTimestamp on success. This
 // helper is race-free: it ignores any "succeeded" status that was already
 // present from the prior build.
-func (ns *TestNamespace) WaitForPackageRebuiltSince(t *testing.T, ctx context.Context, pkgName string, since metav1.Time) {
+func (ns *TestNamespace) WaitForPackageRebuiltSince(t *testing.T, ctx context.Context, pkgName string, since metav1.Time, timeout time.Duration) {
 	t.Helper()
 	var lastStatus fv1.BuildStatus
 	var lastTs metav1.Time
 	var lastLog string
-	err := wait.PollUntilContextTimeout(ctx, 1*time.Second, 3*time.Minute, true, func(c context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(ctx, 1*time.Second, timeout, true, func(c context.Context) (bool, error) {
 		p, err := ns.f.fissionClient.CoreV1().Packages(ns.Name).Get(c, pkgName, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			return false, nil
