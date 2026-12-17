@@ -5,16 +5,21 @@
 package workflow
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
@@ -68,4 +73,111 @@ func TestWorkflowNextCheck(t *testing.T) {
 	assert.Equal(t, time.Nanosecond, r.nextCheck(s, 5*time.Second).RequeueAfter)
 	s.Terminal = fv1.WorkflowRunTimedOut
 	assert.Equal(t, 5*time.Second, r.nextCheck(s, 5*time.Second).RequeueAfter)
+}
+
+func TestImmediateWorkflowStatus(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	spec := &fv1.WorkflowSpec{StartAt: "done", States: map[string]fv1.WorkflowState{"done": {Type: fv1.WorkflowStateSucceed}}}
+	require.NoError(t, spec.Validate())
+	h := newHarness(t, spec)
+	run := h.run
+	run.Generation = 1
+	run.Spec.Input = &apiextensionsv1.JSON{Raw: []byte(`{"payload":"` + strings.Repeat("x", spillThreshold) + `"}`)}
+	require.NoError(t, run.Spec.Validate())
+	wf := &fv1.Workflow{Name: run.Spec.WorkflowRef, Namespace: run.Namespace, Spec: *spec}
+	writes := 0
+	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(run).WithObjects(wf, run).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				writes++
+				if writes > 1 {
+					return assert.AnError
+				}
+				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &WorkflowRunReconciler{engine: h.engine, client: c}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+	for range 2 {
+		result, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.Zero(t, result)
+	}
+	var got fv1.WorkflowRun
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &got))
+	assert.Equal(t, fv1.WorkflowRunSucceeded, got.Status.Phase)
+	assert.Equal(t, 1, writes)
+	assert.NotNil(t, got.Status.StartedAt)
+	assert.NotNil(t, got.Status.FinishedAt)
+	assert.Nil(t, got.Status.Output)
+	assert.NotEmpty(t, got.Status.OutputRef)
+	require.Len(t, got.Status.Conditions, 1)
+	assert.Equal(t, metav1.ConditionTrue, got.Status.Conditions[0].Status)
+	assert.Equal(t, got.Generation, got.Status.Conditions[0].ObservedGeneration)
+	history := h.log(t)
+	require.Len(t, history, 2)
+	assert.Empty(t, history[1].Output)
+	require.Equal(t, got.Status.OutputRef, history[1].OutputRef)
+	data, err := h.newEngine().derefFor(run)(got.Status.OutputRef)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(run.Spec.Input.Raw), string(data))
+}
+
+func TestWorkflowFailureCauseUTF8(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, pipelineSpec())
+	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(h.run).WithObjects(h.run).Build()
+	r := &WorkflowRunReconciler{engine: h.engine, client: c}
+	run := &fv1.WorkflowRun{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(h.run), run))
+	state := &RunState{Terminal: fv1.WorkflowRunFailed, Cause: []byte(`"` + strings.Repeat("x", 1019) + "界界" + `"`)}
+	require.NoError(t, r.writeStatus(t.Context(), run, state))
+	assert.True(t, utf8.ValidString(run.Status.Cause))
+	assert.LessOrEqual(t, len(run.Status.Cause), 1024)
+	assert.True(t, strings.HasSuffix(run.Status.Cause, "..."))
+}
+
+func TestLegacyWorkflowOutputAfterStatusFailure(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newHarness(t, waitSpec())
+	run := h.run
+	output := []byte(`"` + strings.Repeat("a", spillThreshold) + `"`)
+	_, err := h.el.Append(ctx, streamName(run), 0, wfLog(t,
+		Event{Type: EvRunStarted, Spec: h.spec, Input: output},
+		Event{Type: EvTimerFired, State: "pause", Attempt: waitAttempt},
+		Event{Type: EvRunSucceeded, Output: output},
+	))
+	require.NoError(t, err)
+	fail := true
+	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(run).WithObjects(run).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if fail {
+					fail = false
+					return assert.AnError
+				}
+				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &WorkflowRunReconciler{engine: h.engine, client: c}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	var got fv1.WorkflowRun
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &got))
+	assert.False(t, got.Status.Phase.Terminal())
+	r.engine = h.newEngine()
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, result)
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &got))
+	require.Equal(t, fv1.WorkflowRunSucceeded, got.Status.Phase)
+	require.NotEmpty(t, got.Status.OutputRef)
+	data, err := r.engine.derefFor(run)(got.Status.OutputRef)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(output), string(data))
+	assert.Len(t, h.log(t), 3, "status recovery must not rewrite history")
 }

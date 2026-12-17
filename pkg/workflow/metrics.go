@@ -37,8 +37,10 @@ func recordRunStarted(ctx context.Context) {
 	activeRuns.Add(ctx, 1)
 }
 
-func recordRunTerminal(ctx context.Context, workflow string, phase string) {
-	activeRuns.Add(ctx, -1)
+func recordRunTerminal(ctx context.Context, workflow, phase string, wasRunning bool) {
+	if wasRunning {
+		activeRuns.Add(ctx, -1)
+	}
 	runsTotal.Add(ctx, 1, metric.WithAttributes(
 		attribute.String("workflow", workflow),
 		attribute.String("phase", phase),

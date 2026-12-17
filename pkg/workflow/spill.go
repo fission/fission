@@ -82,6 +82,22 @@ func (w runWriter) spill(ctx context.Context, namespace, runName, uid string, do
 	return runKeyPrefix(uid) + key, nil
 }
 
+// A pass-through workflow can finish with a large input or Catch
+// document that never went through a task worker or a parallel join.
+func (e *Engine) successEvent(ctx context.Context, run *fv1.WorkflowRun, output jsontext.Value, ref string) (Event, error) {
+	if ref != "" {
+		return Event{Type: EvRunSucceeded, OutputRef: ref}, nil
+	}
+	if len(output) <= spillThreshold {
+		return Event{Type: EvRunSucceeded, Output: output}, nil
+	}
+	key, err := runWriter{e.kv, e.el, e.logger}.spill(ctx, run.Namespace, run.Name, string(run.UID), output)
+	if err != nil {
+		return Event{}, err
+	}
+	return Event{Type: EvRunSucceeded, OutputRef: key}, nil
+}
+
 // derefFor builds the fold's spill resolver for one run.
 func (e *Engine) derefFor(run *fv1.WorkflowRun) derefFn {
 	return func(ref string) (jsontext.Value, error) {

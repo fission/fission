@@ -235,6 +235,11 @@ During a rolling upgrade, use an application key if you need to deduplicate acro
 Retry policy failures append `StepFailed` and either reschedule (attempt+1, backoff delay via a Queue message, below) or route through `Catch`; exhausted retries with no catch fail the run.
 Large step outputs (> 64KiB) are stored as a KV entry (`Scope{Namespace: ns, Owner: "workflowrun/<name>", Keyspace: "io"}`, matching RFC-0021's `<kind>/<name>` owner format) and referenced from the event, keeping the log lean.
 
+The same size limit applies to successful runs that return their input or a caught error directly.
+The controller stores large results before appending the success event.
+When rebuilding status from an older event with a large inline result, it stores the result without rewriting history.
+One status update publishes the phase, timestamps, output or reference, and acceptance condition.
+
 ### Timers, waits, and backoff
 
 The run deadline uses the timestamp and timeout snapshot from the start event.

@@ -172,7 +172,10 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 			ev = joined
 
 		case actCompleteRun:
-			ev = Event{Type: EvRunSucceeded, Output: s.Doc, OutputRef: s.DocRef}
+			ev, err = e.successEvent(ctx, run, s.Doc, s.DocRef)
+			if err != nil {
+				return nil, err
+			}
 		case actFailRun:
 			ev = Event{Type: EvRunFailed, ErrorType: s.PendingError, Cause: s.Cause}
 		case actCancelRun:
