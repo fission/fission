@@ -444,8 +444,15 @@ func TestTransportRecoversFromStaleConnection(t *testing.T) {
 // indicts the connection, not the pod), and must still settle its slot.
 func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 	t.Parallel()
-	srv, _ := connCountingServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var posts atomic.Int64
+	srv, connections := connCountingServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPost {
+			// Abort after the body arrives so the client cannot know whether
+			// the function ran. Closing before the POST races idle eviction.
+			posts.Add(1)
+			panic(http.ErrAbortHandler)
+		}
 		_, _ = w.Write([]byte("ok"))
 	}))
 	u, err := url.Parse(srv.URL)
@@ -463,8 +470,6 @@ func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 	require.NoError(t, err)
 	drain(t, resp)
 
-	// Kill the pooled conn server-side, then POST a non-replayable body.
-	srv.CloseClientConnections()
 	resolver := &releaseTrackingResolver{answers: []*url.URL{u}}
 	rrt := &RetryingRoundTripper{
 		logger: loggerfactory.GetLogger(), resolver: resolver,
@@ -473,12 +478,12 @@ func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 	req := httptest.NewRequest("POST", "http://router.example/fn", strings.NewReader("payload"))
 	req.ContentLength = -1 // unknown length: GetBody unset -> NOT replayable
 	resp2, err := rrt.RoundTrip(req)
-	if err == nil {
-		// The race is real: if the transport happened to dial fresh (pool
-		// already evicted), the POST succeeds — also acceptable behavior.
+	if resp2 != nil {
 		drain(t, resp2)
-		t.Skip("pool was already evicted; non-replayable path not exercised this run")
 	}
+	require.Error(t, err)
+	assert.EqualValues(t, 1, connections.Load(), "POST must reuse the warm connection")
+	assert.EqualValues(t, 1, posts.Load(), "POST must never be replayed")
 	assert.True(t, isStaleConnErr(err) || errors.Is(err, io.ErrUnexpectedEOF),
 		"the surfaced error must be the stale-conn class, got: %v", err)
 	assert.Zero(t, resolver.invalidated.Load(),
@@ -486,6 +491,7 @@ func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 	// The settle defer still fired for the admitted slot.
 	resolver.mu.Lock()
 	defer resolver.mu.Unlock()
+	require.Len(t, resolver.released, 1)
 	for i, c := range resolver.released {
 		assert.EqualValuesf(t, 1, c.Load(), "slot %d must be settled on the relay return", i)
 	}
