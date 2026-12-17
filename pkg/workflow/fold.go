@@ -211,15 +211,22 @@ func (s *RunState) apply(e Event, se statestore.Event, deref derefFn) error {
 		if e.State != s.Current {
 			return fmt.Errorf("scheduled %q but current state is %q", e.State, s.Current)
 		}
-		if e.Attempt != s.Attempts[e.State]+1 {
-			return fmt.Errorf("scheduled attempt %d for %q, want %d (W1/W5)", e.Attempt, e.State, s.Attempts[e.State]+1)
+		if s.Spec == nil || s.Spec.States[e.State].Type != fv1.WorkflowStateTask {
+			return fmt.Errorf("scheduled non-task state %q", e.State)
+		}
+		// A loop may revisit a completed task. Use the same decision as
+		// the writer to distinguish that visit from an unresolved attempt
+		// or a retry whose backoff timer has not fired.
+		next := decideStep(s, "", e.State, nil)
+		if next.kind != actScheduleStep || e.Attempt <= 0 || e.Attempt != next.attempt {
+			return fmt.Errorf("unexpected schedule for %q attempt %d (W1/W5)", e.State, e.Attempt)
 		}
 		s.Attempts[e.State] = e.Attempt
 		return nil
 
 	case EvStepSucceeded, EvStepFailed:
 		key := stepKey(e.State, e.Attempt)
-		if e.Attempt > s.Attempts[e.State] {
+		if e.Attempt <= 0 || e.Attempt > s.Attempts[e.State] {
 			return fmt.Errorf("result for unscheduled %s (W3)", key)
 		}
 		if _, dup := s.Results[key]; dup {
@@ -289,6 +296,16 @@ const maxMapItems = 100
 func (s *RunState) applyBranchEvent(e Event, se statestore.Event, deref derefFn) error {
 	if s.BranchRuns == nil {
 		return fmt.Errorf("branch %q event without a live parallel region (W8 violated — corrupt stream)", e.Branch)
+	}
+	// Stale results and timers were filtered by fold. A schedule is a
+	// CAS append and must belong to this exact region, even on reentry.
+	if e.Region != s.RegionID {
+		return fmt.Errorf("branch %q belongs to region %q, current region is %q", e.Branch, e.Region, s.RegionID)
+	}
+	switch e.Type {
+	case EvStepScheduled, EvStepSucceeded, EvStepFailed, EvTimerFired:
+	default:
+		return fmt.Errorf("unexpected %s for branch %q", e.Type, e.Branch)
 	}
 	mini, ok := s.BranchRuns[e.Branch]
 	if !ok {

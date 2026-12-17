@@ -155,6 +155,12 @@ func TestFoldBranchCorruption(t *testing.T) {
 		{"branch step event after join (W8)", append(append([]Event{}, okBoth...),
 			Event{Type: EvBranchesJoined, Output: json.RawMessage(`[1,2]`)},
 			Event{Type: EvStepScheduled, Branch: "0", Region: "fan@0", State: "x", Attempt: 2})},
+		{"schedule on parallel parent", []Event{base,
+			{Type: EvStepScheduled, State: "fan", Attempt: 1}}},
+		{"schedule without region", []Event{base,
+			{Type: EvStepScheduled, Branch: "0", State: "x", Attempt: 1}}},
+		{"branch cannot terminate the run", []Event{base,
+			{Type: EvRunCancelled, Branch: "0", Region: "fan@0"}}},
 		{"event for undeclared branch", []Event{base,
 			{Type: EvStepScheduled, Branch: "7", Region: "fan@0", State: "x", Attempt: 1}}},
 		{"join without a region", []Event{
@@ -260,6 +266,11 @@ func TestFoldBranchCorruption(t *testing.T) {
 		for key, mini := range s.BranchRuns {
 			assert.Empty(t, mini.Attempts, "region 2 branch %s untouched by the region-1 straggler", key)
 		}
+		// Unlike delayed results, a schedule must always target the live region.
+		stale := wfLog(t, Event{Type: EvStepScheduled, Branch: "1", Region: region1, State: "y", Attempt: 1})
+		stale[0].Seq = s.LastSeq + 1
+		require.ErrorContains(t, s.fold(stale, nil), "region")
+		assert.Empty(t, s.BranchRuns["1"].Attempts)
 	})
 
 	t.Run("draining sibling result after fail-fast is ignored", func(t *testing.T) {

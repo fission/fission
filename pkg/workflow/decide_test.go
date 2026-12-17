@@ -102,6 +102,15 @@ func TestDecideRetryFlow(t *testing.T) {
 		assert.Positive(t, got.delay)
 	})
 
+	t.Run("replay rejects a retry before its timer fires", func(t *testing.T) {
+		t.Parallel()
+		s := newRunState()
+		err := s.fold(wfLog(t, started, sched(1), fail(1), sched(2)), nil)
+		require.ErrorContains(t, err, "W1/W5")
+		assert.Equal(t, int32(1), s.Attempts["a"])
+		assert.Equal(t, int64(3), s.LastSeq)
+	})
+
 	t.Run("timer fired -> schedule attempt+1 (W5)", func(t *testing.T) {
 		t.Parallel()
 		got := decide(foldOf(t, started, sched(1), fail(1),
