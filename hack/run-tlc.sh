@@ -110,15 +110,10 @@ summarize_violation() {
   fi
 }
 
-for cfg in \
-  webhookcert.cfg queue.cfg workflowfold.cfg workflowbranch.cfg workflowregion.cfg workflowspill.cfg workflowtimer.cfg workflowstart.cfg \
-  workflowadvance.cfg workflowdelivery.cfg workflowresponse.cfg workflowbackoff.cfg \
-  eventlogsub.cfg cursorretry.cfg cursoridentity.cfg mqstatus.cfg mqconsumer.cfg kedachild.cfg kedarepair.cfg mqshutdown.cfg kafkaready.cfg quota.cfg aliasgc.cfg \
-  endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg deployhit.cfg createrace.cfg createrollback.cfg objectteardown.cfg scalestart.cfg idlescale.cfg \
-  poolhandoff.cfg pooladopt.cfg pooldeployment.cfg poolselector.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
-  poollifecycle.cfg funcdispatch.cfg envdispatch.cfg imageadoption.cfg poolownership.cfg versionservice.cfg serviceadoption.cfg executorsweep.cfg \
-  pooldefault.cfg snapshotrefs.cfg deployrefresh.cfg deploymarker.cfg configwatch.cfg configadopt.cfg refreshretry.cfg streamstart.cfg poolrotate.cfg poolreplay.cfg asyncpin.cfg asyncscope.cfg asynclease.cfg asyncattempts.cfg dlqredrive.cfg dlqlookup.cfg queuededup.cfg queuewait.cfg kvwait.cfg kvrow.cfg kvfast.cfg archivelist.cfg archiveput.cfg uploadretry.cfg specfiles.cfg specpaths.cfg zippublish.cfg archivereuse.cfg archivedownload.cfg archiveprune.cfg prunescope.cfg archiveref.cfg s3scan.cfg coldowner.cfg buildlog.cfg buildpipe.cfg buildfiles.cfg fetchstage.cfg fetchrecovery.cfg wsevent.cfg specializeretry.cfg pkgcommand.cfg prebuilt.cfg envroll.cfg envscope.cfg pkgscope.cfg pkgrollback.cfg buildresult.cfg aliasresult.cfg canarystep.cfg addressowner.cfg toolstatus.cfg kafkaack.cfg watchlife.cfg cronowner.cfg publisher.cfg tenantreplay.cfg tenantrefresh.cfg routetenant.cfg bundle.cfg tooltenant.cfg toolname.cfg triggerowner.cfg aliasrefresh.cfg aliasowner.cfg aliasdrift.cfg toolqueue.cfg toolalias.cfg routeowner.cfg claimcleanup.cfg podaddress.cfg podpublish.cfg idledrain.cfg servicepublish.cfg poolplacement.cfg executorha.cfg adoptpass.cfg routefamily.cfg routecheck.cfg warmhandoff.cfg warmup.cfg cpuscope.cfg podcleanup.cfg poolreap.cfg poolwait.cfg routerexit.cfg routerdrain.cfg tapbatch.cfg slotconfirm.cfg poolrelease.cfg routerretry.cfg routerescape.cfg routerprefix.cfg addressdelivery.cfg leaderreserve.cfg; do
-  spec="$(basename "${cfg}" .cfg).tla"
+# Every model has a positive configuration with the same base name.
+for model in "${WORK_DIR}"/*.tla; do
+  spec="${model##*/}"
+  cfg="${spec%.tla}.cfg"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
     echo "PASS: ${cfg}"
@@ -665,6 +660,16 @@ for pair in \
     fail=1
   fi
   summarize_violation "${neg_out}"
+done
+
+# The trace directory is new for each run. A missing log means a config
+# was never executed, for example a negative control missing from the list.
+for config in "${WORK_DIR}"/*.cfg; do
+  cfg="${config##*/}"
+  if [[ ! -s "${trace_dir}/${cfg}.out" ]]; then
+    echo "FAIL: no TLC result for ${cfg}" >&2
+    fail=1
+  fi
 done
 
 if [[ "${fail}" -ne 0 ]]; then
