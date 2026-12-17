@@ -716,7 +716,7 @@ func (opts *CreateSubCommand) watchBuildIfRequested(input cli.Input) error {
 	if !input.Bool(flagkey.PkgWatch) {
 		return nil
 	}
-	ref := opts.function.Spec.Package.PackageRef
+	ref := opts.function.ResolvedPackageRef()
 	if usedExistingPackage := len(input.String(flagkey.FnPackageName)) > 0; usedExistingPackage {
 		pkg, err := opts.Client().FissionClientSet.CoreV1().Packages(ref.Namespace).Get(input.Context(), ref.Name, metav1.GetOptions{})
 		if err != nil {

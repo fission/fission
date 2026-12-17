@@ -219,13 +219,20 @@ fetcher:
 ## executor is responsible for providing resources to your functions.
 ##
 executor:
+  ## Recover confirmed requests when the owning router Pod is observed
+  ## in a terminal phase with its router container terminated. Grants
+  ## get on pods/status in the release namespace. With the default File
+  ## policy and /dev/termination-log, the router writes a process marker
+  ## so a container restart can also return the prior process's slots.
+  reapRouterAdmissions: false
   ## replicas decides how many executor pods to deploy. Defaults to 1.
-  ## To run more than one safely you MUST enable leaderElection below: the
-  ## executor is active-passive, so only the elected leader performs the
-  ## mutating controller/reaper work; the standbys keep warm caches and take
-  ## over on failure (faster failover + zero-downtime rolling upgrades).
+  ## The chart rejects multiple replicas unless leaderElection.enabled is true.
+  ## The executor is active-passive, so only the elected leader performs the
+  ## mutating controller and reaper work. Standbys can take over on failure.
   ##
   replicas: 1
+  ## Allow more time for the health check on CPU-constrained nodes.
+  livenessTimeoutSeconds: 1
   ## leaderElection enables Lease-based leader election for the executor.
   ## Leave disabled (default) for single-replica installs — behaviour is then
   ## identical to before. Set enabled: true together with replicas > 1 for HA.
@@ -256,11 +263,12 @@ executor:
   ## keeps serving throughout — neither poolmgr nor newdeploy needs a live
   ## executor; only cold starts wait for the new one.
   ##
-  ## This default also composes with HA (replicas > 1 + leaderElection):
-  ## pods roll one at a time and a dying leader releases its lease to a
-  ## standby. Never set maxUnavailable: 0 with leaderElection — /readyz
-  ## answers 503 on non-leaders, so a surged pod can never become Ready
-  ## while the old one holds the lease, and the rollout deadlocks.
+  ## With multiple replicas, /replica-readyz lets a standby join the
+  ## Deployment once it observes another Lease holder. Only a synced
+  ## leader publishes an address in the executor Service EndpointSlices.
+  ## /readyz continues to report whether this replica can serve RPCs.
+  ## A handoff can briefly leave the Service without a ready endpoint.
+  ## With one replica and election enabled, keep maxUnavailable at 1.
   ##
   strategy:
     type: RollingUpdate
@@ -466,8 +474,10 @@ router:
   ## drain at 30s unless this is set, so the extra grace would be spent idle
   ## while a 60s invocation is cut off at 30.
   ##
-  ## Keep terminationGracePeriodSeconds > gracefulShutdownTimeout > the longest
-  ## expected function timeout.
+  ## The router uses the remaining drain time to finish executor slot releases.
+  ## Allow time for preStopSleep and five seconds for manager shutdown
+  ## in addition to gracefulShutdownTimeout.
+  ## Set gracefulShutdownTimeout above the longest expected function timeout.
   ##
   gracefulShutdownTimeout: 75s
   ## preStopSleep delays the drain so the pod's removal from the Service
@@ -723,11 +733,9 @@ webhook:
   ## replicas by default (RFC-0028) so a rollout or an eviction is not a
   ## write outage.
   ##
-  ## NOTE: replicas alone does not make upgrades seamless on the default cert
-  ## path — the serving cert is still minted per render, so the caBundle can
-  ## race the still-serving old cert. cert-manager (webhook.certManager.enabled)
-  ## is the supported path for that; see RFC-0028 §2.
-  ##
+  ## Helm upgrades reuse an eligible chart-generated certificate.
+  ## Offline renders and certificate rotation can interrupt admission.
+  ## Use cert-manager for continuous availability during rotation (RFC-0028).
   replicas: 2
 
   ## podDisruptionBudget protects webhook availability during voluntary
@@ -764,6 +772,14 @@ webhook:
   certManager:
     enabled: false
 
+  ## Helm generates a one-year certificate on install. Upgrade before expiry.
+  ## An upgrade renews it when at most 30 days remain, the DNS names change,
+  ## or the Secret lacks matching generation metadata (including older charts).
+  ## Set true for one upgrade to force rotation, then reset to false.
+  ## This does not override cert-manager or supplied PEM values.
+  regenerateCerts: false
+
+  ## Supply the serving certificate and key together. The CA is optional.
   caBundlePEM: |
 
   crtPEM: |

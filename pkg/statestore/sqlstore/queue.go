@@ -56,30 +56,51 @@ func (q *queueStore) reap(ctx context.Context, e execer, queue string, now int64
 
 // Enqueue implements statestore.Queue, collapsing a not-yet-settled DedupKey.
 func (q *queueStore) Enqueue(ctx context.Context, queue string, msg statestore.Message, o statestore.EnqueueOptions) (string, error) {
-	now := nowNanos()
-	if o.DedupKey != "" {
-		// Best-effort collapse: two truly-concurrent enqueues with the same key on
-		// Postgres can both miss and both insert (dedup is a hint on an
-		// at-least-once queue; consumers must still be idempotent). SQLite
-		// serializes, so it always collapses.
-		var id string
-		err := q.s.queryRow(ctx,
-			`SELECT id FROM state_queue WHERE queue = ? AND dedup_key = ? AND state IN (?, ?) LIMIT 1`,
-			queue, o.DedupKey, stQueued, stLeased,
-		).Scan(&id)
-		if err == nil {
-			return id, nil
+	if o.DedupKey == "" {
+		if o.Delay <= 0 {
+			return q.insertMessage(ctx, q.s.db, queue, msg, o)
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		// Start the delay after acquiring a connection, as keyed enqueues do.
+		conn, err := q.s.db.Conn(ctx)
+		if err != nil {
 			return "", err
 		}
+		defer conn.Close()
+		return q.insertMessage(ctx, conn, queue, msg, o)
 	}
+
+	// SQLite serializes transactions on the store's single connection.
+	// PostgreSQL needs a lock even when no row exists. Read committed gives
+	// the lookup a fresh snapshot after the previous writer releases it.
+	var id string
+	err := q.s.inTx(ctx, func(tx *sql.Tx) error {
+		if q.s.dialect.Name == "postgres" {
+			// Hash collisions only serialize unrelated writers. The lookup
+			// compares the full queue and key before returning an existing ID.
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, queue, o.DedupKey); err != nil {
+				return err
+			}
+		}
+		err := tx.QueryRowContext(ctx, q.s.rebind(
+			`SELECT id FROM state_queue WHERE queue = ? AND dedup_key = ? AND state IN (?, ?) LIMIT 1`),
+			queue, o.DedupKey, stQueued, stLeased,
+		).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			id, err = q.insertMessage(ctx, tx, queue, msg, o)
+		}
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (q *queueStore) insertMessage(ctx context.Context, e execer, queue string, msg statestore.Message, o statestore.EnqueueOptions) (string, error) {
+	now := nowNanos()
 	id := newMessageID(queue)
-	var dedup sql.NullString
-	if o.DedupKey != "" {
-		dedup = sql.NullString{String: o.DedupKey, Valid: true}
-	}
-	_, err := q.s.exec(ctx,
+	dedup := sql.NullString{String: o.DedupKey, Valid: o.DedupKey != ""}
+	_, err := q.s.execOn(ctx, e,
 		`INSERT INTO state_queue (id, queue, body, state, visible_at, attempts, epoch, dedup_key, enqueued_at)
 		 VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)`,
 		id, queue, msg.Body, stQueued, now+o.Delay.Nanoseconds(), dedup, now,
@@ -93,9 +114,9 @@ func (q *queueStore) Enqueue(ctx context.Context, queue string, msg statestore.M
 // Lease implements statestore.Queue: reap expirations, then lease up to n visible
 // messages, bumping each lease's epoch.
 func (q *queueStore) Lease(ctx context.Context, queue string, n int, leaseFor time.Duration) ([]statestore.LeasedMessage, error) {
-	now := nowNanos()
 	var out []statestore.LeasedMessage
 	err := q.s.inTx(ctx, func(tx *sql.Tx) error {
+		now := nowNanos()
 		if err := q.reap(ctx, tx, queue, now); err != nil {
 			return err
 		}
@@ -129,7 +150,8 @@ func (q *queueStore) Lease(ctx context.Context, queue string, n int, leaseFor ti
 		}
 		_ = rows.Close()
 
-		expiry := now + leaseFor.Nanoseconds()
+		// Pool waits, reaping and reading the batch must not consume the lease.
+		expiry := nowNanos() + leaseFor.Nanoseconds()
 		leaseSQL := q.s.rebind(`UPDATE state_queue SET state = ?, epoch = ?, attempts = ?, expiry = ? WHERE id = ?`)
 		for _, c := range cands {
 			newEpoch := c.epoch + 1
@@ -174,43 +196,32 @@ func (q *queueStore) Nack(ctx context.Context, receipt string, retryAfter time.D
 	if !ok {
 		return statestore.ErrInvalidReceipt
 	}
-	now := nowNanos()
-	var affected int64
-	err := q.s.inTx(ctx, func(tx *sql.Tx) error {
-		dead, err := tx.ExecContext(ctx, q.s.rebind(
-			`UPDATE state_queue SET state = ?, reason = ?, died_at = ?, dedup_key = NULL
-			 WHERE id = ? AND state = ? AND epoch = ? AND attempts >= ?`),
-			stDead, statestore.ReasonRetriesExhausted, now, id, stLeased, epoch, q.s.maxAttempts,
-		)
+	return q.s.inTx(ctx, func(tx *sql.Tx) error {
+		// Wait for the current delivery before starting the retry delay.
+		// SQLite already serializes transactions on its single connection.
+		query := `SELECT attempts FROM state_queue WHERE id = ? AND state = ? AND epoch = ?`
+		if q.s.dialect.Name == "postgres" {
+			query += " FOR UPDATE"
+		}
+		var attempts int
+		err := tx.QueryRowContext(ctx, q.s.rebind(query), id, stLeased, epoch).Scan(&attempts)
+		if errors.Is(err, sql.ErrNoRows) {
+			return statestore.ErrInvalidReceipt
+		}
 		if err != nil {
 			return err
 		}
-		requeue, err := tx.ExecContext(ctx, q.s.rebind(
+		if attempts >= q.s.maxAttempts {
+			return settleResult(q.s.execOn(ctx, tx,
+				`UPDATE state_queue SET state = ?, reason = ?, died_at = ?, dedup_key = NULL
+				 WHERE id = ? AND state = ? AND epoch = ?`,
+				stDead, statestore.ReasonRetriesExhausted, nowNanos(), id, stLeased, epoch))
+		}
+		return settleResult(q.s.execOn(ctx, tx,
 			`UPDATE state_queue SET state = ?, visible_at = ?
-			 WHERE id = ? AND state = ? AND epoch = ? AND attempts < ?`),
-			stQueued, now+retryAfter.Nanoseconds(), id, stLeased, epoch, q.s.maxAttempts,
-		)
-		if err != nil {
-			return err
-		}
-		a, err := dead.RowsAffected()
-		if err != nil {
-			return err
-		}
-		b, err := requeue.RowsAffected()
-		if err != nil {
-			return err
-		}
-		affected = a + b
-		return nil
+			 WHERE id = ? AND state = ? AND epoch = ?`,
+			stQueued, nowNanos()+retryAfter.Nanoseconds(), id, stLeased, epoch))
 	})
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return statestore.ErrInvalidReceipt
-	}
-	return nil
 }
 
 // Kill implements statestore.Queue: dead-letter the current delivery immediately.
@@ -250,8 +261,13 @@ func (q *queueStore) DeadLetters(ctx context.Context, queue string, page statest
 	}
 	col := q.s.dialect.Collate
 	query := `SELECT id, body, reason, attempts, enqueued_at, died_at FROM state_queue
-		 WHERE queue = ? AND state = ? AND id > ?` + col + ` ORDER BY id` + col
+		 WHERE queue = ? AND state = ? AND id > ?` + col
 	args := []any{queue, stDead, page.Token}
+	if page.DeadLetterID != "" {
+		query += ` AND id = ?`
+		args = append(args, page.DeadLetterID)
+	}
+	query += ` ORDER BY id` + col
 	if page.Limit > 0 {
 		query += ` LIMIT ?`
 		args = append(args, page.Limit)

@@ -14,10 +14,10 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
-	k8sCache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -25,9 +25,13 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/executor/fscache"
-	"github.com/fission/fission/pkg/utils"
 )
+
+// A pod name can be reused while cleanup is queued or waiting for a retry.
+type podCleanupKey struct {
+	client.ObjectKey
+	UID types.UID
+}
 
 // PoolPodController watches ReplicaSets and reaps a pool's specialized pods when
 // the pool scales to zero (a ReplicaSet with zero replicas) or its Environment is
@@ -39,9 +43,8 @@ type (
 	PoolPodController struct {
 		logger           logr.Logger
 		kubernetesClient kubernetes.Interface
-		nsResolver       *utils.NamespaceResolver
 
-		spCleanupPodQueue workqueue.TypedRateLimitingInterface[string]
+		spCleanupPodQueue workqueue.TypedRateLimitingInterface[podCleanupKey]
 
 		gpm *GenericPoolManager
 	}
@@ -52,10 +55,12 @@ type (
 // informer factory or pod lister to wire up here.
 func NewPoolPodController(logger logr.Logger, kubernetesClient kubernetes.Interface) *PoolPodController {
 	return &PoolPodController{
-		logger:            logger.WithName("pool_pod_controller"),
-		nsResolver:        utils.DefaultNSResolver(),
-		kubernetesClient:  kubernetesClient,
-		spCleanupPodQueue: workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{Name: "SpecializedPodCleanupQueue"}),
+		logger:           logger.WithName("pool_pod_controller"),
+		kubernetesClient: kubernetesClient,
+		spCleanupPodQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[podCleanupKey](),
+			workqueue.TypedRateLimitingQueueConfig[podCleanupKey]{Name: "SpecializedPodCleanupQueue"},
+		),
 	}
 }
 
@@ -94,14 +99,19 @@ func (p *PoolPodController) processRS(ctx context.Context, rs *apps.ReplicaSet) 
 	logger.V(1).Info("replica set has zero replica count")
 	// List all specialized pods born from this template (the RS selector
 	// includes pod-template-hash; managed=false overrides to specialized).
-	rsLabelMap, err := metav1.LabelSelectorAsMap(rs.Spec.Selector)
+	// Keep match expressions such as the plain pool's image exclusion.
+	selector := rs.Spec.Selector.DeepCopy()
+	if selector == nil || selector.MatchLabels["managed"] != "true" {
+		return nil
+	}
+	selector.MatchLabels["managed"] = "false"
+	specialized, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		logger.Error(err, "Failed to parse label selector")
 		return nil // malformed selector cannot succeed on retry
 	}
-	rsLabelMap["managed"] = "false"
 	podList := &v1.PodList{}
-	if err := p.gpm.crClient.List(ctx, podList, client.InNamespace(rs.Namespace), client.MatchingLabels(rsLabelMap)); err != nil {
+	if err := p.gpm.crClient.List(ctx, podList, client.InNamespace(rs.Namespace), client.MatchingLabelsSelector{Selector: specialized}); err != nil {
 		return fmt.Errorf("list specialized pods for RS %s/%s: %w", rs.Namespace, rs.Name, err)
 	}
 	if len(podList.Items) == 0 {
@@ -122,12 +132,7 @@ func (p *PoolPodController) processRS(ctx context.Context, rs *apps.ReplicaSet) 
 		if !IsPodActive(pod) {
 			continue
 		}
-		key, err := k8sCache.MetaNamespaceKeyFunc(pod)
-		if err != nil {
-			logger.Error(err, "Failed to get key for pod")
-			continue
-		}
-		p.spCleanupPodQueue.Add(key)
+		p.spCleanupPodQueue.Add(podCleanupKey{ObjectKey: client.ObjectKeyFromObject(pod), UID: pod.UID})
 	}
 	return nil
 }
@@ -217,7 +222,7 @@ func (p *PoolPodController) shouldCleanupForRS(ctx context.Context, rs *apps.Rep
 // cleanupEnvPool), after the warm pool itself has been destroyed.
 func (p *PoolPodController) cleanupSpecializedPodsForEnv(ctx context.Context, env *fv1.Environment) {
 	specializePodLabels := getSpecializedPodLabels(env)
-	ns := p.nsResolver.ResolveNamespace(p.nsResolver.FunctionNamespace)
+	ns := p.gpm.nsResolver.GetFunctionNS(env.Namespace)
 	podList := &v1.PodList{}
 	if err := p.gpm.crClient.List(ctx, podList, client.InNamespace(ns), client.MatchingLabels(specializePodLabels)); err != nil {
 		p.logger.Error(err, "failed to list specialized pods")
@@ -232,12 +237,7 @@ func (p *PoolPodController) cleanupSpecializedPodsForEnv(ctx context.Context, en
 		if !IsPodActive(pod) {
 			continue
 		}
-		key, err := k8sCache.MetaNamespaceKeyFunc(pod)
-		if err != nil {
-			p.logger.Error(err, "Failed to get key for pod")
-			continue
-		}
-		p.spCleanupPodQueue.Add(key)
+		p.spCleanupPodQueue.Add(podCleanupKey{ObjectKey: client.ObjectKeyFromObject(pod), UID: pod.UID})
 	}
 }
 
@@ -274,52 +274,43 @@ func (p *PoolPodController) spCleanupPodQueueProcessFunc(ctx context.Context) bo
 		return true
 	}
 	defer p.spCleanupPodQueue.Done(key)
-	namespace, name, err := k8sCache.SplitMetaNamespaceKey(key)
-	if err != nil {
-		p.logger.Error(err, "error splitting key")
+	err := p.cleanupSpecializedPod(ctx, key)
+	if err == nil {
 		p.spCleanupPodQueue.Forget(key)
-		return false
+	} else if p.spCleanupPodQueue.NumRequeues(key) < maxRetries {
+		p.spCleanupPodQueue.AddRateLimited(key)
+		p.logger.Error(err, "retrying specialized pod cleanup", "pod", key.ObjectKey, "uid", key.UID)
+	} else {
+		p.spCleanupPodQueue.Forget(key)
+		p.logger.Error(err, "specialized pod cleanup retries exhausted", "pod", key.ObjectKey, "uid", key.UID)
+	}
+	return false
+}
+
+func (p *PoolPodController) cleanupSpecializedPod(ctx context.Context, key podCleanupKey) error {
+	if key.UID == "" {
+		return nil
 	}
 	pod := &v1.Pod{}
-	err = p.gpm.crClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, pod)
-	if apierrors.IsNotFound(err) {
-		p.logger.Info("pod not found", "key", key)
-		p.spCleanupPodQueue.Forget(key)
-		return false
+	err := p.gpm.crClient.Get(ctx, key.ObjectKey, pod)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
 	}
-	if !IsPodActive(pod) {
-		p.logger.Info("pod not active", "key", key)
-		p.spCleanupPodQueue.Forget(key)
-		return false
+
+	// Even if the pod is already gone, its route may still be cached.
+	p.gpm.fsCache.RetirePoolPod(key.UID)
+	if err != nil || pod.UID != key.UID || !IsPodActive(pod) {
+		return nil
 	}
-	if err != nil {
-		if p.spCleanupPodQueue.NumRequeues(key) < maxRetries {
-			p.spCleanupPodQueue.AddRateLimited(key)
-			p.logger.Error(err, "error getting pod, retrying")
-		} else {
-			p.spCleanupPodQueue.Forget(key)
-			p.logger.Error(err, "error getting pod, max retries reached")
-		}
-		return false
+	err = p.kubernetesClient.CoreV1().Pods(key.Namespace).Delete(ctx, key.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &key.UID},
+	})
+	if apierrors.IsConflict(err) {
+		// The precondition prevented deletion of a replacement.
+		return nil
 	}
-	podName := strings.SplitAfter(pod.GetName(), ".")
-	if fsvc, ok := p.gpm.fsCache.PodToFsvc.Load(strings.TrimSuffix(podName[0], ".")); ok {
-		fsvc, ok := fsvc.(*fscache.FuncSvc)
-		if ok {
-			p.gpm.fsCache.DeleteFunctionSvc(ctx, fsvc)
-			p.gpm.fsCache.DeleteEntry(fsvc)
-		} else {
-			p.logger.Error(nil, "could not convert item from PodToFsvc", "key", key)
-		}
+	if err == nil {
+		p.logger.Info("cleaned specialized pod", "pod", key.ObjectKey, "uid", key.UID)
 	}
-	err = p.kubernetesClient.CoreV1().Pods(namespace).Delete(ctx, name, metav1.DeleteOptions{})
-	if err != nil {
-		p.logger.Error(err, "failed to delete pod", "pod", name, "pod_namespace", namespace)
-		return false
-	}
-	p.logger.Info("cleaned specialized pod as environment update/deleted",
-		"pod", name, "pod_namespace", namespace,
-		"address", pod.Status.PodIP)
-	p.spCleanupPodQueue.Forget(key)
-	return false
+	return client.IgnoreNotFound(err)
 }

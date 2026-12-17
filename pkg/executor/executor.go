@@ -44,6 +44,7 @@ type (
 		leaderElection bool
 		isLeader       atomic.Bool
 		cachesSynced   atomic.Bool
+		replicaReady   atomic.Bool
 	}
 )
 
@@ -103,13 +104,13 @@ func withSpecializationTimeout(ctx context.Context, fn *fv1.Function) (context.C
 //     retry storm against a slow/cold function pile up zombie specializations
 //     that keep claiming warm pods long after their callers gave up — caller
 //     cancellation IS poolmgr's load shedding.
-func (executor *Executor) dispatchCreateFuncService(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
+func (executor *Executor) dispatchCreateFuncService(ctx context.Context, fn *fv1.Function, reserved bool) (*fscache.FuncSvc, error) {
 	createFrom := func(parent context.Context) (*fscache.FuncSvc, error) {
 		fnSpecializationTimeoutContext, cancel := withSpecializationTimeout(parent, fn)
 		defer cancel()
-		return executor.createServiceForFunction(fnSpecializationTimeoutContext, fn)
+		return executor.createServiceForFunction(fnSpecializationTimeoutContext, fn, reserved)
 	}
-	if fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
+	if fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
 		return executor.dispatcher.DoEach(ctx, func(cctx context.Context) (*fscache.FuncSvc, error) {
 			return createFrom(cctx)
 		})
@@ -125,20 +126,26 @@ func (executor *Executor) dispatchCreateFuncService(ctx context.Context, fn *fv1
 	})
 }
 
-func (executor *Executor) createServiceForFunction(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
+func (executor *Executor) createServiceForFunction(ctx context.Context, fn *fv1.Function, reserved bool) (*fscache.FuncSvc, error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, executor.logger)
 	otelUtils.SpanTrackEvent(ctx, "createServiceForFunction", otelUtils.GetAttributesForFunction(fn)...)
 	logger.V(1).Info("no cached function service found, creating one",
 		"function_name", fn.Name,
 		"function_namespace", fn.Namespace)
 
-	t := fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType
+	t := fn.GetExecutorType()
 	e, ok := executor.executorTypes[t]
 	if !ok {
 		return nil, fmt.Errorf("unknown executor type '%s'", t)
 	}
 
-	fsvc, fsvcErr := e.GetFuncSvc(ctx, fn)
+	get := e.GetFuncSvc
+	if pool, ok := e.(interface {
+		GetReservedFuncSvc(context.Context, *fv1.Function) (*fscache.FuncSvc, error)
+	}); reserved && ok {
+		get = pool.GetReservedFuncSvc
+	}
+	fsvc, fsvcErr := get(ctx, fn)
 	if fsvcErr != nil {
 		e := "error creating service for function"
 		logger.Error(fsvcErr, e, "function_name", fn.Name,

@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"strings"
-	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -38,10 +37,6 @@ func IsIPv6(podIP string) bool {
 func (gp *GenericPool) getFetcherURL(podIP string) string {
 	testURL := os.Getenv("TEST_FETCHER_URL")
 	if len(testURL) != 0 {
-		// it takes a second or so for the test service to
-		// become routable once a pod is relabeled. This is
-		// super hacky, but only runs in unit tests.
-		time.Sleep(5 * time.Second)
 		return testURL
 	}
 
@@ -89,12 +84,24 @@ func fetcherSigningNamespace(pod *apiv1.Pod) (namespace string, nsScoped bool) {
 // (RFC-0015): on failure the span is marked errored with the failure reason, so
 // a trace shows specialization as the failing phase (the error-biased sampler
 // guarantees such a trace is recorded even when head sampling would drop it).
-func (gp *GenericPool) specializePod(ctx context.Context, pod *apiv1.Pod, fn *fv1.Function) error {
+func (gp poolSnapshot) specializePod(ctx context.Context, pod *apiv1.Pod, fn *fv1.Function) error {
 	ctx, span := otel.Tracer("fission-executor").Start(ctx, "coldstart/specialize")
 	span.SetAttributes(otelUtils.GetAttributesForFunction(fn)...)
 	defer span.End()
 
 	err := gp.doSpecializePod(ctx, pod, fn)
+	if err == nil {
+		// The fetcher reads the current Package. Its success alone cannot
+		// prove the router's Function snapshot still owns this pod. Reject
+		// stale loads before caching, marking served or returning an address.
+		var current bool
+		current, err = functionOwnerCurrent(ctx, gp.fissionClient, fn)
+		if err != nil {
+			err = fmt.Errorf("verify function after specialization: %w", err)
+		} else if !current {
+			err = ferror.MakeError(ferror.ErrorServiceUnavailable, "function changed during specialization")
+		}
+	}
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, ferror.ReasonSpecializationFailed)
@@ -129,7 +136,7 @@ func (gp *GenericPool) existsInFnNamespace(ctx context.Context, cached client.Ob
 // doSpecializePod chooses a pod, copies the required user-defined function to that pod
 // (via fetcher), and calls the function-run container to load it, resulting in a
 // specialized pod.
-func (gp *GenericPool) doSpecializePod(ctx context.Context, pod *apiv1.Pod, fn *fv1.Function) error {
+func (gp poolSnapshot) doSpecializePod(ctx context.Context, pod *apiv1.Pod, fn *fv1.Function) error {
 	logger := otelUtils.LoggerWithTraceID(ctx, gp.logger)
 
 	// for fetcher we don't need to create a service, just talk to the pod directly
@@ -191,7 +198,7 @@ func (gp *GenericPool) doSpecializePod(ctx context.Context, pod *apiv1.Pod, fn *
 	fetcherURL := gp.getFetcherURL(podIP)
 	logger.Info("calling fetcher to copy function", "function", fn.Name, "url", fetcherURL)
 
-	specializeReq := gp.fetcherConfig.NewSpecializeRequest(fn, gp.env)
+	specializeReq := gp.fetcherConfig.NewSpecializeRequest(fn, gp.environment)
 
 	logger.Info("specializing pod", "function", fn.Name)
 

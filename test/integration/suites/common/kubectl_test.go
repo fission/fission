@@ -114,7 +114,8 @@ func TestKubectlApply(t *testing.T) {
 		return uerr
 	}), "reset package %q build status to pending", pkgName)
 
-	ns.WaitForPackageRebuiltSince(t, ctx, pkgName, since)
+	// The invalid URL failed before compilation, so the Go build cache is still cold.
+	ns.WaitForPackageRebuiltSince(t, ctx, pkgName, since, coldGoBuildTimeout)
 
 	// Phase 3 — wire up a Function pointing at the fixed package, no
 	// HTTPTrigger needed: the router exposes /fission-function/<fn>

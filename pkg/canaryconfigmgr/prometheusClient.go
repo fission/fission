@@ -68,10 +68,9 @@ func (promApiClient *PrometheusApiClient) GetFunctionFailurePercentage(ctx conte
 		failedReqs += mfailedReqs
 	}
 
-	// calculate the failure percentage of the function
-	failurePercentForFunc := (failedReqs / reqs) * 100
-
-	return failurePercentForFunc, nil
+	// Multiply first so seven errors in 100 calls evaluate to exactly 7%.
+	// Dividing first rounds that value above the rollback threshold.
+	return failedReqs * 100 / reqs, nil
 }
 
 // getFunctionQueryLabels builds the PromQL label-matcher body shared by every

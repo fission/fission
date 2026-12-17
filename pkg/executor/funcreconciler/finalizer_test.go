@@ -30,6 +30,7 @@ func newReconcilerWith(c client.Client, finalizer bool, nd *fakeBackend) *functi
 	return &functionReconciler{
 		logger:    logr.Discard(),
 		client:    c,
+		apiReader: c,
 		finalizer: finalizer,
 		backends:  map[fv1.ExecutorType]executortype.FuncReconciler{fv1.ExecutorTypeNewdeploy: nd},
 	}
@@ -262,4 +263,135 @@ func TestDeletionTimestampPredicate(t *testing.T) {
 		"must pass updates where the object is being deleted (Generation unchanged, so GenerationChangedPredicate drops them)")
 	assert.False(t, deletionTimestampPredicate.Update(event.UpdateEvent{ObjectNew: live}),
 		"must not pass a normal update on its own — GenerationChangedPredicate handles those")
+}
+
+func TestFunctionCleanupRetry(t *testing.T) {
+	t.Parallel()
+	old := fn("fn", fv1.ExecutorTypeNewdeploy, "u1")
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(old)}
+	nd := &fakeBackend{deleteErr: assert.AnError}
+	r := newReconcilerWith(crClient(), false, nd)
+	r.lastReconciled.Store(req.NamespacedName, old)
+	_, err := r.Reconcile(t.Context(), req)
+	require.ErrorIs(t, err, assert.AnError)
+	nd.deleteErr = nil
+	for range 2 {
+		_, err = r.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []string{"fn", "fn"}, nd.deleted)
+}
+
+func TestFunctionDeleteAfterSwitch(t *testing.T) {
+	t.Parallel()
+	old := fn("fn", fv1.ExecutorTypeNewdeploy, "u1")
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(old)}
+	current := fn("fn", fv1.ExecutorTypePoolmgr, "u1")
+	current.Finalizers = []string{functionFinalizer}
+	c := crClient(current)
+	require.NoError(t, c.Delete(t.Context(), current))
+	nd := &fakeBackend{deleteErr: assert.AnError}
+	pm := &fakeBackend{}
+	r := newReconcilerWith(c, true, nd)
+	r.backends[fv1.ExecutorTypePoolmgr] = pm
+	r.lastReconciled.Store(req.NamespacedName, old)
+	_, err := r.Reconcile(t.Context(), req)
+	require.ErrorIs(t, err, assert.AnError)
+	require.Empty(t, pm.deleted)
+	require.NoError(t, c.Get(t.Context(), req.NamespacedName, current))
+	require.Contains(t, current.Finalizers, functionFinalizer)
+	nd.deleteErr = nil
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	assert.Len(t, nd.deleted, 2)
+	assert.Len(t, pm.deleted, 1)
+	assert.True(t, apierrors.IsNotFound(c.Get(t.Context(), req.NamespacedName, current)))
+}
+
+func TestFunctionFinalizerReplacement(t *testing.T) {
+	t.Parallel()
+	old := fn("fn", fv1.ExecutorTypeNewdeploy, "u1")
+	old.Finalizers = []string{functionFinalizer}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(old)}
+	next := fn("fn", fv1.ExecutorTypeNewdeploy, "u2")
+	next.Finalizers = []string{functionFinalizer}
+	// A different writer completes the old deletion and recreates the name
+	// after our read but before our finalizer update.
+	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(old).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if obj.GetUID() == old.UID {
+					require.NoError(t, c.Update(ctx, obj, opts...))
+					require.NoError(t, c.Create(ctx, next))
+					return apierrors.NewConflict(fv1.SchemeGroupVersion.WithResource("functions").GroupResource(), old.Name, assert.AnError)
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	require.NoError(t, c.Delete(t.Context(), old))
+	r := newReconcilerWith(c, true, &fakeBackend{})
+	_, err := r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	got := &fv1.Function{}
+	require.NoError(t, c.Get(t.Context(), req.NamespacedName, got))
+	require.Equal(t, next.UID, got.UID)
+	assert.Contains(t, got.Finalizers, functionFinalizer)
+}
+
+func TestFunctionCacheMiss(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		readErr error
+	}{
+		{"live", nil},
+		{"read failure", assert.AnError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			old := fn("fn", fv1.ExecutorTypeNewdeploy, "u1")
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(old)}
+			nd := &fakeBackend{}
+			r := newReconcilerWith(crClient(), false, nd)
+			r.apiReader = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(old.DeepCopy()).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if tc.readErr != nil {
+							return tc.readErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).Build()
+			r.lastReconciled.Store(req.NamespacedName, old)
+			result, err := r.Reconcile(t.Context(), req)
+			assert.Empty(t, nd.deleted)
+			got, ok := r.lastReconciled.Load(req.NamespacedName)
+			assert.True(t, ok)
+			assert.Same(t, old, got)
+			require.ErrorIs(t, err, tc.readErr)
+			if tc.readErr == nil {
+				assert.Positive(t, result.RequeueAfter)
+			}
+		})
+	}
+}
+
+func TestFunctionFinalizerDrain(t *testing.T) {
+	t.Parallel()
+	f := fn("fn", fv1.ExecutorTypeNewdeploy, "u1")
+	f.Finalizers = []string{functionFinalizer}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f)}
+	c := crClient(f.DeepCopy())
+	nd := &fakeBackend{}
+	r := newReconcilerWith(c, false, nd)
+	// The API starts deletion while the cache still reports a live Function.
+	live := crClient(f.DeepCopy())
+	require.NoError(t, live.Delete(t.Context(), f))
+	r.apiReader = live
+	_, err := r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	assert.Empty(t, nd.reconciled)
+	got := &fv1.Function{}
+	require.NoError(t, c.Get(t.Context(), req.NamespacedName, got))
+	assert.Contains(t, got.Finalizers, functionFinalizer)
 }

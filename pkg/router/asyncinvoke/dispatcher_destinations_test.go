@@ -148,7 +148,7 @@ func TestProcessVersionPinnedDestinationDelivery_FallsBackNotDeadLettered(t *tes
 
 	rq := &recordingQueue{}
 	now := time.Unix(1_000_000, 0)
-	deliverer := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	deliverer := NewHTTPDelivererWithVersionCheck(srv.URL, nil, srv.Client().Transport, logr.Discard(), versionDeleted)
 	d := newTestDispatcher(rq, deliverer, now)
 
 	// The envelope fireDestination would enqueue for a Version-pinned

@@ -366,3 +366,27 @@ func forEachContainerEnv(t *testing.T, ms manifests, fn func(corev1.EnvVar)) {
 		}
 	}
 }
+
+// A tenant's binding can only grant the watch calls that the client makes.
+func TestTenantWatchRole(t *testing.T) {
+	t.Parallel()
+	const role = "fission-kubewatcher-tenant"
+	for _, mode := range []string{"static", "dynamic", "cluster"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ms := render(t, "--set", "tenancy.mode="+mode)
+			if mode == "static" {
+				require.Nil(t, ms.find("ClusterRole", role))
+				return
+			}
+			cr := findAs[rbacv1.ClusterRole](t, ms, "ClusterRole", role)
+			require.ElementsMatch(t, []rbacv1.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{"pods", "services", "replicationcontrollers"}, Verbs: []string{"watch"}},
+				{APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: []string{"watch"}},
+			}, cr.Rules)
+			for _, m := range ms.ofKind("ClusterRoleBinding") {
+				require.NotEqual(t, role, decodeAs[rbacv1.ClusterRoleBinding](t, &m).RoleRef.Name)
+			}
+		})
+	}
+}

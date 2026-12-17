@@ -5,6 +5,7 @@
 package fetcher
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,7 +52,7 @@ func TestMakeVolumeDir(t *testing.T) {
 	assert.True(t, info.IsDir())
 }
 
-func TestRename(t *testing.T) {
+func TestPublishFetch(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	// rename is confined to the shared volume; src and dst live under it.
@@ -60,11 +61,20 @@ func TestRename(t *testing.T) {
 	dst := filepath.Join(dir, "dst")
 	require.NoError(t, os.WriteFile(src, []byte("x"), 0600))
 
-	require.NoError(t, f.rename(src, dst))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, f.publishFetch(ctx, src, dst), context.Canceled)
+	require.NoFileExists(t, dst)
+	require.Error(t, f.publishFetch(t.Context(), filepath.Join(dir, "ghost"), dst), "publishing a missing file must error")
+	require.NoError(t, f.publishFetch(t.Context(), src, dst))
 	_, err := os.Stat(dst)
 	assert.NoError(t, err)
 
-	require.Error(t, f.rename(filepath.Join(dir, "ghost"), dst), "renaming a missing file must error")
+	require.NoError(t, os.WriteFile(src, []byte("later"), 0600))
+	require.NoError(t, f.publishFetch(t.Context(), src, dst))
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	assert.Equal(t, "x", string(got))
 }
 
 func TestHTTPClientForURL(t *testing.T) {

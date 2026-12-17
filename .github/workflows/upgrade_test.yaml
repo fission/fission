@@ -206,9 +206,10 @@ jobs:
         if: ${{ env.SKIP_LEG != '1' }}
         run: |
           set -euo pipefail
+          # Read through EOF so Helm cannot hit SIGPIPE under pipefail.
           adopt=$(helm template fission "$GITHUB_WORKSPACE/charts/fission-all" \
             --namespace ${{ env.FISSION_NAMESPACE }} --set ${{ env.HELM_VARS_HEAD }} \
-            | awk '/name: ADOPT_SECRETS$/{getline; sub(/^[[:space:]]*value:[[:space:]]*/,""); gsub(/"/,""); print; exit}')
+            | awk '!found && /name: ADOPT_SECRETS$/ {getline; sub(/^[[:space:]]*value:[[:space:]]*/,""); gsub(/"/,""); print; found=1}')
           echo "HEAD chart adopt list: '${adopt}'"
           if [ -z "$adopt" ]; then
             echo "chart rendered no ADOPT_SECRETS; the migration hook would be a no-op"

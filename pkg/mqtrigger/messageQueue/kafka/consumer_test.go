@@ -100,7 +100,7 @@ func TestKafkaMsgHandler(t *testing.T) {
 			fnUrl:          srv.URL,
 			httpClient:     srv.Client(),
 		}
-		ch.kafkaMsgHandler(&sarama.ConsumerMessage{Value: []byte("hello")})
+		require.NoError(t, ch.kafkaMsgHandler(t.Context(), &sarama.ConsumerMessage{Value: []byte("hello")}))
 	})
 
 	t.Run("non-200 response is sent to the error topic", func(t *testing.T) {
@@ -124,7 +124,7 @@ func TestKafkaMsgHandler(t *testing.T) {
 			fnUrl:      srv.URL,
 			httpClient: srv.Client(),
 		}
-		ch.kafkaMsgHandler(&sarama.ConsumerMessage{Value: []byte("hello")})
+		require.NoError(t, ch.kafkaMsgHandler(t.Context(), &sarama.ConsumerMessage{Value: []byte("hello")}))
 	})
 
 	t.Run("unreachable function exhausts retries and reports to error topic", func(t *testing.T) {
@@ -143,7 +143,7 @@ func TestKafkaMsgHandler(t *testing.T) {
 			fnUrl:      "http://127.0.0.1:1/nope",
 			httpClient: http.DefaultClient,
 		}
-		ch.kafkaMsgHandler(&sarama.ConsumerMessage{Value: []byte("hello")})
+		require.NoError(t, ch.kafkaMsgHandler(t.Context(), &sarama.ConsumerMessage{Value: []byte("hello")}))
 	})
 }
 
@@ -154,7 +154,7 @@ func TestErrorHandler(t *testing.T) {
 		defer func() { require.NoError(t, producer.Close()) }()
 
 		tr := nameRefTrigger()
-		errorHandler(logr.Discard(), tr, producer, tr.Spec.ResponseTopic, assert.AnError, nil)
+		require.NoError(t, errorHandler(logr.Discard(), tr, producer, tr.Spec.ResponseTopic, assert.AnError, nil))
 	})
 
 	t.Run("no-ops when no error topic is configured", func(t *testing.T) {
@@ -163,6 +163,6 @@ func TestErrorHandler(t *testing.T) {
 
 		tr := nameRefTrigger()
 		tr.Spec.ErrorTopic = ""
-		errorHandler(logr.Discard(), tr, producer, "http://fn", assert.AnError, nil)
+		require.NoError(t, errorHandler(logr.Discard(), tr, producer, "http://fn", assert.AnError, nil))
 	})
 }

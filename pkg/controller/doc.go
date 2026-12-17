@@ -35,6 +35,6 @@
 // memory state is therefore keyed by req.NamespacedName, which is available on
 // a NotFound (the object UID is not).
 //
-// Register applies predicate.GenerationChangedPredicate so a Reconciler is not
+// Register applies GenerationOrUIDChanged so a Reconciler is not
 // re-queued by its own status writes; see Register.
 package controller

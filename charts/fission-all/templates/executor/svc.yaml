@@ -12,3 +12,27 @@ spec:
       targetPort: 8888
   selector:
     svc: executor
+    {{- if gt (int .Values.executor.replicas) 1 }}
+    # Keep the selector controller responsible for retiring its old slices
+    # on upgrade. No replica has this label. The leader publishes below.
+    fission.io/executor-routing: selector
+  {{- end }}
+{{- if gt (int .Values.executor.replicas) 1 }}
+{{- range $family := list "IPv4" "IPv6" }}
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: executor-leader-{{ lower $family }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    kubernetes.io/service-name: executor
+    endpointslice.kubernetes.io/managed-by: executor.fission.io
+addressType: {{ $family }}
+ports:
+  - port: 8888
+    protocol: TCP
+    name: ""
+endpoints: []
+{{- end }}
+{{- end }}

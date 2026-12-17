@@ -113,8 +113,8 @@ type HTTPTriggerSet struct {
 // initIncrementalRoutes wires the route table and feature-config source for the
 // incremental route path (the only production path). Must be called before
 // subscribeRouter / the Manager starts.
-func (ts *HTTPTriggerSet) initIncrementalRoutes() {
-	ts.routeTable = routetable.New()
+func (ts *HTTPTriggerSet) initIncrementalRoutes(isTenant func(string) bool) {
+	ts.routeTable = routetable.NewWithMembership(isTenant)
 	ts.featureConfigFn = config.GetFeatureConfig
 }
 
@@ -452,6 +452,9 @@ func triggerConfigError(trigger *fv1.HTTPTrigger) (reason string, err error) {
 // expectation). The incremental apply path runs on every reconciled
 // trigger/function event, so the fast path is what keeps API traffic bounded.
 func (ts *HTTPTriggerSet) markTriggerCondition(ctx context.Context, trigger *fv1.HTTPTrigger, status metav1.ConditionStatus, reason, admittedMessage, readyMessage string) {
+	if ts.routeTable != nil && !ts.routeTable.AdmitsNamespace(trigger.Namespace) {
+		return
+	}
 	if ts.fissionClient == nil {
 		return // unit-test wiring without a real client
 	}

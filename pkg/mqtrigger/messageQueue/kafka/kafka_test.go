@@ -12,9 +12,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -184,35 +188,182 @@ func TestGetTLSConfig(t *testing.T) {
 	})
 }
 
-// fakeConsumerGroup is a no-op sarama.ConsumerGroup for subscription lifecycle tests.
-type fakeConsumerGroup struct{ closed bool }
-
-func (f *fakeConsumerGroup) Consume(context.Context, []string, sarama.ConsumerGroupHandler) error {
-	return nil
+type lifecycleGroup struct {
+	sarama.ConsumerGroup
+	consume func(context.Context, sarama.ConsumerGroupHandler) error
+	closed  atomic.Int32
 }
-func (f *fakeConsumerGroup) Errors() <-chan error      { return nil }
-func (f *fakeConsumerGroup) Close() error              { f.closed = true; return nil }
-func (f *fakeConsumerGroup) Pause(map[string][]int32)  {}
-func (f *fakeConsumerGroup) Resume(map[string][]int32) {}
-func (f *fakeConsumerGroup) PauseAll()                 {}
-func (f *fakeConsumerGroup) ResumeAll()                {}
+
+func (g *lifecycleGroup) Errors() <-chan error { return nil }
+func (g *lifecycleGroup) Close() error         { g.closed.Add(1); return nil }
+func (g *lifecycleGroup) Consume(ctx context.Context, _ []string, ch sarama.ConsumerGroupHandler) error {
+	return g.consume(ctx, ch)
+}
+
+type lifecycleProducer struct {
+	sarama.SyncProducer
+	closed atomic.Int32
+}
+
+func (p *lifecycleProducer) Close() error { p.closed.Add(1); return nil }
+
+type lifecycleSession struct{ sarama.ConsumerGroupSession }
+
+func (lifecycleSession) MemberID() string           { return "test" }
+func (lifecycleSession) GenerationID() int32        { return 1 }
+func (lifecycleSession) Claims() map[string][]int32 { return nil }
 
 func TestKafkaSubscription(t *testing.T) {
 	t.Parallel()
-	cg := &fakeConsumerGroup{}
-	_, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	sub := &KafkaSubscription{cancel: cancel, consumer: cg, done: done}
+	for _, scenario := range []string{"startup cancellation", "setup error", "rebalance", "leader loss"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			producer := &lifecycleProducer{}
+			group := &lifecycleGroup{}
+			setupErr := errors.New("setup failed")
+			group.consume = func(ctx context.Context, handler sarama.ConsumerGroupHandler) error {
+				switch scenario {
+				case "startup cancellation":
+					cancel()
+					return ctx.Err()
+				case "setup error":
+					return setupErr
+				}
+				session := lifecycleSession{}
+				for range 2 {
+					if err := handler.Setup(session); err != nil {
+						return err
+					}
+					if err := handler.Cleanup(session); err != nil {
+						return err
+					}
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
+			sub, err := k.startSubscription(ctx, nameRefTrigger(), group, producer, time.Minute)
+			switch scenario {
+			case "startup cancellation":
+				require.ErrorIs(t, err, context.Canceled)
+				require.Nil(t, sub)
+			case "setup error":
+				require.ErrorIs(t, err, setupErr)
+				require.Nil(t, sub)
+			default:
+				require.NoError(t, err)
+				require.NotNil(t, sub)
+				if scenario == "leader loss" {
+					cancel()
+					<-sub.Done()
+				}
+				var wg sync.WaitGroup
+				for range 4 {
+					wg.Go(func() { assert.NoError(t, k.Unsubscribe(sub)) })
+				}
+				wg.Wait()
+				<-sub.Done()
+			}
+			assert.Equal(t, int32(1), group.closed.Load())
+			assert.Equal(t, int32(1), producer.closed.Load())
+		})
+	}
+}
 
-	assert.Equal(t, (<-chan struct{})(done), sub.Done())
+func TestKafkaSubscriptionInvalidReference(t *testing.T) {
+	t.Parallel()
+	tr := nameRefTrigger()
+	tr.Spec.FunctionReference.Type = "invalid"
+	_, err := (Kafka{}).Subscribe(t.Context(), tr)
+	require.ErrorContains(t, err, "unsupported function reference")
+}
 
-	require.NoError(t, sub.Stop())
-	assert.True(t, cg.closed, "Stop should close the consumer group")
+type assignedSession struct {
+	lifecycleSession
+	ctx context.Context
+}
 
-	// Kafka.Unsubscribe delegates to Subscription.Stop.
-	cg2 := &fakeConsumerGroup{}
-	_, cancel2 := context.WithCancel(t.Context())
-	sub2 := &KafkaSubscription{cancel: cancel2, consumer: cg2, done: make(chan struct{})}
-	require.NoError(t, Kafka{}.Unsubscribe(sub2))
-	assert.True(t, cg2.closed)
+func (s assignedSession) Context() context.Context { return s.ctx }
+func (assignedSession) Claims() map[string][]int32 { return map[string][]int32{"in": {10, 11}} }
+
+type assignedClaim struct {
+	deliveryClaim
+	partition int32
+}
+
+func (c assignedClaim) Partition() int32 { return c.partition }
+
+func TestKafkaReadyAfterAllClaims(t *testing.T) {
+	t.Parallel()
+	ch := NewMqtConsumerGroupHandler(sarama.V3_6_0_0, logr.Discard(), nameRefTrigger(), nil, "http://router")
+	session := assignedSession{ctx: t.Context()}
+	require.NoError(t, ch.Setup(session))
+	defer func() { assert.NoError(t, ch.Cleanup(session)) }()
+	messages := make(chan *sarama.ConsumerMessage)
+	close(messages)
+	for _, partition := range session.Claims()["in"] {
+		select {
+		case <-ch.ready:
+			t.Fatalf("ready before partition %d opened", partition)
+		default:
+		}
+		require.NoError(t, ch.ConsumeClaim(session, assignedClaim{deliveryClaim{messages: messages}, partition}))
+	}
+	select {
+	case <-ch.ready:
+	default:
+		t.Fatal("subscription still waiting after both claims opened")
+	}
+}
+
+func TestKafkaSubscriptionUnreadablePartition(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// The manager remains active even if one partition never becomes readable.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		defer cancel()
+		producer := &lifecycleProducer{}
+		group := &lifecycleGroup{}
+		group.consume = func(ctx context.Context, handler sarama.ConsumerGroupHandler) error {
+			session := assignedSession{ctx: ctx}
+			if err := handler.Setup(session); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return handler.Cleanup(session)
+		}
+		k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
+		start := time.Now()
+		sub, err := k.startSubscription(ctx, nameRefTrigger(), group, producer, time.Minute)
+		assert.Equal(t, time.Minute, time.Since(start))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, sub)
+		assert.NoError(t, ctx.Err(), "startup must fail before manager shutdown")
+		assert.Equal(t, int32(1), group.closed.Load())
+		assert.Equal(t, int32(1), producer.closed.Load())
+	})
+}
+
+func TestKafkaSubscriptionOutlivesStartupTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		group := &lifecycleGroup{}
+		group.consume = func(ctx context.Context, handler sarama.ConsumerGroupHandler) error {
+			session := lifecycleSession{}
+			if err := handler.Setup(session); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return handler.Cleanup(session)
+		}
+		k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
+		sub, err := k.startSubscription(t.Context(), nameRefTrigger(), group, &lifecycleProducer{}, time.Minute)
+		require.NoError(t, err)
+		<-time.After(2 * time.Minute)
+		synctest.Wait()
+		assert.Zero(t, group.closed.Load())
+		require.NoError(t, sub.Stop())
+	})
 }

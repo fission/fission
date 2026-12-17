@@ -38,9 +38,14 @@ type ConditionedObject interface {
 // want), the Update is skipped — important on hot paths where the same
 // condition is reasserted repeatedly.
 func SetConditions(ctx context.Context, log logr.Logger, c client.Client, obj ConditionedObject, want ...metav1.Condition) {
-	if len(want) == 0 {
-		return
+	if err := UpdateConditions(ctx, c, obj, want...); err != nil {
+		log.V(1).Info("status update failed", "name", obj.GetName(), "namespace", obj.GetNamespace(), "error", err)
 	}
+}
+
+// UpdateConditions returns write errors to reconcilers that need a retry
+// even if no further spec changes arrive. Retry with a freshly read object.
+func UpdateConditions(ctx context.Context, c client.Client, obj ConditionedObject, want ...metav1.Condition) error {
 	gen := obj.GetGeneration()
 	changed := false
 	for i := range want {
@@ -50,9 +55,7 @@ func SetConditions(ctx context.Context, log logr.Logger, c client.Client, obj Co
 		}
 	}
 	if !changed {
-		return
+		return nil
 	}
-	if err := c.Status().Update(ctx, obj); err != nil {
-		log.V(1).Info("status update failed", "name", obj.GetName(), "namespace", obj.GetNamespace(), "error", err)
-	}
+	return c.Status().Update(ctx, obj)
 }

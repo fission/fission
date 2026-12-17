@@ -59,8 +59,12 @@ type SetOptions struct {
 
 // Page is an opaque forward-only pagination cursor.
 type Page struct {
-	Token string // "" means the first page.
-	Limit int    // 0 means the driver default.
+	// DeadLetterID restricts Queue.DeadLetters to one durable ID before
+	// pagination. Other operations ignore it. Older stores may ignore it
+	// too, so callers must verify the returned ID.
+	DeadLetterID string `json:"deadLetterID,omitempty"`
+	Token        string // "" means the first page.
+	Limit        int    // 0 means the driver default.
 }
 
 // KeyPage is a page of KV keys under a prefix.

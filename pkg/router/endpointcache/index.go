@@ -10,12 +10,15 @@
 package endpointcache
 
 import (
-	"fmt"
+	"net"
 	"net/url"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -87,7 +90,8 @@ type (
 	// function's endpoint list copy-on-write; reads are a shard RLock plus an
 	// atomic pointer load.
 	Index struct {
-		shards [shardCount]indexShard
+		shards   [shardCount]indexShard
+		registry sync.Map // counterKey to weak.Pointer[podCounter]
 		// size tracks the number of functions with at least one slice.
 		size atomic.Int64
 		// quarantineTTL is DefaultQuarantineTTL unless narrowed in tests.
@@ -102,6 +106,9 @@ type (
 	fnEntry struct {
 		// mu serializes slice-event rebuilds for this function only.
 		mu sync.Mutex
+		// The registry outlives this entry if the final slice disappears.
+		registry *sync.Map
+		key      FnKey
 		// slices holds each owning slice's endpoints, keyed by slice
 		// namespace/name, so per-slice add/update/delete events merge without
 		// a lister query.
@@ -248,7 +255,7 @@ func endpointsFromSlice(es *discoveryv1.EndpointSlice) []Endpoint {
 		if sep.TargetRef != nil && sep.TargetRef.Kind == "Pod" {
 			podUID = sep.TargetRef.UID
 		}
-		address := fmt.Sprintf("%s:%d", sep.Addresses[0], port)
+		address := net.JoinHostPort(sep.Addresses[0], strconv.Itoa(int(port)))
 		// Parse once per slice event so the per-request hot path stays
 		// allocation-free; address is IP:port, so this cannot fail in
 		// practice — a parse error just drops the endpoint.
@@ -267,9 +274,8 @@ func endpointsFromSlice(es *discoveryv1.EndpointSlice) []Endpoint {
 }
 
 // ApplySlice upserts one slice's endpoints and atomically swaps the function's
-// merged list. ApplySlice and DeleteSlice assume callers are serialized per
-// slice (today: the single informer event handler) — concurrent feeders could
-// interleave the shard lookup and the entry rebuild and lose an update.
+// merged list. Events for one slice arrive in order, but different namespace
+// informers may update the same function concurrently.
 func (ix *Index) ApplySlice(es *discoveryv1.EndpointSlice) {
 	key, ok := fnKeyForSlice(es)
 	if !ok {
@@ -282,15 +288,20 @@ func (ix *Index) ApplySlice(es *discoveryv1.EndpointSlice) {
 	e, exists := s.m[key]
 	if !exists {
 		e = &fnEntry{
+			registry: &ix.registry,
+			key:      key,
 			slices:   make(map[string][]Endpoint),
 			counters: make(map[types.UID]*atomic.Int64),
 		}
 		s.m[key] = e
 		ix.size.Add(1)
 	}
+	// Lock in the same order as DeleteSlice's recheck and RemoveNamespace.
+	// If the shard were unlocked first, either could unlink e before the
+	// update, leaving the new slice in a detached entry.
+	e.mu.Lock()
 	s.mu.Unlock()
 
-	e.mu.Lock()
 	e.slices[sliceKey] = endpointsFromSlice(es)
 	// Any slice event for this function lifts quarantines (and pending
 	// strikes): dead endpoints have been (or are being) removed by the slice
@@ -394,6 +405,41 @@ func (ix *Index) RemoveNamespace(ns string) {
 	}
 }
 
+type counterKey struct {
+	fn  FnKey
+	uid types.UID
+}
+
+// Keep the counter out of the tiny allocator so GC can reclaim it independently.
+type podCounter struct {
+	active atomic.Int64
+	_      [8]byte
+}
+
+// Old snapshots and release closures keep the counter alive across a gap
+// in slice membership. The index itself holds only a weak reference here.
+func (e *fnEntry) counterFor(uid types.UID) *atomic.Int64 {
+	key := counterKey{e.key, uid}
+	registry := e.registry
+	for {
+		if old, ok := registry.Load(key); ok {
+			if c := old.(weak.Pointer[podCounter]).Value(); c != nil {
+				return &c.active
+			}
+			registry.CompareAndDelete(key, old)
+		}
+		c := new(podCounter)
+		ref := weak.Make(c)
+		if _, loaded := registry.LoadOrStore(key, ref); loaded {
+			continue
+		}
+		runtime.AddCleanup(c, func(k counterKey) {
+			registry.CompareAndDelete(k, ref)
+		}, key)
+		return &c.active
+	}
+}
+
 // rebuildLocked re-merges the per-slice endpoint lists into the copy-on-write
 // snapshot, attaching each pod's shared in-flight counter (created on first
 // sight, pruned when the pod leaves every slice). Caller holds e.mu.
@@ -406,10 +452,10 @@ func (e *fnEntry) rebuildLocked() {
 	live := make(map[types.UID]struct{}, n)
 	for _, eps := range e.slices {
 		for _, ep := range eps {
-			if e.counters != nil && ep.PodUID != "" {
+			if ep.PodUID != "" {
 				c, ok := e.counters[ep.PodUID]
 				if !ok {
-					c = &atomic.Int64{}
+					c = e.counterFor(ep.PodUID)
 					e.counters[ep.PodUID] = c
 				}
 				ep.inflight = c

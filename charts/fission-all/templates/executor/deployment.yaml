@@ -44,11 +44,25 @@ spec:
         args: ["--executorPort", "8888"]
         env:
         - name: LEADER_ELECTION_ENABLED
-          value: {{ .Values.executor.leaderElection.enabled | default false | quote }}
+          value: {{ include "executor.leaderElection" . | quote }}
+        {{- if gt (int .Values.executor.replicas) 1 }}
+        - name: EXECUTOR_SERVICE_POD_IPS
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIPs
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+        {{- end }}
         - name: POD_NAME
           valueFrom:
             fieldRef:
               fieldPath: metadata.name
+        {{- if .Values.executor.reapRouterAdmissions }}
+        - name: REAP_ROUTER_ADMISSIONS
+          value: "true"
+        {{- end }}
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
@@ -159,7 +173,7 @@ spec:
           {{- toYaml .Values.executor.resources | nindent 10 }}
         readinessProbe:
           httpGet:
-            path: "/readyz"
+            path: {{ ternary "/replica-readyz" "/readyz" (gt (int .Values.executor.replicas) 1) | quote }}
             port: 8888
           initialDelaySeconds: 1
           periodSeconds: 1
@@ -168,6 +182,7 @@ spec:
           httpGet:
             path: "/healthz"
             port: 8888
+          timeoutSeconds: {{ .Values.executor.livenessTimeoutSeconds }}
           initialDelaySeconds: 35
           periodSeconds: 5
         {{- if or .Values.runtimePodSpec.enabled .Values.coverage.enabled }}

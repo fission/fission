@@ -24,6 +24,10 @@ var (
 	errStreamMaxDuration = errors.New("stream aborted: max duration")
 )
 
+// streamWatchdogKey records the policy selected for this request. The
+// resolver can read a newer Function while a deployment changes modes.
+type streamWatchdogKey struct{}
+
 // setupStreamContext scopes a streaming request to (a) a max-duration ceiling
 // (if any) and (b) an idle Watchdog re-armed on each upstream chunk. Both
 // cancel the request context, which tears the upstream connection down. The
@@ -53,7 +57,7 @@ func (fh *functionHandler) setupStreamContext(request *http.Request, policy prox
 	// a streaming function that accepts the connection but never responds is
 	// aborted at the idle window rather than hanging until the client disconnects.
 	watchdog.Start()
-	return request.WithContext(ctx), watchdog, cancel
+	return request.WithContext(context.WithValue(ctx, streamWatchdogKey{}, true)), watchdog, cancel
 }
 
 // onStreamResponse wires the streaming response: it arms the idle Watchdog, wraps
@@ -66,12 +70,12 @@ func (fh *functionHandler) onStreamResponse(ctx context.Context, rrt *RetryingRo
 	// environment-agnostic replacement for the legacy WebsocketFsvc reaper skip.
 	// Covers SSE/chunked and WebSocket alike (ServeHTTP blocks until the socket
 	// closes, so the handler defer untaps at the right time).
-	if fh.function.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
+	if fn := rrt.accountingFunction(); fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
 		interval := rrt.policy.idleTimeout / 2
 		if interval <= 0 || interval > 30*time.Second {
 			interval = 30 * time.Second
 		}
-		fh.startKeepaliveHeartbeat(ctx, fh.function, rrt.tapURL, interval)
+		fh.startKeepaliveHeartbeat(ctx, fn, rrt.tapURL, interval)
 	}
 
 	// A hijacked WebSocket (101) keeps resp.Body as an io.ReadWriteCloser that

@@ -145,3 +145,18 @@ func TestGetFunctionOCIArchiveMissingPackage(t *testing.T) {
 	require.NoError(t, err, "a deleted package must fall back to Path A (the fetcher reports it precisely)")
 	assert.Nil(t, got)
 }
+
+func TestPoolImplicitPackageNamespace(t *testing.T) {
+	t.Parallel()
+	fn, env, pkg := ociEligibilityFixtures(2, nil, nil, fv1.Archive{Type: fv1.ArchiveTypeOCI, OCI: &fv1.OCIArchive{Image: "registry/team:v1"}})
+	fn.Spec.Package.PackageRef.Namespace = ""
+	other := pkg.DeepCopy()
+	other.Namespace = "default"
+	other.Spec.Deployment.OCI.Image = "registry/other:v1"
+	gpm := &GenericPoolManager{logger: logr.Discard(), fissionClient: fissionfake.NewSimpleClientset(pkg, other)}
+	pool, err := gpm.getFunctionOCIPool(t.Context(), fn, env)
+	require.NoError(t, err)
+	require.NotNil(t, pool)
+	assert.Equal(t, "registry/team:v1", pool.archive.Image)
+	assert.Empty(t, fn.Spec.Package.PackageRef.Namespace)
+}

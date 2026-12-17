@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fission/fission/pkg/builder"
 	"github.com/fission/fission/pkg/svcinfo"
 	"github.com/fission/fission/pkg/utils"
 )
@@ -37,17 +38,37 @@ const (
 	builderBuildTimeout = 15 * time.Minute
 )
 
-// buildRequest / buildResponse mirror pkg/builder.PackageBuild{Request,Response}.
-// They are kept local so the CLI need not import the heavy pkg/builder; the
-// fields are a stable wire contract.
-type buildRequest struct {
-	SrcPkgFilename string `json:"srcPkgFilename"`
-	BuildCommand   string `json:"command"`
-}
+type buildRequest = builder.PackageBuildRequest
+type buildResponse = builder.PackageBuildResponse
 
-type buildResponse struct {
-	ArtifactFilename string `json:"artifactFilename"`
-	BuildLogs        string `json:"buildLogs"`
+// A local build has no builder manager. Check the image owner's approval
+// before sending a request, even when the image contains an older builder.
+func localBuilderImage(ctx context.Context, rt localRuntime, image, command string) (string, error) {
+	if _, _, err := builder.ResolveBuildCommand(command, ""); err == nil {
+		return image, nil
+	}
+	id, env, err := rt.InspectImage(ctx, image)
+	if err != nil {
+		return "", fmt.Errorf("checking builder image approval: %w", err)
+	}
+	if id == "" {
+		return "", fmt.Errorf("missing builder image ID")
+	}
+	var approved string
+	found := false
+	for _, entry := range env {
+		if value, ok := strings.CutPrefix(entry, "FISSION_BUILDER_COMMAND="); ok {
+			if found {
+				return "", fmt.Errorf("multiple FISSION_BUILDER_COMMAND entries in builder image")
+			}
+			approved, found = value, true
+		}
+	}
+	if _, _, err := builder.ResolveBuildCommand(command, approved); err != nil {
+		return "", fmt.Errorf("checking FISSION_BUILDER_COMMAND in builder image: %w", err)
+	}
+	// A tag can move between inspection and container creation.
+	return id, nil
 }
 
 // runBuilder compiles cfg.codePath with the env's builder image, reproducing
@@ -75,9 +96,13 @@ func runBuilder(ctx context.Context, rt localRuntime, cfg runConfig, dstDeploy s
 	if err := rt.PullImage(ctx, cfg.builderImage); err != nil {
 		return fmt.Errorf("pulling builder image %q: %w", cfg.builderImage, err)
 	}
+	image, err := localBuilderImage(ctx, rt, cfg.builderImage, cfg.buildCommand)
+	if err != nil {
+		return err
+	}
 	step(stderr, "Building with %s ...", cfg.builderImage)
 	id, err := rt.StartContainer(ctx, containerSpec{
-		Image:  cfg.builderImage,
+		Image:  image,
 		Mounts: []bindMount{{HostDir: sharedDir, ContainerDir: builderSharedPath}},
 		Ports:  []portMapping{{Host: hostPort, Container: builderPort}},
 		// The builder image's default CMD does not start the builder server;
@@ -105,16 +130,36 @@ func runBuilder(ctx context.Context, rt localRuntime, cfg runConfig, dstDeploy s
 		return fmt.Errorf("builder returned no artifact")
 	}
 
-	// The artifact name comes from the builder container's response; validate it
-	// stays under sharedDir (no traversal) before reading it.
-	artifactPath, err := utils.RootJoin(sharedDir, resp.ArtifactFilename)
-	if err != nil {
-		return fmt.Errorf("builder returned an unsafe artifact path %q: %w", resp.ArtifactFilename, err)
-	}
-	if err := copyTree(artifactPath, dstDeploy); err != nil {
+	if err := collectArtifact(sharedDir, resp.ArtifactFilename, dstDeploy); err != nil {
 		return fmt.Errorf("collecting build artifact: %w", err)
 	}
 	return nil
+}
+
+// Resolve the artifact itself through the shared root. A clean name can
+// still refer to a symlink, including in an intermediate directory.
+func collectArtifact(sharedDir, name, dst string) error {
+	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+		return fmt.Errorf("unsafe artifact path %q", name)
+	}
+	shared, err := os.OpenRoot(sharedDir)
+	if err != nil {
+		return err
+	}
+	defer shared.Close()
+	info, err := shared.Stat(name)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		root, err := shared.OpenRoot(name)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return copyDirectory(root, dst)
+	}
+	return copyRootFile(shared, name, dst)
 }
 
 // postBuild POSTs the build request to the builder and decodes its response.
@@ -167,6 +212,10 @@ func copyTree(src, dst string) error {
 		return err
 	}
 	defer root.Close()
+	return copyDirectory(root, dst)
+}
+
+func copyDirectory(root *os.Root, dst string) error {
 	return fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -175,17 +224,24 @@ func copyTree(src, dst string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		in, err := root.Open(p) // os.Root refuses a symlink that escapes src
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		return writeStream(in, target, fi.Mode())
+		return copyRootFile(root, p, target)
 	})
+}
+
+func copyRootFile(root *os.Root, name, dst string) error {
+	info, err := root.Stat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("expected a regular file at %q", name)
+	}
+	in, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	return writeStream(in, dst, info.Mode())
 }
 
 // copyFile copies a single file (the user's own --code; trusted) to dst.

@@ -5,15 +5,24 @@
 package _package
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	ktesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/driver/dummy"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
@@ -386,4 +395,240 @@ func TestUpdatePackageDeploySecretRotate(t *testing.T) {
 	require.NotNil(t, got.Spec.Deployment.SecretRef)
 	assert.Equal(t, "creds-v2", got.Spec.Deployment.SecretRef.Name)
 	assert.Equal(t, "https://repo.example.invalid/a.zip", got.Spec.Deployment.URL, "url untouched")
+}
+
+func TestPackageUpdateTarget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		change func(*fv1.Package)
+	}{
+		{"replacement", func(p *fv1.Package) { p.UID = "replacement" }},
+		{"spec edit", func(p *fv1.Package) { p.Generation++; p.Spec.BuildCommand = "other" }},
+		{"deletion", func(p *fv1.Package) { now := metav1.Now(); p.DeletionTimestamp = &now }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			original := &fv1.Package{Name: "p", Namespace: "default", UID: "original", Generation: 1}
+			live := original.DeepCopy()
+			tc.change(live)
+			fc := fissionfake.NewSimpleClientset(live) //nolint:staticcheck
+			in := dummy.TestFlagSet()
+			in.SetString(flagkey.PkgBuildCmd, "new")
+			_, err := UpdatePackage(in, cmd.Client{FissionClientSet: fc}, "", original)
+			require.Error(t, err)
+			got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, live, got)
+		})
+	}
+}
+
+func TestRebuildConflict(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		status fv1.BuildStatus
+		reject bool
+	}{
+		{"status advanced", fv1.BuildStatusSucceeded, true},
+		{"unrelated update", fv1.BuildStatusFailed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pkg := &fv1.Package{Name: "p", Namespace: "default", Status: fv1.PackageStatus{BuildStatus: fv1.BuildStatusFailed}}
+			fc := fissionfake.NewSimpleClientset(pkg) //nolint:staticcheck
+			attempts := 0
+			fc.PrependReactor("update", "packages", func(a ktesting.Action) (bool, runtime.Object, error) {
+				attempts++
+				if attempts > 1 {
+					return false, nil, nil
+				}
+				live := pkg.DeepCopy()
+				live.Status.BuildStatus = tc.status
+				live.Labels = map[string]string{"keep": "yes"}
+				require.NoError(t, fc.Tracker().Update(a.GetResource(), live, live.Namespace))
+				return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), "p", nil)
+			})
+			_, err := updatePackageStatus(t.Context(), cmd.Client{FissionClientSet: fc}, pkg, fv1.BuildStatusPending, fv1.BuildStatusFailed)
+			want := fv1.BuildStatusPending
+			if tc.reject {
+				require.Error(t, err)
+				want = tc.status
+			} else {
+				require.NoError(t, err)
+			}
+			got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, want, got.Status.BuildStatus)
+			assert.Equal(t, "yes", got.Labels["keep"])
+		})
+	}
+}
+
+func TestPackageReferenceUpdate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		change func(*fv1.Function)
+		want   string
+	}{
+		{"unchanged", func(*fv1.Function) {}, "2"},
+		{"reassigned", func(f *fv1.Function) { f.Spec.Package.PackageRef.Name = "other" }, "1"},
+		{"replaced", func(f *fv1.Function) { f.UID = "other" }, "1"},
+		{"newer stamp", func(f *fv1.Function) { f.Spec.Package.PackageRef.ResourceVersion = "3" }, "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := &fv1.Function{Name: "f", Namespace: "default", UID: "original"}
+			fn.Spec.Package.PackageRef = fv1.PackageRef{Namespace: "default", Name: "p", ResourceVersion: "1"}
+			live := fn.DeepCopy()
+			tc.change(live)
+			fc := fissionfake.NewSimpleClientset(live) //nolint:staticcheck
+			meta := &metav1.ObjectMeta{Name: "p", Namespace: "default", ResourceVersion: "2"}
+			require.NoError(t, UpdateFunctionPackageResourceVersion(t.Context(), cmd.Client{FissionClientSet: fc}, meta, *fn))
+			got, err := fc.CoreV1().Functions("default").Get(t.Context(), "f", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got.Spec.Package.PackageRef.ResourceVersion)
+		})
+	}
+}
+
+func TestPackageUpdateStatusGeneration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		edit bool
+	}{
+		{"own generation", false},
+		{"concurrent generation", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pkg := &fv1.Package{Name: "p", Namespace: "default", UID: "original", Generation: 1}
+			pkg.Status.BuildStatus = fv1.BuildStatusSucceeded
+			fc := fissionfake.NewSimpleClientset(pkg) //nolint:staticcheck
+			// Emulate the API server incrementing generation and ignoring status
+			// on the spec write. A second writer may then change the spec.
+			fc.PrependReactor("update", "packages", func(a ktesting.Action) (bool, runtime.Object, error) {
+				if a.GetSubresource() != "" {
+					return false, nil, nil
+				}
+				saved := pkg.DeepCopy()
+				saved.Generation++
+				saved.Spec.BuildCommand = "new"
+				live := saved.DeepCopy()
+				if tc.edit {
+					live.Generation++
+					live.Spec.BuildCommand = "other"
+				}
+				require.NoError(t, fc.Tracker().Update(a.GetResource(), live, live.Namespace))
+				return true, saved, nil
+			})
+			in := dummy.TestFlagSet()
+			in.SetString(flagkey.PkgBuildCmd, "new")
+			_, err := UpdatePackage(in, cmd.Client{FissionClientSet: fc}, "", pkg.DeepCopy())
+			want := fv1.BuildStatusPending
+			if tc.edit {
+				require.ErrorContains(t, err, "changed during update")
+				want = fv1.BuildStatusSucceeded
+			} else {
+				require.NoError(t, err)
+			}
+			got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, want, got.Status.BuildStatus)
+		})
+	}
+}
+
+func TestCreateArchiveCleanup(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "handler.js")
+	require.NoError(t, os.WriteFile(source, []byte("handler"), 0600))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/partial" {
+			w.Header().Set("Content-Length", "100")
+		}
+		if r.URL.Path == "/missing" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("package"))
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name, input      string
+		noZip, wantError bool
+	}{
+		{"generated ZIP", source, false, false},
+		{"caller file", source, true, false},
+		{"directory", root, true, false},
+		{"checksum", server.URL + "/data", false, false},
+		{"download failure", server.URL + "/missing", false, true},
+		{"short response", server.URL + "/partial", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+			archive, err := CreateArchive(cmd.Client{}, dummy.TestFlagSet(), []string{tc.input}, tc.noZip, false, "", "", "", "default")
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				switch tc.input {
+				case source:
+					if tc.noZip {
+						assert.Equal(t, "handler", string(archive.Literal))
+					} else {
+						assert.True(t, bytes.HasPrefix(archive.Literal, []byte("PK")))
+					}
+				case root:
+					assert.True(t, bytes.HasPrefix(archive.Literal, []byte("PK")))
+				default:
+					assert.NotEmpty(t, archive.Checksum.Sum)
+				}
+			}
+			assert.FileExists(t, source)
+			entries, err := os.ReadDir(tmp)
+			require.NoError(t, err)
+			assert.Empty(t, entries)
+		})
+	}
+}
+
+func TestPrebuiltUpdate(t *testing.T) {
+	t.Parallel()
+	digest := "sha256:" + strings.Repeat("b", 64)
+	for _, mode := range []string{"deploy", "oci", "oci with environment"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			pkg := &fv1.Package{Name: "p", Namespace: "default", Generation: 2,
+				Spec:   fv1.PackageSpec{Source: fv1.Archive{Type: fv1.ArchiveTypeUrl, URL: "https://example.invalid/source"}},
+				Status: fv1.PackageStatus{BuildStatus: fv1.BuildStatusFailed, BuildLog: "failure", Conditions: []metav1.Condition{{Type: fv1.PackageConditionReady, Status: metav1.ConditionFalse, Reason: fv1.PackageReasonBuildFailed}}}}
+			fc := fissionfake.NewSimpleClientset(pkg) //nolint:staticcheck
+			in := dummy.TestFlagSet()
+			if mode == "deploy" {
+				in.SetStringSlice(flagkey.PkgDeployArchive, []string{"https://example.invalid/deploy"})
+				in.SetString(flagkey.PkgDeployChecksum, strings.Repeat("a", 64))
+			} else {
+				in.SetString(flagkey.PkgOCI, "registry/app:v1@"+digest)
+				if mode == "oci with environment" {
+					in.SetString(flagkey.PkgEnvironment, "newenv")
+				}
+			}
+			_, err := UpdatePackage(in, cmd.Client{FissionClientSet: fc}, "", pkg.DeepCopy())
+			require.NoError(t, err)
+			got, err := fc.CoreV1().Packages("default").Get(t.Context(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, fv1.BuildStatusNone, got.Status.BuildStatus)
+			assert.Empty(t, got.Status.BuildLog)
+			assert.True(t, conditions.IsTrue(got.Status.Conditions, fv1.PackageConditionReady))
+			if mode != "deploy" {
+				require.NotNil(t, got.Spec.Deployment.OCI)
+				assert.Equal(t, "registry/app:v1", got.Spec.Deployment.OCI.Image)
+				assert.Equal(t, digest, got.Spec.Deployment.OCI.Digest)
+			}
+		})
+	}
 }

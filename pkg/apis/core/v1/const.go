@@ -308,6 +308,10 @@ const (
 	// pkg/router/functionServiceMap.go's metadataKey now so the key's shape
 	// doesn't change twice.
 	FUNCTION_VERSION = "fission.io/function-version"
+	// SERVE_PENDING_ANNOTATION is set by an exclusive pool pod claim.
+	// Either publication or drain consumes it in the same patch as the
+	// served label change. A late publisher cannot undo a drain.
+	SERVE_PENDING_ANNOTATION = "fission.io/serve-pending"
 	// SERVED_LABEL gates a specialized pod's membership in its function
 	// Service: pool pods pass readiness probes before specialization, so the
 	// label is set only by the post-specialization patch — without it the
@@ -409,9 +413,10 @@ const (
 	// controller binds them to the *TenantWorkloadClusterRole below per namespace.
 	// FissionRouterSA is the router's data-plane SA, bound to
 	// RouterDataplaneTenantClusterRole for EndpointSlice + Service reads.
-	FissionExecutorSA   = "fission-executor"
-	FissionBuildermgrSA = "fission-buildermgr"
-	FissionRouterSA     = "fission-router"
+	FissionExecutorSA    = "fission-executor"
+	FissionBuildermgrSA  = "fission-buildermgr"
+	FissionKubeWatcherSA = "fission-kubewatcher"
+	FissionRouterSA      = "fission-router"
 
 	// The *TenantWorkloadClusterRole names are the fixed-name ClusterRoles
 	// (chart-rendered only in dynamic mode) holding the per-namespace rules a
@@ -428,6 +433,7 @@ const (
 	FetcherTenantWorkloadClusterRole          = "fission-fetcher-tenant-workload"
 	BuilderTenantWorkloadClusterRole          = "fission-builder-tenant-workload"
 	FetcherWebsocketTenantWorkloadClusterRole = "fission-fetcher-websocket-tenant-workload"
+	KubeWatcherTenantClusterRole              = "fission-kubewatcher-tenant"
 	RouterDataplaneTenantClusterRole          = "fission-router-dataplane-tenant"
 )
 

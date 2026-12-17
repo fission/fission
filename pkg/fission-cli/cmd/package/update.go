@@ -6,16 +6,16 @@ package _package
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
-
-	"errors"
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/cli"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
 	"github.com/fission/fission/pkg/fission-cli/cmd/spec"
@@ -130,9 +130,10 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 		}
 		// Replace the deployment archive wholesale: an OCI archive carries no
 		// literal, URL, or checksum (RFC-0001).
+		image, digest := splitImageDigest(ociImage)
 		pkg.Spec.Deployment = fv1.Archive{
 			Type: fv1.ArchiveTypeOCI,
-			OCI:  &fv1.OCIArchive{Image: ociImage},
+			OCI:  &fv1.OCIArchive{Image: image, Digest: digest},
 		}
 		needToUpdate = true
 	}
@@ -229,9 +230,6 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 			attachArchiveSecret(deployArchive, deploySecret, deployChecksum)
 		}
 		pkg.Spec.Deployment = *deployArchive
-		// Users may update the env, envNS and deploy archive at the same time,
-		// but without the source archive. In this case, we should set needToBuild to false
-		needToRebuild = false
 		needToUpdate = true
 	} else if input.IsSet(flagkey.PkgDeploySecret) {
 		// Attach, rotate, or (with an empty value) detach the credential on
@@ -268,6 +266,12 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 		return &pkg.ObjectMeta, nil
 	}
 
+	// An explicit deployment is ready to serve even if the environment
+	// changed in the same command. A retained source is for future builds.
+	prebuilt := input.IsSet(flagkey.PkgOCI) || input.IsSet(flagkey.PkgDeployArchive) || input.IsSet(flagkey.PkgCode)
+	if prebuilt {
+		needToRebuild = false
+	}
 	// Set package as pending status when needToBuild is true
 	if needToRebuild {
 		// change into pending state to trigger package build
@@ -298,53 +302,26 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 
 	packages := client.FissionClientSet.CoreV1().Packages(pkg.Namespace)
 
-	newPkg, err := util.UpdateOnConflict(input.Context(), packages, pkg.Name,
-		func(cur *fv1.Package) { cur.Spec = pkg.Spec })
+	ctx := input.Context()
+	// The desired spec was derived from pkg. A concurrent spec change
+	// invalidates that snapshot, but metadata and status writes can be retried.
+	newPkg, err := writePackage(ctx, client, pkg, func(cur *fv1.Package) (*fv1.Package, error) {
+		cur.Spec = pkg.Spec
+		return packages.Update(ctx, cur, metav1.UpdateOptions{})
+	})
 	if err != nil {
 		return nil, fmt.Errorf("update package: %w", err)
 	}
 
-	// A package switched to an OCI deployment archive needs no build, but a
-	// stale build status from its previous life (a failed source build, say)
-	// would make the fetcher refuse to serve it. Reset it through the
-	// /status subresource — the spec Update above cannot touch status.
-	if newPkg.Spec.Deployment.OCI != nil {
-		switch newPkg.Status.BuildStatus {
-		case fv1.BuildStatusFailed, fv1.BuildStatusPending, fv1.BuildStatusRunning:
-			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				fresh, gerr := packages.Get(input.Context(), pkg.Name, metav1.GetOptions{})
-				if gerr != nil {
-					return gerr
-				}
-				fresh.Status.BuildStatus = fv1.BuildStatusNone
-				fresh.Status.BuildLog = ""
-				fresh.Status.LastUpdateTimestamp = metav1.Time{Time: time.Now().UTC()}
-				var uerr error
-				newPkg, uerr = packages.UpdateStatus(input.Context(), fresh, metav1.UpdateOptions{})
-				return uerr
-			}); err != nil {
-				return nil, fmt.Errorf("reset package build status for oci archive: %w", err)
-			}
-		}
-	}
-
-	// The rebuild trigger (BuildStatusPending) is a status write; with the
-	// /status subresource the spec Update above ignores it, so persist it
-	// separately through UpdateStatus (also conflict-retried).
+	// The spec write may advance generation. Use its response as the target
+	// of the separate status write, including on conflict retries.
 	if needToRebuild {
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			fresh, gerr := packages.Get(input.Context(), pkg.Name, metav1.GetOptions{})
-			if gerr != nil {
-				return gerr
-			}
-			fresh.Status.BuildStatus = fv1.BuildStatusPending
-			fresh.Status.LastUpdateTimestamp = metav1.Time{Time: time.Now().UTC()}
-			var uerr error
-			newPkg, uerr = packages.UpdateStatus(input.Context(), fresh, metav1.UpdateOptions{})
-			return uerr
-		}); err != nil {
-			return nil, fmt.Errorf("update package status: %w", err)
-		}
+		newPkg, err = updatePackageStatus(ctx, client, newPkg, fv1.BuildStatusPending, "")
+	} else if prebuilt && !newPkg.Spec.Deployment.IsEmpty() {
+		newPkg, err = updatePackageStatus(ctx, client, newPkg, fv1.BuildStatusNone, "")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("update package status: %w", err)
 	}
 
 	fmt.Printf("Package '%v' updated\n", newPkg.GetName())
@@ -357,9 +334,24 @@ func UpdateFunctionPackageResourceVersion(ctx context.Context, client cmd.Client
 
 	// update resource version of package reference of functions that shared the same package
 	for _, fn := range fnList {
-		rv := pkgMeta.ResourceVersion
-		_, err := util.UpdateOnConflict(ctx, client.FissionClientSet.CoreV1().Functions(fn.Namespace), fn.Name,
-			func(cur *fv1.Function) { cur.Spec.Package.PackageRef.ResourceVersion = rv })
+		functions := client.FissionClientSet.CoreV1().Functions(fn.Namespace)
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			cur, err := functions.Get(ctx, fn.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			// The list may predate a replacement, reassignment, or a newer
+			// stamp from the builder. Resource versions are opaque.
+			ref := cur.Spec.Package.PackageRef
+			if cur.UID != fn.UID || cur.DeletionTimestamp != nil || ref != fn.Spec.Package.PackageRef ||
+				ref.Name != pkgMeta.Name || cur.Namespace != pkgMeta.Namespace ||
+				(ref.Namespace != "" && ref.Namespace != pkgMeta.Namespace) || ref.ResourceVersion == pkgMeta.ResourceVersion {
+				return nil
+			}
+			cur.Spec.Package.PackageRef.ResourceVersion = pkgMeta.ResourceVersion
+			_, err = functions.Update(ctx, cur, metav1.UpdateOptions{})
+			return err
+		})
 		if err != nil {
 			errs = errors.Join(errs, fmt.Errorf("error updating package resource version of function '%v': %w", fn.Name, err))
 		}
@@ -368,27 +360,41 @@ func UpdateFunctionPackageResourceVersion(ctx context.Context, client cmd.Client
 	return errs
 }
 
-func updatePackageStatus(ctx context.Context, client cmd.Client, pkg *fv1.Package, status fv1.BuildStatus) (*metav1.ObjectMeta, error) {
-	switch status {
-	case fv1.BuildStatusNone, fv1.BuildStatusPending, fv1.BuildStatusRunning, fv1.BuildStatusSucceeded, fv1.BuildStatusFailed:
-		packages := client.FissionClientSet.CoreV1().Packages(pkg.Namespace)
-		var out *fv1.Package
-		// Re-get on conflict: the buildermgr can update the package status
-		// concurrently.
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			fresh, gerr := packages.Get(ctx, pkg.Name, metav1.GetOptions{})
-			if gerr != nil {
-				return gerr
-			}
-			fresh.Status.BuildStatus = status
-			fresh.Status.LastUpdateTimestamp = metav1.Time{Time: time.Now().UTC()}
-			var uerr error
-			out, uerr = packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
-			return uerr
-		}); err != nil {
-			return nil, err
+func writePackage(ctx context.Context, client cmd.Client, target *fv1.Package, write func(*fv1.Package) (*fv1.Package, error)) (*fv1.Package, error) {
+	packages := client.FissionClientSet.CoreV1().Packages(target.Namespace)
+	var out *fv1.Package
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		cur, err := packages.Get(ctx, target.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
 		}
-		return &out.ObjectMeta, nil
-	}
-	return nil, errors.New("unknown package status")
+		if cur.UID != target.UID || cur.DeletionTimestamp != nil || cur.Generation != target.Generation {
+			return fmt.Errorf("package %s changed during update, check the current package and retry", target.Name)
+		}
+		out, err = write(cur)
+		return err
+	})
+	return out, err
+}
+
+func updatePackageStatus(ctx context.Context, client cmd.Client, pkg *fv1.Package, status, required fv1.BuildStatus) (*fv1.Package, error) {
+	return writePackage(ctx, client, pkg, func(cur *fv1.Package) (*fv1.Package, error) {
+		if required != "" && cur.Status.BuildStatus != required {
+			return nil, fmt.Errorf("package %s is no longer in %s state", pkg.Name, required)
+		}
+		if status == fv1.BuildStatusNone {
+			// A deployment archive needs no build. Clear stale errors that
+			// would otherwise make the fetcher refuse to serve it.
+			switch cur.Status.BuildStatus {
+			case fv1.BuildStatusFailed, fv1.BuildStatusPending, fv1.BuildStatusRunning:
+				cur.Status.BuildLog = ""
+			default:
+				return cur, nil
+			}
+		}
+		cur.Status.BuildStatus = status
+		conditions.SetPackageBuild(&cur.Status, cur.Generation)
+		cur.Status.LastUpdateTimestamp = metav1.Time{Time: time.Now().UTC()}
+		return client.FissionClientSet.CoreV1().Packages(pkg.Namespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{})
+	})
 }

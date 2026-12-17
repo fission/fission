@@ -7,6 +7,7 @@ package asyncinvoke
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -54,9 +55,10 @@ type DeliveryResult struct {
 // dispatcher never sees as a separate attempt, so it is the only place that can
 // log it.
 type httpDeliverer struct {
-	client  *http.Client
-	baseURL string
-	logger  logr.Logger
+	client      *http.Client
+	baseURL     string
+	logger      logr.Logger
+	versionGone VersionGoneFunc
 }
 
 // NewHTTPDeliverer builds a Deliverer that POSTs to the router internal listener
@@ -64,7 +66,17 @@ type httpDeliverer struct {
 // master is non-empty (the same signer the timer/mqtrigger publishers use, so
 // the router's internal verifier accepts it). An empty master leaves requests
 // unsigned (pass-through mode). A nil transport uses http.DefaultTransport.
+// Without a deletion check, a versioned route miss is retryable.
 func NewHTTPDeliverer(baseURL string, master []byte, transport http.RoundTripper, logger logr.Logger) Deliverer {
+	return NewHTTPDelivererWithVersionCheck(baseURL, master, transport, logger, nil)
+}
+
+// VersionGoneFunc reports whether the authoritative store confirms deletion.
+type VersionGoneFunc func(ctx context.Context, namespace, version string) (bool, error)
+
+// NewHTTPDelivererWithVersionCheck allows fallback to the live function only
+// after a marked route miss and confirmation that the pinned version is gone.
+func NewHTTPDelivererWithVersionCheck(baseURL string, master []byte, transport http.RoundTripper, logger logr.Logger, versionGone VersionGoneFunc) Deliverer {
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
@@ -72,9 +84,15 @@ func NewHTTPDeliverer(baseURL string, master []byte, transport http.RoundTripper
 		transport = hmacauth.ServiceSigner(master, hmacauth.ServiceRouterInternal, transport, time.Now)
 	}
 	return &httpDeliverer{
-		client:  &http.Client{Transport: transport},
-		baseURL: strings.TrimRight(baseURL, "/"),
-		logger:  logger,
+		client: &http.Client{
+			Transport: transport,
+			// The dispatcher must classify the selected function's response.
+			// A redirect cannot select another target within this attempt.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		baseURL:     strings.TrimRight(baseURL, "/"),
+		logger:      logger,
+		versionGone: versionGone,
 	}
 }
 
@@ -85,13 +103,9 @@ func (h *httpDeliverer) Deliver(ctx context.Context, env Envelope, invocationID 
 	// async delivery invokes the function, the body carries the event.
 	funcPath := utils.UrlForFunction(env.Function, env.Namespace)
 
-	// RFC-0025 Task 5: a version-pinned envelope tries the versioned internal
-	// route (`:<version>` suffix, the same grammar buildInternalAliasHandler's
-	// routes register at) first. A MARKED 404 there means the version's route
-	// was GC'd between enqueue and this delivery attempt -- fall back to the
-	// bare-name route immediately, as part of the SAME attempt, not a
-	// redelivery cycle (the dispatcher's attempt/backoff accounting never
-	// sees this as a retry).
+	// A replica can serve the alias before its internal version route is
+	// materialized. A marked miss alone cannot prove garbage collection.
+	// Keep the original envelope pinned through the dispatcher's retry.
 	//
 	// MARKER CONTRACT (closes the old HONESTY NOTE's double-invoke hole): the
 	// router's internal listener stamps utils.HeaderRouteMiss on its OWN
@@ -107,6 +121,16 @@ func (h *httpDeliverer) Deliver(ctx context.Context, env Envelope, invocationID 
 	if env.FunctionVersion != "" {
 		result := h.deliverOnce(ctx, env, invocationID, attempt, h.targetURL(utils.UrlForFunctionRef(env.Function, env.Namespace, env.FunctionVersion), env.Query))
 		if result.Err == nil && result.StatusCode == http.StatusNotFound && result.routeMiss {
+			if h.versionGone == nil {
+				return DeliveryResult{Err: fmt.Errorf("cannot verify missing version %s/%s", env.Namespace, env.FunctionVersion)}
+			}
+			gone, err := h.versionGone(ctx, env.Namespace, env.FunctionVersion)
+			if err != nil {
+				return DeliveryResult{Err: fmt.Errorf("checking version %s/%s: %w", env.Namespace, env.FunctionVersion, err)}
+			}
+			if !gone {
+				return DeliveryResult{Err: fmt.Errorf("route for existing version %s/%s unavailable", env.Namespace, env.FunctionVersion)}
+			}
 			recordVersionFallback(ctx)
 			h.logger.Info("async delivery: versioned route not found, falling back to bare function route",
 				"namespace", env.Namespace, "function", env.Function, "version", env.FunctionVersion,

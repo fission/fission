@@ -5,13 +5,17 @@
 package publisher
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fission/fission/pkg/utils/loggerfactory"
@@ -169,4 +173,109 @@ func TestWebhookPublisherTransportFailureRetriesQuietly(t *testing.T) {
 		return sink.errorCount() > 1
 	}, 300*time.Millisecond, 30*time.Millisecond,
 		"transport retries must log quietly (V(1)), not one error per attempt")
+}
+
+type testTransport func(*http.Request) (*http.Response, error)
+
+func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// synctest also checks that no worker remains after the final drain.
+func TestPublisherIdleExit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := MakeWebhookPublisher(logr.Discard(), "http://router")
+		var paths []string
+		p.httpClient = &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+			paths = append(paths, r.URL.Path)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}
+		for i := range 3 {
+			p.Publish(t.Context(), "", nil, http.MethodPost, fmt.Sprint(i))
+			synctest.Wait()
+		}
+		assert.Equal(t, []string{"/0", "/1", "/2"}, paths)
+	})
+}
+
+func TestPublisherFullQueueCancellation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := MakeWebhookPublisher(logr.Discard(), "http://router")
+		release := make(chan struct{})
+		var paths []string
+		p.httpClient = &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+			paths = append(paths, r.URL.Path)
+			<-release
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var want []string
+		for i := range cap(p.requestChannel) + 1 {
+			p.Publish(t.Context(), "", nil, http.MethodPost, fmt.Sprint(i))
+			want = append(want, fmt.Sprint("/", i))
+		}
+		done := make(chan struct{})
+		go func() { p.Publish(ctx, "", nil, http.MethodPost, "cancelled"); close(done) }()
+		synctest.Wait()
+		assert.Len(t, paths, 1)
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("a canceled sender is stuck behind a full queue")
+		}
+		close(release)
+		synctest.Wait()
+		assert.Equal(t, want, paths)
+	})
+}
+
+func TestPublisherRetryAfterIdle(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := MakeWebhookPublisher(logr.Discard(), "http://router")
+		var values []string
+		p.httpClient = &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+			values = append(values, r.Header.Get("X-Event"))
+			status := http.StatusOK
+			if len(values) == 1 {
+				status = http.StatusNotFound
+			}
+			return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+		})}
+		headers := map[string]string{"X-Event": "first"}
+		p.Publish(t.Context(), "", headers, http.MethodPost, "target")
+		synctest.Wait()
+		assert.Zero(t, p.pending.Load())
+		headers["X-Event"] = "next"
+		time.Sleep(2 * p.retryDelay)
+		synctest.Wait()
+		assert.Equal(t, []string{"first", "first"}, values)
+		assert.Zero(t, p.pending.Load())
+	})
+}
+
+func TestPublisherConcurrentDrain(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := MakeWebhookPublisher(logr.Discard(), "http://router")
+		// Only the serialized worker may append. The race detector also
+		// checks that two workers cannot enter this transport together.
+		var received, want []string
+		p.httpClient = &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+			received = append(received, r.URL.Path)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}
+		var senders sync.WaitGroup
+		for i := range 128 {
+			want = append(want, fmt.Sprint("/", i))
+			senders.Go(func() { p.Publish(t.Context(), "", nil, http.MethodPost, fmt.Sprint(i)) })
+		}
+		senders.Wait()
+		synctest.Wait()
+		assert.ElementsMatch(t, want, received)
+		assert.Zero(t, p.pending.Load())
+	})
 }

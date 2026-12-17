@@ -25,8 +25,8 @@ import (
 func TestBuilder(t *testing.T) {
 	logger := loggerfactory.GetLogger()
 
-	dir, err := os.MkdirTemp("/tmp", "fission-builder-test")
-	require.NoError(t, err)
+	dir := t.TempDir()
+	t.Setenv("FISSION_BUILDER_COMMAND", "/bin/false")
 	builder := MakeBuilder(logger, dir)
 
 	// Test VersionHandler
@@ -46,6 +46,8 @@ func TestBuilder(t *testing.T) {
 
 	// Test BuildHandler
 	t.Run("BuildHandler", func(t *testing.T) {
+		dir := t.TempDir()
+		builder := MakeBuilder(logger, dir)
 
 		for _, test := range []struct {
 			name         string
@@ -57,7 +59,7 @@ func TestBuilder(t *testing.T) {
 				name: "should work with build command without argument",
 				buildRequest: &PackageBuildRequest{
 					SrcPkgFilename: "test",
-					BuildCommand:   "ls",
+					BuildCommand:   "./build.sh",
 				},
 				expected: &PackageBuildResponse{
 					ArtifactFilename: "test",
@@ -69,7 +71,7 @@ func TestBuilder(t *testing.T) {
 				name: "should work with build command with argument",
 				buildRequest: &PackageBuildRequest{
 					SrcPkgFilename: "test1",
-					BuildCommand:   "ls -la",
+					BuildCommand:   "sh build.sh",
 				},
 				expected: &PackageBuildResponse{
 					ArtifactFilename: "test1",
@@ -102,6 +104,11 @@ func TestBuilder(t *testing.T) {
 				status: http.StatusBadRequest,
 			},
 			{
+				name:         "approved failing wrapper reports build failure",
+				buildRequest: &PackageBuildRequest{SrcPkgFilename: "failed", BuildCommand: "/bin/false"},
+				status:       http.StatusInternalServerError,
+			},
+			{
 				name: "should fail with invalid build command",
 				buildRequest: &PackageBuildRequest{
 					SrcPkgFilename: "test3",
@@ -111,25 +118,26 @@ func TestBuilder(t *testing.T) {
 					ArtifactFilename: "test3",
 					BuildLogs:        "",
 				},
-				status: http.StatusInternalServerError,
+				status: http.StatusBadRequest,
 			},
 			{
-				name: "should fail with valid command and invalid argument",
+				name: "should reject extra arguments",
 				buildRequest: &PackageBuildRequest{
 					SrcPkgFilename: "test3",
-					BuildCommand:   "ls --la",
+					BuildCommand:   "/bin/false extra",
 				},
 				expected: &PackageBuildResponse{
 					ArtifactFilename: "test3",
 					BuildLogs:        "",
 				},
-				status: http.StatusInternalServerError,
+				status: http.StatusBadRequest,
 			},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				srcFile, err := os.Create(dir + "/" + test.buildRequest.SrcPkgFilename)
-				require.NoError(t, err)
-				defer srcFile.Close()
+				src := filepath.Join(dir, test.buildRequest.SrcPkgFilename)
+				require.NoError(t, os.MkdirAll(src, 0o755))
+				script := "#!/bin/sh\necho script-ok\n"
+				require.NoError(t, os.WriteFile(filepath.Join(src, "build.sh"), []byte(script), 0o755))
 				body, err := json.Marshal(test.buildRequest)
 				require.NoError(t, err)
 				w := httptest.NewRecorder()
@@ -197,7 +205,7 @@ func TestBuilder(t *testing.T) {
 				require.NoError(t, err)
 				defer srcFile.Close()
 				w := httptest.NewRecorder()
-				r := httptest.NewRequest(http.MethodDelete, "/clean/"+test.srcPkgFilename, http.NoBody)
+				r := httptest.NewRequest(http.MethodDelete, "/clean?name="+url.QueryEscape(test.srcPkgFilename), http.NoBody)
 				test.handler(w, r)
 				resp := w.Result()
 				if resp.StatusCode != test.status {
@@ -206,12 +214,13 @@ func TestBuilder(t *testing.T) {
 			})
 		}
 
-		// Names whose resolved absolute path escapes the shared volume root
-		// must be rejected with 400 before any filesystem operation. (Names
-		// like "foo/../bar" that filepath.Clean resolves to a legitimate
-		// in-volume path are not traversal and remain allowed.)
-		for _, name := range []string{"../etc/passwd", "../../absolute"} {
-			t.Run("should reject traversal name "+name, func(t *testing.T) {
+		for _, query := range []string{"", "name=one&name=two", "name=one&name=%zz"} {
+			w := httptest.NewRecorder()
+			builder.Clean(w, httptest.NewRequest(http.MethodDelete, "/clean?"+query, http.NoBody))
+			require.Equal(t, http.StatusBadRequest, w.Code, query)
+		}
+		for _, name := range []string{"", ".", "..", "src/..", "nested/src", "../etc/passwd", "../../absolute", "src/../other", "/packages", "/packages/src"} {
+			t.Run("should reject invalid cleanup name "+name, func(t *testing.T) {
 				w := httptest.NewRecorder()
 				r := httptest.NewRequest(http.MethodDelete, "/clean?name="+url.QueryEscape(name), http.NoBody)
 				builder.Clean(w, r)
@@ -224,6 +233,15 @@ func TestBuilder(t *testing.T) {
 	})
 }
 
+func TestSourceNameLimits(t *testing.T) {
+	t.Parallel()
+	for _, size := range []int{248, 249, 251, 252} {
+		name := strings.Repeat("s", size)
+		require.Equal(t, size <= 248, validSourceName(name))
+		require.Equal(t, size <= 251, validVolumeName(name, len(".tmp")))
+	}
+}
+
 func TestResolveBuildCommand(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -233,9 +251,17 @@ func TestResolveBuildCommand(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "empty falls back to default", input: "", wantCmd: defaultBuildCommand, wantArg: nil},
-		{name: "single command", input: "ls", wantCmd: "ls"},
-		{name: "command with args", input: "ls -la /tmp", wantCmd: "ls", wantArg: []string{"-la", "/tmp"}},
-		{name: "extra whitespace is collapsed", input: "  ls   -la  ", wantCmd: "ls", wantArg: []string{"-la"}},
+		{name: "root", input: "/build", wantCmd: "/build"},
+		{name: "image", input: "build", wantCmd: "/usr/local/bin/build"},
+		{name: "absolute", input: "/usr/local/bin/build", wantCmd: "/usr/local/bin/build"},
+		{name: "script", input: "./build.sh", wantCmd: "./build.sh"},
+		{name: "shell script", input: "sh build.sh", wantCmd: "/bin/sh", wantArg: []string{"./build.sh"}},
+		{name: "approved", input: "/opt/wrapper", wantCmd: "/opt/wrapper"},
+		{name: "unexpected argument", input: "/opt/wrapper extra", wantErr: true},
+		{name: "unapproved", input: "/opt/other", wantErr: true},
+		{name: "interpreter", input: "sh -c id", wantErr: true},
+		{name: "alternate script", input: "sh other.sh", wantErr: true},
+		{name: "whitespace", input: " build ", wantErr: true},
 		{name: "rejects pipe", input: "ls | grep .", wantErr: true},
 		{name: "rejects semicolon", input: "ls; rm -rf /", wantErr: true},
 		{name: "rejects backtick", input: "ls `whoami`", wantErr: true},
@@ -245,7 +271,7 @@ func TestResolveBuildCommand(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd, args, err := resolveBuildCommand(tc.input)
+			cmd, args, err := ResolveBuildCommand(tc.input, "/opt/wrapper")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("want error, got cmd=%q args=%v", cmd, args)
@@ -332,5 +358,29 @@ func TestBuilderBuild_StripsCRLFFromBuildOutput(t *testing.T) {
 	// buildLogs (returned to caller) is also sanitised.
 	if !strings.Contains(logs, `FAKE\rINJECTED`) {
 		t.Fatalf("buildLogs missing escaped form: %q", logs)
+	}
+}
+
+func TestBuilderScriptBoundary(t *testing.T) {
+	for _, key := range []string{"FISSION_INTERNAL_AUTH_SECRET", "FISSION_INTERNAL_AUTH_SECRET_OLD", "FISSION_BUILDER_KEY", "FISSION_BUILDER_KEY_OLD"} {
+		t.Setenv(key, "test-marker")
+	}
+	dir := t.TempDir()
+	b := MakeBuilder(loggerfactory.GetLogger(), dir)
+	script := []byte("#!/bin/sh\necho ok-$FISSION_INTERNAL_AUTH_SECRET$FISSION_INTERNAL_AUTH_SECRET_OLD$FISSION_BUILDER_KEY$FISSION_BUILDER_KEY_OLD\n")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "build.sh"), script, 0o755))
+	file := filepath.Join(dir, "single")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	for _, input := range []string{"sh build.sh", "./build.sh"} {
+		cmd, args, err := ResolveBuildCommand(input, "")
+		require.NoError(t, err)
+		_, err = b.build(t.Context(), cmd, args, file, filepath.Join(dir, "out"))
+		require.ErrorContains(t, err, "requires a source directory")
+		logs, err := b.build(t.Context(), cmd, args, dir, filepath.Join(dir, "out"))
+		require.NoError(t, err)
+		require.Equal(t, "ok-\n", logs)
+	}
+	for _, name := range []string{"", ".", "..", "../src", "src/other", "/tmp", "a\nb"} {
+		require.False(t, validSourceName(name))
 	}
 }

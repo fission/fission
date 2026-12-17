@@ -7,8 +7,10 @@ package router
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -378,4 +380,87 @@ func TestFallbackStickyKeyReachesAdmit(t *testing.T) {
 		again.Release()
 	}
 	first.Release()
+}
+
+func TestDefaultPoolAdmission(t *testing.T) {
+	t.Parallel()
+	ix := endpointcache.NewIndex()
+	ix.ApplySlice(fnSlice("s1", "fn-a", "default", "10.0.0.1"))
+	exec := &stubExecutor{addr: "10.9.9.9:8888"}
+	f := newFallbackForTest(t, ix, exec, nil)
+	fn := poolFn("fn-a")
+	fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = ""
+	entry, err := f.Resolve(t.Context(), fn, "")
+	require.NoError(t, err)
+	require.NotNil(t, entry.Release)
+	entry.Release()
+	assert.Zero(t, exec.calls)
+	assert.Empty(t, fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType)
+}
+
+type coldStartExecutor struct{ stubExecutor }
+
+func (*coldStartExecutor) GetServiceForFunction(ctx context.Context, _ *fv1.Function) (string, error) {
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-time.After(3 * time.Second):
+		return "localhost:8888", nil
+	}
+}
+
+func TestColdStartDeadline(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		stream *fv1.StreamingConfig
+		want   time.Duration
+	}{
+		{"classic", nil, 2 * time.Second},
+		{"disconnect", &fv1.StreamingConfig{}, time.Second},
+		{"stream disabled during lookup", &fv1.StreamingConfig{}, 3 * time.Second},
+		{"stream enabled during lookup", nil, 2 * time.Second},
+		{"streaming", &fv1.StreamingConfig{}, 3 * time.Second},
+		{"idle", &fv1.StreamingConfig{IdleTimeoutSeconds: 1}, time.Second},
+		{"maximum", &fv1.StreamingConfig{MaxDurationSeconds: 1}, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				fn := &fv1.Function{}
+				fn.Spec.FunctionTimeout = 2
+				fn.Spec.Streaming = tc.stream
+				r := &executorResolver{executor: &coldStartExecutor{}}
+				ctx := t.Context()
+				if tc.stream != nil {
+					h := &functionHandler{function: fn}
+					req, watchdog, cancel := h.setupStreamContext(httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), resolveProxyPolicy(fn, 2*time.Second, time.Minute))
+					defer cancel(nil)
+					defer watchdog.Stop()
+					ctx = req.Context()
+				}
+				switch tc.name {
+				case "disconnect":
+					parent, cancel := context.WithCancel(ctx)
+					defer cancel()
+					time.AfterFunc(time.Second, cancel)
+					ctx = parent
+				case "stream disabled during lookup":
+					fn.Spec.Streaming = nil
+				case "stream enabled during lookup":
+					fn.Spec.Streaming = &fv1.StreamingConfig{}
+				}
+				start := time.Now()
+				addr, err := r.requestAddress(ctx, fn)
+				assert.Equal(t, tc.want, time.Since(start))
+				if tc.want == 3*time.Second {
+					require.NoError(t, err)
+					assert.Equal(t, "localhost:8888", addr.Host)
+				} else {
+					require.Error(t, err)
+					assert.Nil(t, addr)
+				}
+			})
+		})
+	}
 }

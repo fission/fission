@@ -23,26 +23,25 @@ import (
 	"github.com/fission/fission/pkg/utils"
 )
 
-// refreshTestFixture wires a GenericPoolManager whose env pool is pre-seeded
-// (so getPool answers from gpm.pools without MakeGenericPool), backed by fake
-// clientsets, plus a set of specialized pods for one function.
+// The specialized pods must be discoverable even without a warm pool.
 type refreshTestFixture struct {
 	gpm *GenericPoolManager
 	fn  fv1.Function
 }
 
 // refreshTestPod builds a specialized (managed=false) pod for fn carrying the
-// exact labelsForFunction selector set — the labels RefreshFuncPods lists by —
+// labelsForFunction identity and Environment labels,
 // plus the fv1.FUNCTION_GENERATION label when generation is non-empty (the
 // shape choosePod's relabel stamps via specializedPodLabels; empty simulates a
 // pre-RFC-0002 legacy pod).
 func refreshTestPod(gp *GenericPool, fn *fv1.Function, name, generation string) *apiv1.Pod {
-	labels := gp.labelsForFunction(&fn.ObjectMeta)
+	labels := gp.snapshot().labelsForFunction(&fn.ObjectMeta)
 	if generation != "" {
 		labels[fv1.FUNCTION_GENERATION] = generation
 	}
 	return &apiv1.Pod{
 		Name:      name,
+		UID:       k8sTypes.UID("pod-" + name),
 		Namespace: fn.Spec.Environment.Namespace,
 		Labels:    labels,
 	}
@@ -84,19 +83,15 @@ func newRefreshFixture(t *testing.T) *refreshTestFixture {
 		objs = append(objs, p)
 	}
 
+	// An Environment label edit after specialization must not hide pods.
+	env.Labels = map[string]string{"team": "changed"}
 	gpm := &GenericPoolManager{
 		logger:           logr.Discard(),
 		kubernetesClient: k8sfake.NewSimpleClientset(objs...),
 		fissionClient:    fClient.NewSimpleClientset(env),
 		fsCache:          fsCache,
 		nsResolver:       utils.DefaultNSResolver(),
-		pools:            map[string]*GenericPool{poolKey(env.UID, ""): gp},
-		requestChannel:   make(chan *request),
 	}
-	// The pool actor: getPool answers through this channel. The goroutine
-	// blocks on channel receive after the test and is reclaimed at process
-	// exit (service has no stop signal; Run starts it the same way).
-	go gpm.service()
 
 	return &refreshTestFixture{gpm: gpm, fn: fn}
 }
@@ -207,4 +202,68 @@ func TestRefreshSparesPod(t *testing.T) {
 			assert.Equal(t, tc.want, refreshSparesPod(tc.labels, fn, tc.retained))
 		})
 	}
+}
+
+func TestRefreshEvictsAdoptedPods(t *testing.T) {
+	t.Parallel()
+	fix := newRefreshFixture(t)
+	pods, err := fix.gpm.kubernetesClient.CoreV1().Pods("default").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, pods.Items, 4)
+	for _, pod := range pods.Items {
+		require.NotEmpty(t, pod.UID)
+		fix.gpm.fsCache.AdoptPoolPod(fscache.FuncSvc{
+			Name: pod.Name, Address: pod.Name, Function: &fix.fn.ObjectMeta,
+			KubernetesObjects: []apiv1.ObjectReference{{Kind: "pod", Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID}},
+		}, 0)
+	}
+	require.NoError(t, fix.gpm.RefreshFuncPods(t.Context(), logr.Discard(), fix.fn))
+	idle, err := fix.gpm.fsCache.ListOldForPool(-1, nil)
+	require.NoError(t, err)
+	require.Empty(t, idle)
+}
+
+func TestRefreshAcrossEnvironments(t *testing.T) {
+	t.Parallel()
+	fix := newRefreshFixture(t)
+	pods := fix.gpm.kubernetesClient.CoreV1().Pods("default")
+	pinned, err := pods.Get(t.Context(), "fn1-gen3", metav1.GetOptions{})
+	require.NoError(t, err)
+	pinned.Labels[fv1.ENVIRONMENT_NAME] = "previous"
+	pinned.Labels[fv1.ENVIRONMENT_UID] = "previous-uid"
+	_, err = pods.Update(t.Context(), pinned, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	other := pinned.DeepCopy()
+	other.Name = "replacement"
+	other.UID = "pod-replacement"
+	other.ResourceVersion = ""
+	other.Labels[fv1.FUNCTION_UID] = "replacement-uid"
+	_, err = pods.Create(t.Context(), other, metav1.CreateOptions{})
+	require.NoError(t, err)
+	fix.gpm.SetVersionRetain(func(_ k8sTypes.UID, gen int64) bool { return gen == 3 })
+	require.NoError(t, fix.gpm.refreshFuncPods(t.Context(), &fix.fn))
+	require.ElementsMatch(t, []string{"fn1-gen3", "replacement"}, fix.remainingPods(t))
+	require.NoError(t, fix.gpm.RefreshFuncPods(t.Context(), logr.Discard(), fix.fn))
+	assert.Equal(t, []string{"replacement"}, fix.remainingPods(t))
+}
+
+func TestRefreshRequiresFunctionUID(t *testing.T) {
+	t.Parallel()
+	fix := newRefreshFixture(t)
+	before := fix.remainingPods(t)
+	fix.fn.UID = ""
+	require.ErrorContains(t, fix.gpm.RefreshFuncPods(t.Context(), logr.Discard(), fix.fn), "without a UID")
+	assert.ElementsMatch(t, before, fix.remainingPods(t))
+}
+
+func TestRefreshVersionPods(t *testing.T) {
+	t.Parallel()
+	fix := newRefreshFixture(t)
+	v := &fv1.FunctionVersion{Namespace: fix.fn.Namespace, Name: "fn1-v3"}
+	v.Spec.FunctionName = fix.fn.Name
+	v.Spec.FunctionUID = fix.fn.UID
+	require.Error(t, fix.gpm.RefreshVersionPods(t.Context(), logr.Discard(), v))
+	v.Spec.FunctionGeneration = 3
+	require.NoError(t, fix.gpm.RefreshVersionPods(t.Context(), logr.Discard(), v))
+	assert.ElementsMatch(t, []string{"fn1-gen4", "fn1-gen5", "fn1-legacy"}, fix.remainingPods(t))
 }

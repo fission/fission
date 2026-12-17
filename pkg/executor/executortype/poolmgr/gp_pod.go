@@ -13,9 +13,11 @@ import (
 	"time"
 
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sTypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -26,6 +28,15 @@ import (
 
 func (gp *GenericPool) getEnvironmentPoolLabels(env *fv1.Environment) map[string]string {
 	envLabels := maps.CopyStringMap(env.Labels)
+	delete(envLabels, fv1.POOL_OCI_IMAGE_HASH)
+	delete(envLabels, fv1.ENVIRONMENT_RUNTIME_HASH)
+	maps.MergeStringMap(envLabels, gp.poolIdentityLabels(env))
+	return envLabels
+}
+
+// Only stable pool identity belongs in the immutable Deployment selector.
+func (gp *GenericPool) poolIdentityLabels(env *fv1.Environment) map[string]string {
+	envLabels := make(map[string]string)
 	envLabels[fv1.EXECUTOR_TYPE] = string(fv1.ExecutorTypePoolmgr)
 	envLabels[fv1.ENVIRONMENT_NAME] = env.Name
 	envLabels[fv1.ENVIRONMENT_NAMESPACE] = env.Namespace
@@ -54,13 +65,25 @@ type podRelabelPatch struct {
 }
 
 type podRelabelMetadata struct {
-	Annotations map[string]string `json:"annotations"`
-	Labels      map[string]string `json:"labels"`
+	ResourceVersion string            `json:"resourceVersion"`
+	Annotations     map[string]string `json:"annotations"`
+	Labels          map[string]string `json:"labels"`
+}
+
+// The queue stores names. A pod can be replaced or relabeled between
+// enqueue and the cache read, before the patch version check can help.
+func (gp poolSnapshot) ownsWarmPod(pod *apiv1.Pod) bool {
+	hash, hasHash := pod.Labels[fv1.POOL_OCI_IMAGE_HASH]
+	return pod.Namespace == gp.fnNamespace &&
+		pod.Labels[fv1.EXECUTOR_TYPE] == string(fv1.ExecutorTypePoolmgr) &&
+		pod.Labels[fv1.ENVIRONMENT_UID] == string(gp.environment.UID) &&
+		pod.Labels["managed"] == "true" &&
+		hash == gp.ociImageHash && hasHash == (gp.ociImageHash != "")
 }
 
 // choosePod picks a ready pod from the pool and relabels it, waiting if necessary.
 // returns the key and pod API object.
-func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]string) (string, *apiv1.Pod, error) {
+func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]string) (string, *apiv1.Pod, error) {
 	startTime := time.Now()
 	podTimeout := startTime.Add(gp.podReadyTimeout)
 	deadline, ok := ctx.Deadline()
@@ -70,28 +93,17 @@ func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]strin
 			podTimeout = deadline
 		}
 	}
+	waitCtx, cancel := context.WithDeadline(ctx, podTimeout)
+	defer cancel()
 	expoDelay := 100 * time.Millisecond
 	logger := otelUtils.LoggerWithTraceID(ctx, gp.logger)
 	// The executor Manager cache is synced before the API server serves, so no
 	// per-pool cache-sync wait is needed here anymore.
 	for {
-		// Retries took too long, error out.
-		if time.Now().After(podTimeout) {
-			logger.Info("timed out waiting for pod", "labels", newLabels, "timeout", podTimeout.Sub(startTime))
-			return "", nil, errors.New("timeout: waited too long to get a ready pod")
-		}
-		if ctx.Err() != nil {
-			logger.Error(ctx.Err(), "context canceled while waiting for pod", "labels", newLabels, "timeout", podTimeout.Sub(startTime))
-			return "", nil, fmt.Errorf("context canceled while waiting for pod: %w", ctx.Err())
-		}
-
-		var chosenPod *apiv1.Pod
-
 		otelUtils.SpanTrackEvent(ctx, "waitForPod", otelUtils.MapToAttributes(newLabels)...)
-		key, quit := gp.readyPodQueue.Get()
-		if quit {
-			logger.Error(nil, "readypod controller is not running")
-			return "", nil, errors.New("readypod controller is not running")
+		key, err := gp.readyPodQueue.get(waitCtx)
+		if err != nil {
+			return "", nil, fmt.Errorf("waiting for a ready pod: %w", err)
 		}
 		logger.V(1).Info("got key from the queue", "key", key)
 		namespace, name, err := cache.SplitMetaNamespaceKey(key)
@@ -102,18 +114,19 @@ func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]strin
 		}
 		pod := &apiv1.Pod{}
 		if err := gp.crClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, pod); err != nil {
+			if ctx.Err() != nil {
+				gp.readyPodQueue.Done(key)
+				gp.readyPodQueue.AddAfter(key, 0)
+				return "", nil, ctx.Err()
+			}
 			// Not in the cache (e.g. already specialized and relabelled out of the
 			// poolmgr-managed set, or deleted): skip this stale key.
 			logger.V(1).Info("ready pod not found in cache; skipping", "key", key, "err", err)
 			gp.readyPodQueue.Done(key)
 			continue
 		}
-		// The Manager cache holds both warm (managed=true) and specialized
-		// (managed=false) poolmgr pods; the old per-pool lister only held warm ones.
-		// Skip any pod that has already been specialized so we never re-specialize
-		// another function's pod.
-		if pod.Labels["managed"] != "true" {
-			logger.V(1).Info("pod already specialized; skipping", "key", key)
+		if !gp.ownsWarmPod(pod) {
+			logger.V(1).Info("pod no longer belongs to this warm pool", "key", key)
 			gp.readyPodQueue.Done(key)
 			continue
 		}
@@ -148,19 +161,21 @@ func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]strin
 			expoDelay *= 2
 			continue
 		}
-		chosenPod = pod.DeepCopy()
+		chosenPod := pod.DeepCopy()
 		otelUtils.SpanTrackEvent(ctx, "foundPod", otelUtils.GetAttributesForPod(chosenPod)...)
 
-		if gp.env.Spec.AllowedFunctionsPerContainer != fv1.AllowedFunctionsPerContainerInfinite {
-			// Relabel.  If the pod already got picked and
-			// modified, this should fail; in that case just
-			// retry.
+		if gp.environment.Spec.AllowedFunctionsPerContainer != fv1.AllowedFunctionsPerContainerInfinite {
+			// A second executor or a requeued key can still see managed=true
+			// after another caller has claimed this pod. Require the exact
+			// observed version so a stale patch cannot take ownership.
 			// Append executor instance id to pod annotations to
 			// indicate this pod is managed by this executor.
-			annotations := gp.getDeployAnnotations(gp.env)
+			annotations := gp.getDeployAnnotations(gp.environment)
+			annotations[fv1.SERVE_PENDING_ANNOTATION] = "true"
 			patch := podRelabelPatch{Metadata: podRelabelMetadata{
-				Annotations: annotations,
-				Labels:      newLabels,
+				ResourceVersion: chosenPod.ResourceVersion,
+				Annotations:     annotations,
+				Labels:          newLabels,
 			}}
 			// Stays on encoding/json (v1): this is a StrategicMergePatch,
 			// where a nil map marshals as null (= delete the field) under v1
@@ -169,11 +184,11 @@ func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]strin
 			patchBytes, _ := json.Marshal(patch)
 			logger.Info("relabel pod", "pod", string((patchBytes)))
 			newPod, err := gp.kubernetesClient.CoreV1().Pods(chosenPod.Namespace).Patch(ctx, chosenPod.Name, k8sTypes.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
-			if err != nil && errors.Is(err, context.Canceled) {
+			if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				// ending retry loop when the request canceled
 				gp.readyPodQueue.Done(key)
 				gp.readyPodQueue.AddAfter(key, expoDelay)
-				return "", nil, fmt.Errorf("failed to relabel pod: %s", err)
+				return "", nil, fmt.Errorf("failed to relabel pod: %w", err)
 			} else if err != nil {
 				logger.Error(err, "failed to relabel pod", "pod", chosenPod.Name, "delay", expoDelay)
 				gp.readyPodQueue.Done(key)
@@ -188,12 +203,16 @@ func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]strin
 			// So we have to check both of them to ensure the patch success.
 			for k, v := range newLabels {
 				if newPod.Labels[k] != v {
+					gp.readyPodQueue.Done(key)
+					gp.readyPodQueue.AddAfter(key, expoDelay)
 					return "", nil, fmt.Errorf("value of necessary labels '%s' mismatch: want '%s', get '%v'",
 						k, v, newPod.Labels[k])
 				}
 			}
 			for k, v := range annotations {
 				if newPod.Annotations[k] != v {
+					gp.readyPodQueue.Done(key)
+					gp.readyPodQueue.AddAfter(key, expoDelay)
 					return "", nil, fmt.Errorf("value of necessary annotations '%s' mismatch: want '%s', get '%v'",
 						k, v, newPod.Annotations[k])
 				}
@@ -212,8 +231,8 @@ func (gp *GenericPool) choosePod(ctx context.Context, newLabels map[string]strin
 	}
 }
 
-func (gp *GenericPool) labelsForFunction(metadata *metav1.ObjectMeta) map[string]string {
-	label := gp.getEnvironmentPoolLabels(gp.env)
+func (gp poolSnapshot) labelsForFunction(metadata *metav1.ObjectMeta) map[string]string {
+	label := gp.getEnvironmentPoolLabels(gp.environment)
 	label[fv1.FUNCTION_NAME] = metadata.Name
 	label[fv1.FUNCTION_UID] = string(metadata.UID)
 	label[fv1.FUNCTION_NAMESPACE] = metadata.Namespace // function CRD must stay within same namespace of environment CRD
@@ -228,23 +247,37 @@ func (gp *GenericPool) labelsForFunction(metadata *metav1.ObjectMeta) map[string
 // selects it. Used for the choosePod relabel only — listing/selection paths
 // (RefreshFuncPods, the legacy useSvc/istio selectors) keep labelsForFunction so
 // they still match pods of every generation.
-func (gp *GenericPool) specializedPodLabels(metadata *metav1.ObjectMeta) map[string]string {
+func (gp poolSnapshot) specializedPodLabels(metadata *metav1.ObjectMeta) map[string]string {
 	label := gp.labelsForFunction(metadata)
 	label[fv1.FUNCTION_GENERATION] = strconv.FormatInt(metadata.Generation, 10)
 	copyVersionLabel(label, metadata.Labels)
 	return label
 }
 
-func (gp *GenericPool) scheduleDeletePod(ctx context.Context, name string) {
-	// The sleep allows debugging or collecting logs from the pod before it's
-	// cleaned up.  (We need a better solutions for both those things; log
-	// aggregation and storage will help.)
-	gp.logger.Info("error in pod - scheduling cleanup", "pod", name)
-	err := gp.kubernetesClient.CoreV1().Pods(gp.fnNamespace).Delete(ctx, name, metav1.DeleteOptions{})
-	if err != nil {
-		gp.logger.Error(err,
-			"error deleting pod", "name", name,
-			"namespace", gp.fnNamespace,
-		)
+// A failed specialization has no cache entry for the idle reaper to
+// revisit. Finish cleanup even if the specialization request was cancelled.
+func (gp *GenericPool) scheduleDeletePod(ctx context.Context, name string, uid k8sTypes.UID) {
+	gp.runDetached(ctx, "delete failed pool pod "+name, func(dctx context.Context) {
+		if err := gp.deletePoolPod(dctx, name, uid); err != nil && !apierrors.IsConflict(err) {
+			gp.logger.Error(err, "error deleting failed pool pod", "pod", name, "namespace", gp.fnNamespace)
+		}
+	})
+}
+
+// Keep the observed UID even if a delete succeeded but its reply was lost.
+// A conflict tells the Istio caller to re-list before another claim.
+func (gp *GenericPool) deletePoolPod(ctx context.Context, name string, uid k8sTypes.UID) error {
+	if uid == "" {
+		return fmt.Errorf("missing UID for pool pod %s/%s", gp.fnNamespace, name)
 	}
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
+	return retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return ctx.Err() == nil && !apierrors.IsConflict(err) && !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err)
+	}, func() error {
+		err := gp.kubernetesClient.CoreV1().Pods(gp.fnNamespace).Delete(ctx, name, opts)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	})
 }

@@ -5,6 +5,7 @@
 package storagesvc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+
+	"github.com/fission/fission/pkg/storagesvc/internal/transfer"
 )
 
 type (
@@ -73,14 +76,14 @@ func MakeStorageClient(logger logr.Logger, storage Storage) (*StorageClient, err
 // putFile writes the file on the storage. namespace, when non-empty, scopes the
 // generated id to that tenant (see getUploadFileName / authz.go); empty yields a
 // legacy unscoped id.
-func (client *StorageClient) putFile(file multipart.File, fileSize int64, namespace string) (string, error) {
+func (client *StorageClient) putFile(ctx context.Context, file multipart.File, fileSize int64, namespace string) (string, error) {
 	uploadName, err := client.config.storage.getUploadFileName(namespace)
 	if err != nil {
 		return "", err
 	}
 
 	// save the file to the storage backend
-	id, err := client.backend.put(uploadName, file, fileSize)
+	id, err := client.backend.put(ctx, uploadName, file, fileSize)
 	if err != nil {
 		client.logger.Error(err, "error writing file on storage", "file", uploadName)
 		return "", ErrWritingFile
@@ -91,34 +94,34 @@ func (client *StorageClient) putFile(file multipart.File, fileSize int64, namesp
 }
 
 // copyFileToStream gets the file contents into a stream
-func (client *StorageClient) copyFileToStream(fileId string, w io.Writer) error {
-	f, err := client.backend.open(fileId)
+func (client *StorageClient) copyFileToStream(ctx context.Context, fileId string, w io.Writer) (int64, error) {
+	f, err := client.backend.open(ctx, fileId)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return ErrNotFound
+			return 0, ErrNotFound
 		}
 		// open() locates and opens the object in one step; a non-NotFound
 		// failure is a retrieval error, matching the previous Item() probe.
-		return ErrRetrievingItem
+		return 0, ErrRetrievingItem
 	}
 	defer f.Close()
 
-	_, err = io.Copy(w, f)
+	n, err := transfer.Copy(ctx, w, f)
 	if err != nil {
-		return ErrWritingFileIntoResponse
+		return n, ErrWritingFileIntoResponse
 	}
 
 	client.logger.V(1).Info("successfully wrote file into httpresponse", "file", fileId)
-	return nil
+	return n, nil
 }
 
 // removeFileByID deletes the file from storage
-func (client *StorageClient) removeFileByID(itemID string) error {
-	return client.backend.remove(itemID)
+func (client *StorageClient) removeFileByID(ctx context.Context, itemID string) error {
+	return client.backend.remove(ctx, itemID)
 }
 
-func (client *StorageClient) getFileSize(itemID string) (int64, error) {
-	size, err := client.backend.size(itemID)
+func (client *StorageClient) getFileSize(ctx context.Context, itemID string) (int64, error) {
+	size, err := client.backend.size(ctx, itemID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return 0, ErrNotFound
@@ -130,8 +133,8 @@ func (client *StorageClient) getFileSize(itemID string) (int64, error) {
 
 // exists reports whether an archive with the given id is present in storage,
 // returning ErrNotFound if it is not.
-func (client *StorageClient) exists(itemID string) error {
-	ok, err := client.backend.exists(itemID)
+func (client *StorageClient) exists(ctx context.Context, itemID string) error {
+	ok, err := client.backend.exists(ctx, itemID)
 	if err != nil {
 		return err
 	}
@@ -146,8 +149,8 @@ type filter func(objectInfo) bool
 
 // getItemIDsWithFilter returns the IDs of all items in the container that the
 // filter does not exclude.
-func (client *StorageClient) getItemIDsWithFilter(exclude filter) ([]string, error) {
-	items, err := client.backend.list(client.config.storage.getSubDir())
+func (client *StorageClient) getItemIDsWithFilter(ctx context.Context, exclude filter) ([]string, error) {
+	items, err := client.backend.list(ctx, client.config.storage.getSubDir())
 	if err != nil {
 		return nil, fmt.Errorf("error getting items from container: %w", err)
 	}

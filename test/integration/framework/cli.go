@@ -117,7 +117,7 @@ func (ns *TestNamespace) CLIExpectError(t *testing.T, ctx context.Context, args 
 // On return, env vars are restored to their prior values.
 func (ns *TestNamespace) CLIWithEnv(t *testing.T, ctx context.Context, env map[string]string, args ...string) string {
 	t.Helper()
-	ns.f.logger.Info("CLIWithEnv", "ns", ns.Name, "env", env, "args", args)
+	ns.f.logger.Info("CLIWithEnv", "ns", ns.Name, "envOverrideCount", len(env), "args", args)
 	cliMu.Lock()
 	defer cliMu.Unlock()
 
@@ -193,7 +193,7 @@ func (ns *TestNamespace) cliCaptureStdoutBoth(t *testing.T, ctx context.Context,
 
 func (ns *TestNamespace) cliCaptureStdoutBothWithEnv(t *testing.T, ctx context.Context, env map[string]string, args ...string) (string, error) {
 	t.Helper()
-	ns.f.logger.Info("CLICaptureStdout", "ns", ns.Name, "env", env, "args", args)
+	ns.f.logger.Info("CLICaptureStdout", "ns", ns.Name, "envOverrideCount", len(env), "args", args)
 	cliMu.Lock()
 	defer cliMu.Unlock()
 

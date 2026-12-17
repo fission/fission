@@ -43,11 +43,7 @@ const (
 	DefaultBatchSize       = 10
 	DefaultPollInterval    = 1 * time.Second
 
-	// deliveryTimeoutBuffer extends a delivery's deadline past the function
-	// timeout so a function running to its limit still completes, and is also the
-	// gap kept below the lease so the delivery context always expires before the
-	// lease (invariant A7): a slow-but-alive delivery is cancelled and retried,
-	// never left to ack against a lease a newer delivery already owns.
+	// Allow time for routing and response transfer around the function call.
 	deliveryTimeoutBuffer = 10 * time.Second
 
 	// settleTimeout bounds a terminal settle (Ack/Nack/Kill) on the detached
@@ -223,6 +219,10 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 
 // pollOnce leases one batch and delivers it concurrently, returning the count.
 func (d *Dispatcher) pollOnce(ctx context.Context) int {
+	// The queue starts the lease before we receive the batch. Bound all
+	// workers from the start of the RPC so reply latency, scheduling and
+	// decoding consume the same lease window without cross-host clock skew.
+	deadline := time.Now().Add(d.leaseWindow())
 	msgs, err := d.q.Lease(ctx, d.queueName, d.batchSize, d.leaseDuration)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -230,9 +230,14 @@ func (d *Dispatcher) pollOnce(ctx context.Context) int {
 		}
 		return 0
 	}
+	if len(msgs) == 0 {
+		return 0
+	}
+	batch, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	var wg sync.WaitGroup
 	for _, msg := range msgs {
-		wg.Go(func() { d.process(ctx, msg) })
+		wg.Go(func() { d.process(batch, msg) })
 	}
 	wg.Wait()
 	return len(msgs)
@@ -255,6 +260,17 @@ func (d *Dispatcher) process(ctx context.Context, msg statestore.LeasedMessage) 
 	}
 	policy := resolvePolicy(env.Policy)
 
+	// The queue applies its platform limit when reaping expired leases.
+	// A smaller function budget can already be spent if the prior worker
+	// never settled. This receipt is only for recovery, not another call.
+	if msg.Attempts > policy.MaxAttempts {
+		// Report the function budget to OnFailure. The store retains its
+		// own lease count, including this recovery lease.
+		msg.Attempts = policy.MaxAttempts
+		d.settleFail(sctx, msg, env, DeliveryResult{}, statestore.ReasonLeaseExpired, ConditionRetriesExhausted)
+		return
+	}
+
 	// Dead-letter an invocation that waited past its MaxAge before delivering it —
 	// no delivery happened, so the result envelope carries a zero response.
 	if d.now().Sub(env.EnqueueTime) > policy.MaxAge {
@@ -263,7 +279,12 @@ func (d *Dispatcher) process(ctx context.Context, msg statestore.LeasedMessage) 
 	}
 
 	dctx, dcancel := context.WithTimeout(ctx, d.deliveryTimeout(env))
-	res := d.deliverer.Deliver(dctx, env, msg.ID, msg.Attempts)
+	// An exhausted batch must go through the normal retry/receipt checks
+	// without starting an invocation against a potentially stale lease.
+	res := DeliveryResult{Err: dctx.Err()}
+	if res.Err == nil {
+		res = d.deliverer.Deliver(dctx, env, msg.ID, msg.Attempts)
+	}
 	dcancel()
 
 	// Refresh the settle budget now that delivery has returned: settleTimeout
@@ -517,25 +538,19 @@ func (d *Dispatcher) buildResult(env Envelope, msg statestore.LeasedMessage, con
 	return re
 }
 
-// deliveryTimeout bounds one delivery attempt: the function timeout plus a buffer,
-// but always strictly below the lease so the delivery context expires before the
-// lease (invariant A7) for ANY lease duration. When the lease is shorter than the
-// buffer the floor falls back to half the lease rather than going non-positive
-// (which would skip the cap and let a delivery outlive its lease).
+// leaseWindow reserves a settlement interval before visibility returns
+// (A7). For short leases split the time between delivery and settlement.
+func (d *Dispatcher) leaseWindow() time.Duration {
+	return max(d.leaseDuration-settleTimeout, d.leaseDuration/2)
+}
+
+// deliveryTimeout also bounds each call by the function's own budget.
 func (d *Dispatcher) deliveryTimeout(env Envelope) time.Duration {
 	ft := time.Duration(env.FunctionTimeout) * time.Second
 	if ft <= 0 {
 		ft = DefaultFunctionTimeout
 	}
-	timeout := ft + deliveryTimeoutBuffer
-	maxTimeout := d.leaseDuration - deliveryTimeoutBuffer
-	if maxTimeout <= 0 {
-		maxTimeout = d.leaseDuration / 2
-	}
-	if timeout > maxTimeout {
-		timeout = maxTimeout
-	}
-	return timeout
+	return min(ft+deliveryTimeoutBuffer, d.leaseWindow())
 }
 
 // backoff is the delay before the next retry: exponential base·2^(attempt-1)

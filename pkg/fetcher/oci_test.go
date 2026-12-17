@@ -132,6 +132,21 @@ func TestFetchOCIDeployment(t *testing.T) {
 	assert.Equal(t, http.StatusOK, code)
 }
 
+func TestFetchOCIPublishFailure(t *testing.T) {
+	host, ref, digest := pushTestCodeImage(t, map[string]string{"hello.js": "complete"})
+	t.Setenv("FETCHER_ALLOW_INSECURE_REGISTRIES", host)
+	f := newOCITestFetcher(t)
+	code, err := f.Fetch(t.Context(), ociPackage(ref, digest), FunctionFetchRequest{
+		FetchType: fv1.FETCH_DEPLOYMENT,
+		Filename:  "missing/userfunc",
+	})
+	require.ErrorContains(t, err, "failed to move file")
+	assert.Equal(t, http.StatusInternalServerError, code)
+	entries, err := os.ReadDir(f.sharedVolumePath)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
 func TestFetchOCIBadDigest(t *testing.T) {
 	host, ref, digest := pushTestCodeImage(t, map[string]string{
 		"hello.js": "module.exports = 'hi'",

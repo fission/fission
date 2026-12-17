@@ -6,6 +6,7 @@ package util
 
 import (
 	"context"
+	"errors"
 
 	"github.com/go-logr/logr"
 	apiv1 "k8s.io/api/core/v1"
@@ -27,45 +28,52 @@ import (
 // desired Service is created, tolerating a racing AlreadyExists by re-reading
 // the winner.
 //
-// created reports whether the not-found/create path was taken, so the caller
-// can emit its own create span event (the newdeploy and container managers use
-// different event names). desired must be fully populated by the caller.
+// created is true only when this worker created the Service.
+// A worker that adopted or found a Service cannot roll it back.
 //
 // Shared by the newdeploy and container managers, whose per-function Service
 // adoption logic was otherwise byte-identical.
 func CreateOrAdoptService(ctx context.Context, kubeClient kubernetes.Interface, logger logr.Logger, instanceID, namespace string, desired *apiv1.Service) (*apiv1.Service, bool, error) {
-	svcName := desired.Name
-
-	existingSvc, err := kubeClient.CoreV1().Services(namespace).Get(ctx, svcName, metav1.GetOptions{})
-	if err == nil {
-		// to adopt orphan service (the managed-by check upgrades Services
-		// created before RFC-0002 so their slices become router-visible)
-		if existingSvc.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != instanceID ||
-			existingSvc.Labels[fv1.MANAGED_BY_LABEL] != fv1.MANAGED_BY_VALUE {
-			existingSvc.Annotations = desired.Annotations
-			existingSvc.Labels = desired.Labels
-			existingSvc.OwnerReferences = desired.OwnerReferences
-			existingSvc.Spec.Ports = desired.Spec.Ports
-			existingSvc.Spec.Selector = desired.Spec.Selector
-			existingSvc.Spec.Type = desired.Spec.Type
-			existingSvc, err = kubeClient.CoreV1().Services(namespace).Update(ctx, existingSvc, metav1.UpdateOptions{})
+	services := kubeClient.CoreV1().Services(namespace)
+	svc, err := services.Get(ctx, desired.Name, metav1.GetOptions{})
+	createPath := k8serrors.IsNotFound(err)
+	if createPath {
+		svc, err = services.Create(ctx, desired, metav1.CreateOptions{})
+		if err == nil {
+			return svc, true, nil
+		}
+		if k8serrors.IsAlreadyExists(err) {
+			// The winner needs the same validation and adoption as an initial hit.
+			svc, err = services.Get(ctx, desired.Name, metav1.GetOptions{})
+			// A failed read after AlreadyExists gives us no authority to delete the winner.
 			if err != nil {
-				logger.Error(err, "error adopting service", "service", svcName, "ns", namespace)
-				return nil, false, err
+				return nil, false, k8serrors.NewConflict(apiv1.Resource("services"), desired.Name, err)
 			}
 		}
-		return existingSvc, false, nil
-	} else if k8serrors.IsNotFound(err) {
-		svc, err := kubeClient.CoreV1().Services(namespace).Create(ctx, desired, metav1.CreateOptions{})
-		if err != nil {
-			if k8serrors.IsAlreadyExists(err) {
-				svc, err = kubeClient.CoreV1().Services(namespace).Get(ctx, svcName, metav1.GetOptions{})
-			}
-			if err != nil {
-				return nil, false, err
-			}
-		}
-		return svc, true, nil
 	}
-	return nil, false, err
+	if err != nil {
+		return nil, false, err
+	}
+	if svc.DeletionTimestamp != nil {
+		return nil, false, k8serrors.NewConflict(apiv1.Resource("services"), svc.Name, errors.New("service is terminating"))
+	}
+	if svc.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] == instanceID &&
+		svc.Labels[fv1.MANAGED_BY_LABEL] == fv1.MANAGED_BY_VALUE {
+		return svc, false, nil
+	}
+	svc.Annotations = desired.Annotations
+	svc.Labels = desired.Labels
+	svc.OwnerReferences = desired.OwnerReferences
+	svc.Spec.Ports = desired.Spec.Ports
+	svc.Spec.Selector = desired.Spec.Selector
+	svc.Spec.Type = desired.Spec.Type
+	svc, err = services.Update(ctx, svc, metav1.UpdateOptions{})
+	if k8serrors.IsNotFound(err) || (createPath && err != nil) {
+		return nil, false, k8serrors.NewConflict(apiv1.Resource("services"), desired.Name, err)
+	}
+	if err != nil {
+		logger.Error(err, "error adopting service", "service", desired.Name, "ns", namespace)
+		return nil, false, err
+	}
+	return svc, false, nil
 }

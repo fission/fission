@@ -164,13 +164,10 @@ func TestThrottler_Stress(t *testing.T) {
 
 // TestThrottler_RunOnce_FollowerTimeout pins the follower path: a caller that
 // arrives while the leader's entry is live and outwaits the TTL gets the zero
-// value and an error, and never runs its callback. Runs in a synctest bubble
-// (no wall-clock sleeps), so the Throttler is built directly: MakeThrottler
-// would start expiryService on a minute ticker, a durably-blocked goroutine
-// that the bubble refuses to leave behind.
+// value and an error, and never runs its callback.
 func TestThrottler_RunOnce_FollowerTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		th := &Throttler{locks: make(map[string]*entry), ttl: time.Second}
+		th := MakeThrottler(time.Second)
 
 		leaderStarted := make(chan struct{})
 		leaderRelease := make(chan struct{})

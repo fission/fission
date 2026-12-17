@@ -39,7 +39,7 @@ import (
 func TestVersionedSpecialize(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -271,6 +271,16 @@ func TestVersionedSpecialize(t *testing.T) {
 		assert.Emptyf(c, pods, "v1 pods (gen=%d) should be fully drained once the alias no longer retains them (still have %d)",
 			v1.Spec.FunctionGeneration, len(pods))
 	}, 4*time.Minute, 5*time.Second)
+
+	// Pod drainage is independent of Service retirement. Deleting v1 must
+	// leave v2 discoverable while the parent Function is still alive.
+	require.NoError(t, fc.FunctionVersions(ns.Name).Delete(ctx, v1Name, metav1.DeleteOptions{}))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		svcs, err := f.KubeClient().CoreV1().Services(ns.Name).List(ctx, metav1.ListOptions{LabelSelector: svcSelector})
+		require.NoError(c, err)
+		require.Len(c, svcs.Items, 1, "only v2 should retain a headless Service")
+		assert.Equal(c, v2Name, svcs.Items[0].Labels[fv1.FUNCTION_VERSION])
+	}, 30*time.Second, time.Second)
 }
 
 // postJSON POSTs a JSON-marshaled body to path on the executor's HTTP API and

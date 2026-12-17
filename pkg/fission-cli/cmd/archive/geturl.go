@@ -56,7 +56,7 @@ func (opts *GetURLSubCommand) do(input cli.Input) error {
 		fmt.Printf("URL: %s", client.GetUrl(archiveID))
 	case "s3":
 		storageBucket := resp.Header.Get("X-FISSION-BUCKET")
-		s3url := fmt.Sprintf("https://%s.s3.amazonaws.com/%s", storageBucket, archiveID)
+		s3url := storagesvcClient.S3ArchiveURL(storageBucket, archiveID)
 		fmt.Printf("URL: %s", s3url)
 	}
 

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/svcinfo"
 	"github.com/fission/fission/pkg/utils/httpx"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
@@ -25,10 +24,10 @@ import (
 // refuse connections right after the pod turns Ready). Path B pods only exist
 // for v2+ environments (the eligibility check falls v1 back to the fetcher
 // path), so the v1 text endpoint is not handled here.
-func (gp *GenericPool) loadOnlySpecialize(ctx context.Context, podIP string, fn *fv1.Function) error {
+func (gp poolSnapshot) loadOnlySpecialize(ctx context.Context, podIP string, fn *fv1.Function) error {
 	logger := otelUtils.LoggerWithTraceID(ctx, gp.logger)
 
-	specializeReq := gp.fetcherConfig.NewSpecializeRequest(fn, gp.env)
+	specializeReq := gp.fetcherConfig.NewSpecializeRequest(fn, gp.environment)
 	// This POST goes straight to the env runtime container (a per-language
 	// server, possibly an old env image, non-Go) rather than through the
 	// fetcher — same non-Go-reader contract as run.go's local /v2/specialize
@@ -38,10 +37,7 @@ func (gp *GenericPool) loadOnlySpecialize(ctx context.Context, podIP string, fn 
 		return fmt.Errorf("error encoding load request: %w", err)
 	}
 
-	specializeURL := fmt.Sprintf("http://%s:%d/v2/specialize", podIP, svcinfo.PortEnvRuntime)
-	if IsIPv6(podIP) {
-		specializeURL = fmt.Sprintf("http://[%s]:%d/v2/specialize", podIP, svcinfo.PortEnvRuntime)
-	}
+	specializeURL := "http://" + podRuntimeAddress(podIP) + "/v2/specialize"
 	logger.Info("load-only specializing image-volume pod", "function", fn.Name, "url", specializeURL)
 
 	// Unlike the fetcher's loop (which talks to 127.0.0.1), this POST crosses

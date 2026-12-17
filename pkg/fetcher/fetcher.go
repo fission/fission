@@ -13,10 +13,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -27,8 +31,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
-	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/tools/reference"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -48,6 +50,7 @@ import (
 
 type (
 	Fetcher struct {
+		publishMu        sync.Mutex // serializes only the destination check and rename
 		logger           logr.Logger
 		sharedVolumePath string
 		sharedSecretPath string
@@ -159,6 +162,9 @@ func MakeFetcher(logger logr.Logger, clientGen crd.ClientGeneratorInterface, sha
 	// the /v2/specialize POST sent to the user container, which
 	// doesn't expect our auth headers — keep the two clients separate.
 	storageHC := &http.Client{Transport: storageSigningTransport(otelhttp.NewTransport(http.DefaultTransport), string(namespace))}
+	if err := recoverStages(sharedVolumePath); err != nil {
+		fLogger.Error(err, "recovering interrupted fetches")
+	}
 	return &Fetcher{
 		logger:           fLogger,
 		sharedVolumePath: sharedVolumePath,
@@ -346,8 +352,11 @@ func (fetcher *Fetcher) SpecializeHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	code, err := fetcher.SpecializePod(ctx, req.FetchReq, req.LoadReq)
+	code, beforeLoad, err := fetcher.specializePod(ctx, req.FetchReq, req.LoadReq)
 	if err != nil {
+		if beforeLoad {
+			w.Header().Set(SpecializeRetryHeader, RetryBeforeLoad)
+		}
 		logger.Error(err, "error specializing pod", "statusCode", code)
 		http.Error(w, err.Error(), code)
 		return
@@ -368,6 +377,11 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 		return http.StatusBadRequest, fmt.Errorf("%w, request: %v", err, req)
 	}
 
+	rel, err := filepath.Rel(fetcher.sharedVolumePath, storePath)
+	if err != nil || rel == "." || strings.HasPrefix(rel, stagePrefix) {
+		return http.StatusBadRequest, errors.New("invalid fetch destination")
+	}
+
 	// verify first if the file already exists.
 	if _, err := utils.RootStat(fetcher.sharedVolumePath, storePath); err == nil {
 		logger.Info("requested file already exists at shared volume - skipping fetch",
@@ -377,11 +391,34 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 		return http.StatusOK, nil
 	}
 
-	tmpPath, err := utils.RootJoin(fetcher.sharedVolumePath, storePath+".tmp")
+	// A retry can overlap the original download. Sharing a temporary file
+	// lets an earlier writer change an artifact even after its rename.
+	stage, err := os.MkdirTemp(fetcher.sharedVolumePath, stagePrefix)
 	if err != nil {
-		logger.Error(err, "filename", req.Filename)
-		return http.StatusBadRequest, fmt.Errorf("%w, request: %v", err, req)
+		return http.StatusInternalServerError, fmt.Errorf("creating fetch directory: %w", err)
 	}
+	marker, markErr := markStage(stage)
+	if marker != nil {
+		defer func() {
+			if err := releaseStage(marker); err != nil {
+				logger.Error(err, "releasing fetch directory lock")
+			}
+		}()
+	}
+	defer func() {
+		root, err := os.OpenRoot(fetcher.sharedVolumePath)
+		if err == nil {
+			defer root.Close()
+			err = cleanStage(root, filepath.Base(stage), marker)
+		}
+		if err != nil {
+			logger.Error(err, "cleaning fetch directory")
+		}
+	}()
+	if markErr != nil {
+		return http.StatusInternalServerError, fmt.Errorf("marking fetch directory: %w", markErr)
+	}
+	tmpPath := filepath.Join(stage, "archive.tmp")
 
 	if req.FetchType == fv1.FETCH_URL {
 		otelUtils.SpanTrackEvent(ctx, "fetch_url", otelUtils.MapToAttributes(map[string]string{
@@ -424,7 +461,7 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 		// OCI archives (RFC-0001) have their own pull/extract path; the
 		// literal/url/zip handling below is tarball-specific.
 		if archive.OCI != nil {
-			return fetcher.fetchOCI(ctx, pkg, archive.OCI, storePath)
+			return fetcher.fetchOCI(ctx, pkg, archive.OCI, stage, storePath)
 		}
 
 		// get package data as literal or by url
@@ -480,9 +517,11 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 	}
 
 	// checking if file is a zip
-	if match, _ := utils.IsZipInRoot(ctx, fetcher.sharedVolumePath, tmpPath); match && !req.KeepArchive {
+	if match, err := utils.IsZipInRoot(ctx, fetcher.sharedVolumePath, tmpPath); err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("checking archive: %w", err)
+	} else if match && !req.KeepArchive {
 		// unarchive tmp file to a tmp unarchive path
-		tmpUnarchivePath := filepath.Join(fetcher.sharedVolumePath, uuid.NewString())
+		tmpUnarchivePath := filepath.Join(stage, "unpacked")
 		err := utils.UnarchiveInRoot(ctx, fetcher.sharedVolumePath, tmpPath, tmpUnarchivePath)
 		if err != nil {
 			logger.Error(err, "error unarchive", "archive_location", tmpPath,
@@ -494,7 +533,7 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 	}
 
 	// move tmp file to requested filename
-	err = fetcher.rename(tmpPath, storePath)
+	err = fetcher.publishFetch(ctx, tmpPath, storePath)
 	if err != nil {
 		logger.Error(err, "error renaming file", "original_path", tmpPath,
 			"rename_path", storePath)
@@ -665,10 +704,13 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("%s: %v", err, req.Filename), http.StatusBadRequest)
 		return
 	}
-	dstFilepath, err := utils.RootJoin(fetcher.sharedVolumePath, req.Filename+".zip")
+	if srcFilepath == filepath.Clean(fetcher.sharedVolumePath) {
+		http.Error(w, "missing artifact name", http.StatusBadRequest)
+		return
+	}
+	original, err := utils.RootStat(fetcher.sharedVolumePath, srcFilepath)
 	if err != nil {
-		logger.Error(err, "error sanitizing file path")
-		http.Error(w, fmt.Sprintf("%s: %v", err, req.Filename), http.StatusBadRequest)
+		http.Error(w, fmt.Sprintf("error locating artifact: %v", err), http.StatusInternalServerError)
 		return
 	}
 
@@ -678,10 +720,10 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 	// storage outage) from the user's build log.
 	uploadSucceeded := false
 	defer func() {
-		if !uploadSucceeded {
+		if !uploadSucceeded || filepath.Clean(fetcher.sharedVolumePath) != "/packages" {
 			return
 		}
-		errC := utils.DeleteOldPackages(srcFilepath, "DEPLOY_PKG")
+		errC := removeUploadedArtifact(fetcher.sharedVolumePath, srcFilepath, original)
 		if errC != nil {
 			m := "error deleting deploy package after upload"
 			logger.Error(errC, m)
@@ -714,7 +756,11 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 		ociPushErr = pushErr
 	}
 
+	// KeepArchive artifacts are already ready to upload. Leave their paths
+	// intact for retries. A generated zip belongs only to this attempt.
+	dstFilepath := srcFilepath
 	if req.ArchivePackage {
+		dstFilepath = filepath.Join(fetcher.sharedVolumePath, uuid.NewString()+".zip")
 		err = utils.ArchiveInRoot(ctx, fetcher.sharedVolumePath, srcFilepath, dstFilepath)
 		if err != nil {
 			e := "error archiving zip file"
@@ -722,14 +768,11 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("%s: %v", e, err), http.StatusInternalServerError)
 			return
 		}
-	} else {
-		err = utils.RootRename(fetcher.sharedVolumePath, srcFilepath, dstFilepath)
-		if err != nil {
-			e := "error renaming the archive"
-			logger.Error(err, e, "source", srcFilepath, "destination", dstFilepath)
-			http.Error(w, fmt.Sprintf("%s: %v", e, err), http.StatusInternalServerError)
-			return
-		}
+		defer func() {
+			if err := utils.RootRemove(fetcher.sharedVolumePath, dstFilepath); err != nil {
+				logger.Error(err, "error removing temporary upload archive")
+			}
+		}()
 	}
 
 	logger.Info("starting upload...")
@@ -754,7 +797,7 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("%s: %v", e, err), http.StatusInternalServerError)
 		return
 	}
-	fileID, err := ssClient.UploadReader(ctx, dstFilepath, uploadFile, uploadInfo.Size(), nil)
+	fileID, sum, err := storageSvcClient.UploadWithChecksum(ctx, ssClient, dstFilepath, uploadFile, uploadInfo.Size())
 	uploadFile.Close()
 	if err != nil {
 		e := "error uploading zip file"
@@ -763,17 +806,9 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sum, err := utils.RootFileChecksum(fetcher.sharedVolumePath, dstFilepath)
-	if err != nil {
-		e := "error calculating checksum of zip file"
-		logger.Error(err, e, "file", dstFilepath)
-		http.Error(w, fmt.Sprintf("%s: %v", e, err), http.StatusInternalServerError)
-		return
-	}
-
 	resp := &ArchiveUploadResponse{
 		ArchiveDownloadUrl: ssClient.GetUrl(fileID),
-		Checksum:           *sum,
+		Checksum:           sum,
 	}
 	if ociPushErr != nil {
 		resp.OCIPushError = ociPushErr.Error()
@@ -781,6 +816,31 @@ func (fetcher *Fetcher) UploadHandler(w http.ResponseWriter, r *http.Request) {
 	uploadSucceeded = true
 	logger.Info("completed upload request")
 	writeUploadResponse(logger, w, resp)
+}
+
+// Only remove the source selected for this upload. A sibling named
+// <artifact>.zip may belong to a separate build.
+func removeUploadedArtifact(base, path string, original os.FileInfo) error {
+	name, err := filepath.Rel(base, path)
+	if err != nil {
+		return err
+	}
+	if name == "." || !filepath.IsLocal(name) {
+		return errors.New("invalid deployment artifact path")
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	current, err := root.Stat(name)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(original, current) || original.Size() != current.Size() || !original.ModTime().Equal(current.ModTime()) {
+		return errors.New("deployment artifact changed during upload")
+	}
+	return root.RemoveAll(name)
 }
 
 // writeUploadResponse marshals and writes an upload response.
@@ -796,8 +856,19 @@ func writeUploadResponse(logger logr.Logger, w http.ResponseWriter, resp *Archiv
 	}
 }
 
-func (fetcher *Fetcher) rename(src string, dst string) error {
-	// src and dst are always under the shared volume; confine the rename to it.
+// publishFetch keeps the first successful fetch for a destination, as
+// the cache check at the start of Fetch does for sequential requests.
+func (fetcher *Fetcher) publishFetch(ctx context.Context, src, dst string) error {
+	fetcher.publishMu.Lock()
+	defer fetcher.publishMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := utils.RootStat(fetcher.sharedVolumePath, dst); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("checking fetch destination: %w", err)
+	}
 	err := utils.RootRename(fetcher.sharedVolumePath, src, dst)
 	if err != nil {
 		return fmt.Errorf("failed to move file: %w", err)
@@ -843,7 +914,19 @@ func (fetcher *Fetcher) getPkgInformation(ctx context.Context, req FunctionFetch
 	}
 }
 
+// The executor may retry a transient preparation error only when the
+// fetcher confirms the runtime has not been called.
+const (
+	SpecializeRetryHeader = "X-Fission-Specialize-Retry"
+	RetryBeforeLoad       = "before-load"
+)
+
 func (fetcher *Fetcher) SpecializePod(ctx context.Context, fetchReq FunctionFetchRequest, loadReq FunctionLoadRequest) (int, error) {
+	code, _, err := fetcher.specializePod(ctx, fetchReq, loadReq)
+	return code, err
+}
+
+func (fetcher *Fetcher) specializePod(ctx context.Context, fetchReq FunctionFetchRequest, loadReq FunctionLoadRequest) (code int, beforeLoad bool, err error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
 	startTime := time.Now()
 	defer func() {
@@ -853,17 +936,17 @@ func (fetcher *Fetcher) SpecializePod(ctx context.Context, fetchReq FunctionFetc
 
 	pkg, err := fetcher.getPkgInformation(ctx, fetchReq)
 	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("error getting package information: %w", err)
+		return http.StatusInternalServerError, true, fmt.Errorf("error getting package information: %w", err)
 	}
 
-	code, err := fetcher.Fetch(ctx, pkg, fetchReq)
+	code, err = fetcher.Fetch(ctx, pkg, fetchReq)
 	if err != nil {
-		return code, fmt.Errorf("error fetching deploy package: %w", err)
+		return code, true, fmt.Errorf("error fetching deploy package: %w", err)
 	}
 
 	code, err = fetcher.FetchSecretsAndCfgMaps(ctx, fetchReq.Secrets, fetchReq.ConfigMaps)
 	if err != nil {
-		return code, fmt.Errorf("error fetching secrets/configs: %w", err)
+		return code, true, fmt.Errorf("error fetching secrets/configs: %w", err)
 	}
 
 	// RFC-0023: materialize the scoped state token BEFORE specializing, so
@@ -872,15 +955,18 @@ func (fetcher *Fetcher) SpecializePod(ctx context.Context, fetchReq FunctionFetc
 	// ride the (pod-visible) specialize request.
 	if loadReq.StateKeyspace != "" {
 		if err := fetcher.writeStateTokenFile(loadReq); err != nil {
-			return http.StatusInternalServerError, fmt.Errorf("error writing state token file: %w", err)
+			return http.StatusInternalServerError, true, fmt.Errorf("error writing state token file: %w", err)
 		}
 	}
 
-	// Specialize the pod
+	code, err = fetcher.loadRuntime(ctx, loadReq)
+	return code, false, err
+}
 
+func (fetcher *Fetcher) loadRuntime(ctx context.Context, loadReq FunctionLoadRequest) (int, error) {
+	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
 	var contentType string
 	var specializeURL string
-	var reader *bytes.Reader
 
 	// This POST goes straight to the env runtime container (a per-language
 	// server, possibly an old env image, non-Go) — same non-Go-reader
@@ -897,129 +983,110 @@ func (fetcher *Fetcher) SpecializePod(ctx context.Context, fetchReq FunctionFetc
 	if loadReq.EnvVersion >= 2 {
 		contentType = "application/json"
 		specializeURL = fmt.Sprintf("http://127.0.0.1:%d/v2/specialize", svcinfo.PortEnvRuntime)
-		reader = bytes.NewReader(loadPayload)
 		logger.Info("calling environment v2 specialization endpoint")
 	} else {
 		contentType = "text/plain"
 		specializeURL = fmt.Sprintf("http://127.0.0.1:%d/specialize", svcinfo.PortEnvRuntime)
-		reader = bytes.NewReader([]byte{})
+		loadPayload = nil
 		logger.Info("calling environment v1 specialization endpoint")
 	}
 
+	// Bound only startup. Once the runtime accepts a connection it may
+	// legitimately spend longer loading the function under the caller's context.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	deadline := time.Now().Add(envSpecializeWaitBudget)
+	timer := time.AfterFunc(envSpecializeWaitBudget, func() { cancel(context.DeadlineExceeded) })
+	defer timer.Stop()
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			connected.Store(true)
+			timer.Stop()
+		},
+	})
+	client := *fetcher.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for attempt := 0; ; attempt++ {
+		if cause := context.Cause(ctx); cause != nil {
+			return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", cause)
+		}
+		if !time.Now().Before(deadline) {
+			return http.StatusInternalServerError, fmt.Errorf("waiting for runtime: %w", context.DeadlineExceeded)
+		}
 		otelUtils.SpanTrackEvent(ctx, "specializeCall", otelUtils.MapToAttributes(map[string]string{
 			"url": specializeURL,
 		})...)
-		resp, err := ctxhttp.Post(ctx, fetcher.httpClient, specializeURL, contentType, reader)
-		if err == nil && resp.StatusCode < 300 {
-			// Success
-			resp.Body.Close()
-			return resp.StatusCode, nil
-		}
-
-		netErr := network.Adapter(err)
-		// Only retry for the specific case of a connection error.
-		if netErr != nil && (netErr.IsConnRefusedError() || netErr.IsDialError()) {
-			if ctx.Err() == nil && time.Now().Before(deadline) {
-				// Retries are frequent now, so log the wait once per ~10s of
-				// capped delay instead of once per attempt.
-				if attempt%20 == 0 {
-					logger.Error(netErr, "error connecting to function environment pod for specialization request, retrying")
-				}
-				if !sleepCtx(ctx, envSpecializeRetryDelay(attempt)) {
-					return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", ctx.Err())
-				}
-				continue
-			}
-		}
-
-		// for 4xx, 5xx
+		resp, err := ctxhttp.Post(ctx, &client, specializeURL, contentType, bytes.NewReader(loadPayload))
 		if err == nil {
-			err = ferror.MakeErrorFromHTTP(resp)
+			if resp.StatusCode < 300 {
+				resp.Body.Close()
+				return resp.StatusCode, nil
+			}
+			return resp.StatusCode, fmt.Errorf("error specializing function pod: %w", ferror.MakeErrorFromHTTP(resp))
 		}
-
-		statusCode := http.StatusInternalServerError
-		if resp != nil {
-			statusCode = resp.StatusCode
+		if cause := context.Cause(ctx); cause != nil {
+			return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", cause)
 		}
-		return statusCode, fmt.Errorf("error specializing function pod: %w", err)
+		if connected.Load() || !SpecializationDialFailure(err) {
+			return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", err)
+		}
+		if attempt%20 == 0 {
+			logger.Error(err, "error connecting to function environment pod for specialization request, retrying")
+		}
+		if !sleepCtx(ctx, envSpecializeRetryDelay(attempt)) {
+			return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", context.Cause(ctx))
+		}
 	}
 }
 
-// WsStartHandler is used to generate websocket events in Kubernetes
+// WsStartHandler records the first active connection on the pod.
 func (fetcher *Fetcher) WsStartHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
-	if r.Method != "GET" {
-		http.Error(w, "only GET is supported on this endpoint", http.StatusMethodNotAllowed)
-		return
-	}
-	rec, err := eventRecorder(fetcher.kubeClient, logger)
-	if err != nil {
-		logger.Error(err, "Error creating recorder")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-	}
-
-	pod, err := fetcher.kubeClient.CoreV1().Pods(fetcher.Info.Namespace).Get(ctx, fetcher.Info.Name, metav1.GetOptions{})
-	if err != nil {
-		logger.Error(err, "Failed to get the pod")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-	}
-
-	ref, err := reference.GetReference(scheme.Scheme, pod)
-	if err != nil {
-		logger.Error(err, "Could not get reference for pod")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-	}
-	rec.Event(ref, corev1.EventTypeNormal, "WsConnectionStarted", "Websocket connection has been formed on this pod")
-	logger.Info("Sent websocket initiation event")
-
-	w.WriteHeader(http.StatusOK)
+	fetcher.websocketEvent(w, r, "WsConnectionStarted", "Websocket connection has been formed on this pod")
 }
 
-// WsEndHandler is used to generate inactive events in Kubernetes
+// WsEndHandler records the end of the last active connection.
 func (fetcher *Fetcher) WsEndHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	fetcher.websocketEvent(w, r, "NoActiveConnections", "Connection has been inactive")
+}
 
-	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
-
-	if r.Method != "GET" {
+func (fetcher *Fetcher) websocketEvent(w http.ResponseWriter, r *http.Request, reason, message string) {
+	if r.Method != http.MethodGet {
 		http.Error(w, "only GET is supported on this endpoint", http.StatusMethodNotAllowed)
 		return
 	}
-	rec, err := eventRecorder(fetcher.kubeClient, logger)
-	if err != nil {
-		logger.Error(err, "Error creating recorder")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-	}
+	ctx := r.Context()
+	now := time.Now()
+	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
 	pod, err := fetcher.kubeClient.CoreV1().Pods(fetcher.Info.Namespace).Get(ctx, fetcher.Info.Name, metav1.GetOptions{})
 	if err != nil {
 		logger.Error(err, "Failed to get the pod")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "could not get pod", http.StatusInternalServerError)
+		return
 	}
-
-	// There will only be one time since we've used field selector
 	ref, err := reference.GetReference(scheme.Scheme, pod)
-	if err != nil {
-		logger.Error(err, "Could not get reference for pod")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if err != nil || ref.UID == "" {
+		logger.Error(err, "Missing pod reference")
+		http.Error(w, "missing pod reference", http.StatusInternalServerError)
+		return
 	}
-	// We could use Eventf and supply the amount of time the connection was inactive although, in case of multiple connections, it doesn't make sense
-	rec.Event(ref, corev1.EventTypeNormal, "NoActiveConnections", "Connection has been inactive")
-	logger.Info("Sent no active connections event")
-
+	// Keep the pod prefix for older executors. Write one event per transition
+	// without starting a broadcaster and background workers for every request.
+	name := fmt.Sprintf("%s.%x", pod.Name, now.UnixNano())
+	if len(name) > 253 {
+		name = uuid.NewString()
+	}
+	event := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Name: name, Namespace: pod.Namespace},
+		InvolvedObject: *ref, Type: corev1.EventTypeNormal, Reason: reason, Message: message,
+		EventTime: metav1.NewMicroTime(now), Action: reason,
+		ReportingController: "fission.io/fetcher", ReportingInstance: string(pod.UID),
+		Source: corev1.EventSource{Component: "fetcher"},
+	}
+	if _, err := fetcher.kubeClient.CoreV1().Events(pod.Namespace).Create(ctx, event, metav1.CreateOptions{}); err != nil {
+		logger.Error(err, "Failed to record WebSocket event", "reason", reason)
+		http.Error(w, "could not record event", http.StatusInternalServerError)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
-}
-
-func eventRecorder(kubeClient kubernetes.Interface, logger logr.Logger) (record.EventRecorder, error) {
-	eventBroadcaster := record.NewBroadcaster()
-	eventBroadcaster.StartLogging(logger.Info)
-	eventBroadcaster.StartRecordingToSink(
-		&typedcorev1.EventSinkImpl{
-			Interface: kubeClient.CoreV1().Events("")})
-	recorder := eventBroadcaster.NewRecorder(
-		scheme.Scheme,
-		corev1.EventSource{Component: "fetcher"})
-	return recorder, nil
 }

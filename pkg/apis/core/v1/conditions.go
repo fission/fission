@@ -24,6 +24,9 @@ const (
 	// Package conditions
 	PackageConditionBuildSucceeded = "BuildSucceeded"
 	PackageConditionReady          = "Ready"
+	// PackageConditionReferencesUpdating is present while the builder manager
+	// propagates a deployment to Functions. It survives interrupted rollouts.
+	PackageConditionReferencesUpdating = "ReferencesUpdating"
 	// PackageConditionOCIPublished reports the RFC-0012 producer outcome:
 	// True = the build was published as a digest-pinned OCI image; False
 	// with reason OCIPublishDegraded = the push failed and the build fell
@@ -84,13 +87,9 @@ const (
 	// distinguishable from one that is merely queued.
 	WorkflowRunConditionAccepted = "Accepted"
 
-	// FunctionAlias conditions (RFC-0025). Resolved reports whether the
-	// alias's spec target (Version or PackageDigest) currently resolves to a
-	// FunctionVersion: True with reason FunctionAliasReasonResolved once
-	// Status.ResolvedVersion is populated; False with reason
-	// FunctionAliasReasonVersionNotFound (name-pinned target missing) or
-	// FunctionAliasReasonDigestUnmatched (digest-pinned target not yet — or
-	// no longer — recorded by any FunctionVersion) otherwise.
+	// Resolved is true only when the live Function owns the alias target.
+	// FunctionNotFound, VersionNotFound, and DigestUnmatched explain a miss.
+	// Status.ResolvedVersion can still contain the last known target.
 	FunctionAliasConditionResolved = "Resolved"
 	// FunctionAliasConditionEnvDrift surfaces the RFC-0025 "Environment &
 	// Package changes across the version boundary" gap: an Environment
@@ -136,6 +135,9 @@ const (
 	// jsonpath='{.status.conditions}'` can tell snapshot-serving from
 	// fallback-serving without reading logs.
 	FunctionReasonToolAliasFallback = "ToolAliasFallback"
+	// The alias or target belongs to another Function, or the snapshot
+	// predates Tool opt-in. The MCP server removes any previous entry.
+	FunctionReasonToolAliasUnavailable = "ToolAliasUnavailable"
 
 	// Provisioned condition reasons (RFC-0026 provisioner).
 	FunctionReasonProvisionedSatisfied = "ProvisionedSatisfied" // ProvisionedReady >= ProvisionedTarget
@@ -175,7 +177,8 @@ const (
 	TimeTriggerReasonInvalidCron    = "InvalidCron" // cron failed the robfig/cron parser (CEL cannot express it)
 
 	// MessageQueueTrigger condition reasons
-	MessageQueueTriggerReasonSubscribed = "Subscribed"
+	MessageQueueTriggerReasonSubscribed      = "Subscribed"
+	MessageQueueTriggerReasonSubscribeFailed = "SubscribeFailed"
 	// MessageQueueTriggerReasonNotOwned: the head that held this trigger's
 	// subscription tore it down because a spec change moved the trigger to a
 	// different MQ type/kind — whether another head picks it up depends on that
@@ -198,9 +201,10 @@ const (
 	WorkflowRunReasonNoController = "NoWorkflowController"
 
 	// FunctionAlias condition reasons (RFC-0025)
-	FunctionAliasReasonResolved        = "Resolved"
-	FunctionAliasReasonVersionNotFound = "VersionNotFound"
-	FunctionAliasReasonDigestUnmatched = "DigestUnmatched"
+	FunctionAliasReasonResolved         = "Resolved"
+	FunctionAliasReasonFunctionNotFound = "FunctionNotFound"
+	FunctionAliasReasonVersionNotFound  = "VersionNotFound"
+	FunctionAliasReasonDigestUnmatched  = "DigestUnmatched"
 	// EnvDrift condition reasons.
 	FunctionAliasReasonEnvGenerationDrift = "EnvGenerationDrift" // live Environment Generation has moved past the resolved version's EnvObservedGeneration
 	FunctionAliasReasonEnvCurrent         = "EnvCurrent"         // live Environment Generation still matches the resolved version's EnvObservedGeneration

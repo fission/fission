@@ -7,6 +7,7 @@ package function
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -67,6 +68,8 @@ func functionHeaders(meta metav1.ObjectMeta) []string {
 type localRuntime interface {
 	// PullImage fetches the image if not present locally (best-effort).
 	PullImage(ctx context.Context, image string) error
+	// InspectImage returns the immutable image ID and its configured environment.
+	InspectImage(ctx context.Context, image string) (string, []string, error)
 	// StartContainer creates and starts the env runtime container and returns its id.
 	StartContainer(ctx context.Context, spec containerSpec) (string, error)
 	// Logs returns the container's recent (multiplexed) log stream.
@@ -169,6 +172,17 @@ func newDockerRuntime(logger logr.Logger) (*dockerRuntime, error) {
 	return &dockerRuntime{cli: cli, logger: logger, progress: os.Stderr}, nil
 }
 
+func (d *dockerRuntime) InspectImage(ctx context.Context, image string) (string, []string, error) {
+	info, err := d.cli.ImageInspect(ctx, image)
+	if err != nil {
+		return "", nil, err
+	}
+	if info.Config == nil {
+		return "", nil, fmt.Errorf("missing image configuration")
+	}
+	return info.ID, info.Config.Env, nil
+}
+
 func (d *dockerRuntime) PullImage(ctx context.Context, image string) error {
 	// Best-effort throughout: a locally-present image (e.g. a private/dev tag that
 	// the registry won't serve) is fine — StartContainer is the authority on
@@ -267,8 +281,13 @@ func (d *dockerRuntime) StartContainer(ctx context.Context, spec containerSpec) 
 	if _, err := d.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
 		// Reap the created-but-unstarted container so a failed start (e.g. a
 		// host-port conflict from the freePort→start race) doesn't orphan it.
-		_, _ = d.cli.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
-		return "", fmt.Errorf("starting container: %w", err)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		startErr := fmt.Errorf("starting container: %w", err)
+		if _, removeErr := d.cli.ContainerRemove(cleanup, created.ID, client.ContainerRemoveOptions{Force: true}); removeErr != nil {
+			return "", errors.Join(startErr, fmt.Errorf("removing container %s: %w", created.ID, removeErr))
+		}
+		return "", startErr
 	}
 	return created.ID, nil
 }

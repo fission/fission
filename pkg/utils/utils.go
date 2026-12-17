@@ -376,34 +376,32 @@ func FindFreePort() (int, error) {
 	return ports[0], nil
 }
 
-// DeleteOldPackages deletes src and built deployment packages from builder's storage.
-// The function also verifies that sharedVolumePath for builder and fetcher containers
-// is /packages. A source_package contains a directory and a .tmp file while a deployment
-// package contains a directory and a .zip file.
+// DeleteOldPackages removes one direct child of the builder volume and its
+// companion file. Never interpret a missing filename as the volume itself.
 func DeleteOldPackages(pkgPath, pkgType string) error {
-	sharedVolumePath := "/packages"
-	if !strings.HasPrefix(pkgPath, sharedVolumePath) {
+	return deletePackageFiles("/packages", pkgPath, pkgType)
+}
+
+func deletePackageFiles(volume, pkgPath, pkgType string) error {
+	if filepath.Clean(pkgPath) != pkgPath || filepath.Dir(pkgPath) != volume || pkgPath == volume {
 		return fmt.Errorf("invalid shared volume path: %s", pkgPath)
 	}
-
-	var file string
+	var suffix string
 	switch pkgType {
 	case "DEPLOY_PKG":
-		file = pkgPath + ".zip"
+		suffix = ".zip"
 	case "SRC_PKG":
-		file = pkgPath + ".tmp"
+		suffix = ".tmp"
+	default:
+		return fmt.Errorf("unknown package type %q", pkgType)
 	}
-
-	err := os.RemoveAll(pkgPath)
+	root, err := os.OpenRoot(volume)
 	if err != nil {
 		return err
 	}
-	err = os.RemoveAll(file)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	defer root.Close()
+	name := filepath.Base(pkgPath)
+	return errors.Join(root.RemoveAll(name), root.RemoveAll(name+suffix))
 }
 
 func IsOwnerReferencesEnabled() bool {

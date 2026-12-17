@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/conditions"
@@ -52,6 +53,7 @@ func testVersion(fnName string, seq int64, digest string) *fv1.FunctionVersion {
 		Labels:    map[string]string{fv1.VersionFunctionNameLabel: fnName},
 		Spec: fv1.FunctionVersionSpec{
 			FunctionName:  fnName,
+			FunctionUID:   "fn-uid",
 			Sequence:      seq,
 			PackageDigest: digest,
 		},
@@ -776,7 +778,7 @@ func TestMapEnvToAliasesEnqueuesCrossNamespaceMatch(t *testing.T) {
 	aliasOther := testAliasNamePinned("prod-other", "hello2", vOther.Name)
 	aliasOther.Status.ResolvedVersion = vOther.Name
 
-	// unresolved: no ResolvedVersion at all -- must never be enqueued.
+	// The target version does not exist, so there is no matching snapshot.
 	aliasUnresolved := testAliasNamePinned("unresolved", "hello3", "hello3-v1")
 
 	r, _ := newAliasReconciler(t, vMatch, aliasMatch, vFallback, aliasFallback, vOther, aliasOther, aliasUnresolved)
@@ -825,7 +827,7 @@ func TestAliasReconcileCanaryShimProgressionThenPromotionWrites(t *testing.T) {
 	oldVer := testVersion("orders", 1, "")
 	newVer := testVersion("orders", 2, "")
 	alias := testAliasNamePinned("prod", "orders", oldVer.Name)
-	r, c := newAliasReconciler(t, oldVer, newVer, alias)
+	r, c := newAliasReconciler(t, testFunction("orders", "fn-uid"), oldVer, newVer, alias)
 
 	// Establish ResolvedVersion=old, no History (first-ever resolution).
 	reconcileAlias(t, r, "prod")
@@ -868,7 +870,7 @@ func TestAliasReconcileCanaryShimFailureWriteAppendsNothing(t *testing.T) {
 	oldVer := testVersion("orders", 1, "")
 	newVer := testVersion("orders", 2, "")
 	alias := testAliasNamePinned("prod", "orders", oldVer.Name)
-	r, c := newAliasReconciler(t, oldVer, newVer, alias)
+	r, c := newAliasReconciler(t, testFunction("orders", "fn-uid"), oldVer, newVer, alias)
 
 	reconcileAlias(t, r, "prod") // establish ResolvedVersion=old, no History
 
@@ -892,4 +894,108 @@ func TestAliasReconcileCanaryShimFailureWriteAppendsNothing(t *testing.T) {
 	got := getAlias(t, c, "prod")
 	assert.Equal(t, oldVer.Name, got.Status.ResolvedVersion)
 	assert.Empty(t, got.Status.History, "a rollback write that never changed Version must append nothing")
+}
+
+func TestAliasResolutionAfterFunctionReplacement(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"name", "digest", "other function"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			fn := testFunction("hello", "replacement")
+			old := testVersion("hello", 9, "sha256:aaa")
+			old.Spec.FunctionUID = "original"
+			current := testVersion("hello", 1, old.Spec.PackageDigest)
+			current.Spec.FunctionUID = fn.UID
+			alias := testAliasNamePinned("prod", fn.Name, old.Name)
+			switch mode {
+			case "digest":
+				alias = testAliasDigestPinned("prod", fn.Name, old.Spec.PackageDigest)
+			case "other function":
+				old.Spec.FunctionName = "other"
+				old.Spec.FunctionUID = fn.UID
+			}
+			r, c := newAliasReconciler(t, fn, old, current, alias)
+			reconcileAlias(t, r, alias.Name)
+			got := getAlias(t, c, alias.Name)
+			if mode == "digest" {
+				assert.Equal(t, current.Name, got.Status.ResolvedVersion)
+				assert.True(t, conditions.IsTrue(got.Status.Conditions, fv1.FunctionAliasConditionResolved))
+				return
+			}
+			assert.Empty(t, got.Status.ResolvedVersion)
+			assert.False(t, conditions.IsTrue(got.Status.Conditions, fv1.FunctionAliasConditionResolved))
+		})
+	}
+}
+
+func TestAliasOwnerAppears(t *testing.T) {
+	t.Parallel()
+	fn := testFunction("hello", "fn-uid")
+	v := testVersion(fn.Name, 1, "sha256:aaa")
+	alias := testAliasNamePinned("prod", fn.Name, v.Name)
+	unrelated := testAliasNamePinned("other", "other", "other-v1")
+	remote := alias.DeepCopy()
+	remote.Namespace = "elsewhere"
+	r, c := newAliasReconciler(t, v, alias, unrelated, remote)
+	reconcileAlias(t, r, alias.Name)
+	got := getAlias(t, c, alias.Name)
+	cond := conditions.Find(got.Status.Conditions, fv1.FunctionAliasConditionResolved)
+	require.NotNil(t, cond)
+	assert.Equal(t, fv1.FunctionAliasReasonFunctionNotFound, cond.Reason)
+	require.NoError(t, c.Create(t.Context(), fn))
+	requests := r.mapFunctionToAliases(t.Context(), fn)
+	require.Equal(t, []ctrl.Request{{NamespacedName: client.ObjectKeyFromObject(alias)}}, requests)
+	reconcileAlias(t, r, requests[0].Name)
+	got = getAlias(t, c, alias.Name)
+	assert.Equal(t, v.Name, got.Status.ResolvedVersion)
+	assert.True(t, conditions.IsTrue(got.Status.Conditions, fv1.FunctionAliasConditionResolved))
+}
+
+func TestAliasEnvironmentBeforeStatus(t *testing.T) {
+	t.Parallel()
+	fn := testFunction("hello", "fn-uid")
+	version := testVersionWithEnv("hello", 1, "sha256:aaa", "", "nodejs", 1, "node:v1")
+	alias := testAliasNamePinned("prod", "hello", version.Name)
+	env := testEnvironment("default", "nodejs", 2, "node:v1")
+	r, c := newAliasReconciler(t, fn, alias, version, env)
+	// The Environment watch can see the new generation while the alias
+	// informer still shows the object from before its first status patch.
+	requests := r.mapEnvToAliases(t.Context(), env)
+	require.Len(t, requests, 1)
+	_, err := r.Reconcile(t.Context(), requests[0])
+	require.NoError(t, err)
+	got := getAlias(t, c, alias.Name)
+	assert.True(t, conditions.IsTrue(got.Status.Conditions, fv1.FunctionAliasConditionEnvDrift))
+}
+
+func TestAliasRejectsStaleStatusPatch(t *testing.T) {
+	t.Parallel()
+	alias := testAliasNamePinned("prod", "hello", "hello-v1")
+	r, c := newAliasReconciler(t, alias)
+	stale := getAlias(t, c, alias.Name)
+	current := stale.DeepCopy()
+	current.Spec.Version = "hello-v2"
+	require.NoError(t, c.Update(t.Context(), current))
+	err := r.writeStatus(t.Context(), stale, "hello-v1", true, fv1.FunctionAliasReasonResolved)
+	assert.True(t, apierrors.IsConflict(err), "stale status patch must conflict, got %v", err)
+	assert.Empty(t, getAlias(t, c, alias.Name).Status.ResolvedVersion)
+}
+
+func TestAliasDigestResolutionRechecksDrift(t *testing.T) {
+	t.Parallel()
+	fn := testFunction("hello", "fn-uid")
+	v := testVersionWithEnv("hello", 1, "sha256:aaa", "", "nodejs", 1, "node:v1")
+	before := testAliasDigestPinned("prod", "hello", v.Spec.PackageDigest)
+	env := testEnvironment("default", "nodejs", 2, "node:v1")
+	r, c := newAliasReconciler(t, fn, v, before, env)
+	require.Empty(t, r.mapEnvToAliases(t.Context(), env))
+	after := getAlias(t, c, before.Name)
+	after.Status.ResolvedVersion = v.Name
+	require.NoError(t, c.Status().Update(t.Context(), after))
+	pred := aliasWatchPredicate()
+	require.True(t, pred.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
+	reconcileAlias(t, r, after.Name)
+	got := getAlias(t, c, after.Name)
+	assert.True(t, conditions.IsTrue(got.Status.Conditions, fv1.FunctionAliasConditionEnvDrift))
+	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: after, ObjectNew: got}), "condition changes must not cause a write loop")
 }

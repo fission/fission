@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"slices"
@@ -241,13 +242,13 @@ func (m *canaryConfigMgr) step(ctx context.Context, cfg *fv1.CanaryConfig) (step
 			return stepOutcome{requeue: true}, nil
 		}
 
-		if failurePercent == -1 {
-			// No requests reached the url in this window — nothing to evaluate.
-			log.Info("no requests observed for url in window", "url", urlPath)
+		if math.IsNaN(failurePercent) || failurePercent < 0 || failurePercent > 100 {
+			// No traffic or invalid counter deltas cannot establish a healthy window.
+			log.Info("no usable failure rate for window", "url", urlPath, "percentage", failurePercent)
 			return stepOutcome{requeue: true}, nil
 		}
 
-		if int(failurePercent) > cfg.Spec.FailureThreshold {
+		if failurePercent > float64(cfg.Spec.FailureThreshold) {
 			log.Info("failure percentage crossed threshold; rolling back",
 				"failure_percent", failurePercent, "threshold", cfg.Spec.FailureThreshold)
 			if err := m.rollbackWeights(ctx, cfg, trigger); err != nil {
@@ -313,7 +314,21 @@ func (m *canaryConfigMgr) stepAlias(ctx context.Context, cfg *fv1.CanaryConfig, 
 	aliasName := trigger.Spec.FunctionReference.Alias
 	log := m.logger.WithValues("name", cfg.Name, "namespace", cfg.Namespace, "alias", aliasName)
 
-	alias, failReason, err := m.validateAliasRollout(ctx, cfg, aliasName)
+	alias := &fv1.FunctionAlias{}
+	key := types.NamespacedName{Namespace: cfg.Namespace, Name: aliasName}
+	if err := m.apiReader.Get(ctx, key, alias); err != nil {
+		if apierrors.IsNotFound(err) {
+			return stepOutcome{terminalStatus: fv1.CanaryConfigStatusFailed, message: fmt.Sprintf("function alias %s not found", key)}, nil
+		}
+		return stepOutcome{}, err
+	}
+	if result := committedAliasResult(cfg, trigger, alias); result != "" {
+		if err := m.readObserved(ctx, trigger, &fv1.HTTPTrigger{}); err != nil {
+			return stepOutcome{}, err
+		}
+		return stepOutcome{terminalStatus: result}, nil
+	}
+	failReason, err := m.validateAliasRollout(ctx, cfg, alias)
 	if err != nil {
 		return stepOutcome{}, err
 	}
@@ -354,15 +369,15 @@ func (m *canaryConfigMgr) stepAlias(ctx context.Context, cfg *fv1.CanaryConfig, 
 			return stepOutcome{requeue: true}, nil
 		}
 
-		if failurePercent == -1 {
-			log.Info("no requests observed for url in window", "url", urlPath)
+		if math.IsNaN(failurePercent) || failurePercent < 0 || failurePercent > 100 {
+			log.Info("no usable failure rate for window", "url", urlPath, "percentage", failurePercent)
 			return stepOutcome{requeue: true}, nil
 		}
 
-		if int(failurePercent) > cfg.Spec.FailureThreshold {
+		if failurePercent > float64(cfg.Spec.FailureThreshold) {
 			log.Info("failure percentage crossed threshold; rolling back alias",
 				"failure_percent", failurePercent, "threshold", cfg.Spec.FailureThreshold)
-			if err := m.rollbackAlias(ctx, cfg, alias); err != nil {
+			if err := m.rollbackAlias(ctx, cfg, trigger, alias); err != nil {
 				log.Error(err, "error rolling back alias canary")
 				return stepOutcome{}, err
 			}
@@ -370,7 +385,7 @@ func (m *canaryConfigMgr) stepAlias(ctx context.Context, cfg *fv1.CanaryConfig, 
 		}
 	}
 
-	done, err := m.rollForwardAlias(ctx, cfg, alias)
+	done, err := m.rollForwardAlias(ctx, cfg, trigger, alias)
 	if err != nil {
 		log.Error(err, "error stepping alias weight; will retry", "alias", aliasName)
 		return stepOutcome{requeue: true}, nil
@@ -380,6 +395,32 @@ func (m *canaryConfigMgr) stepAlias(ctx context.Context, cfg *fv1.CanaryConfig, 
 		return stepOutcome{terminalStatus: fv1.CanaryConfigStatusSucceeded}, nil
 	}
 	return stepOutcome{requeue: true}, nil
+}
+
+// Record the terminal decision in the same update as the traffic change.
+// A status patch can fail or the leader can exit before it runs. Neither
+// alias history nor the destination alone proves who changed traffic.
+const aliasResultAnnotation = "fission.io/canary-result"
+
+func aliasResultKey(cfg *fv1.CanaryConfig, trigger *fv1.HTTPTrigger, alias *fv1.FunctionAlias, generation int64) string {
+	return fmt.Sprintf("%s/%d:%s/%d:%s/%d", cfg.UID, cfg.Generation, trigger.UID, trigger.Generation, alias.UID, generation)
+}
+
+func committedAliasResult(cfg *fv1.CanaryConfig, trigger *fv1.HTTPTrigger, alias *fv1.FunctionAlias) string {
+	if cfg.UID == "" || trigger.UID == "" || alias.UID == "" || alias.DeletionTimestamp != nil ||
+		alias.Spec.Weight != nil || alias.Spec.SecondaryVersion != "" || alias.Spec.PackageDigest != "" || fv1.IsSpecManaged(alias.Annotations) {
+		return ""
+	}
+	if alias.Annotations[aliasResultAnnotation] != aliasResultKey(cfg, trigger, alias, alias.Generation) {
+		return ""
+	}
+	switch alias.Spec.Version {
+	case cfg.Spec.NewFunction:
+		return fv1.CanaryConfigStatusSucceeded
+	case cfg.Spec.OldFunction:
+		return fv1.CanaryConfigStatusFailed
+	}
+	return ""
 }
 
 // validateAliasRollout performs the reconcile-start checks an alias-mode
@@ -403,18 +444,10 @@ func (m *canaryConfigMgr) stepAlias(ctx context.Context, cfg *fv1.CanaryConfig, 
 // rationale: an uncached read observes a concurrent edit to the alias or its
 // target versions on the very next step rather than serving a stale
 // informer-cached copy.
-func (m *canaryConfigMgr) validateAliasRollout(ctx context.Context, cfg *fv1.CanaryConfig, aliasName string) (*fv1.FunctionAlias, string, error) {
-	alias := &fv1.FunctionAlias{}
-	aliasKey := types.NamespacedName{Namespace: cfg.Namespace, Name: aliasName}
-	if err := m.apiReader.Get(ctx, aliasKey, alias); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Sprintf("function alias %s not found", aliasKey), nil
-		}
-		return nil, "", err
-	}
-
+func (m *canaryConfigMgr) validateAliasRollout(ctx context.Context, cfg *fv1.CanaryConfig, alias *fv1.FunctionAlias) (string, error) {
+	aliasKey := client.ObjectKeyFromObject(alias)
 	if alias.Spec.PackageDigest != "" {
-		return nil, fmt.Sprintf("function alias %s is digest-pinned (packageDigest %q); alias-mode canary requires a name-pinned alias (spec.version), not a declarative digest pin",
+		return fmt.Sprintf("function alias %s is digest-pinned (packageDigest %q); alias-mode canary requires a name-pinned alias (spec.version), not a declarative digest pin",
 			aliasKey, alias.Spec.PackageDigest), nil
 	}
 	// fv1.IsSpecManaged: key PRESENCE marks the alias spec-managed, matching
@@ -422,7 +455,7 @@ func (m *canaryConfigMgr) validateAliasRollout(ctx context.Context, cfg *fv1.Can
 	// present-but-empty annotation value still means a `fission spec`
 	// deployment stamped this alias.
 	if fv1.IsSpecManaged(alias.Annotations) {
-		return nil, fmt.Sprintf("function alias %s is managed by `fission spec` (Git); the promotion write would be reverted by the next `spec apply` — detach it from the deployment (see `fission fn rollback --detach`) before running an alias-mode canary against it",
+		return fmt.Sprintf("function alias %s is managed by `fission spec` (Git); the promotion write would be reverted by the next `spec apply` — detach it from the deployment (see `fission fn rollback --detach`) before running an alias-mode canary against it",
 			aliasKey), nil
 	}
 
@@ -433,7 +466,7 @@ func (m *canaryConfigMgr) validateAliasRollout(ctx context.Context, cfg *fv1.Can
 	// cfg.Spec.OldFunction) would silently repoint a live alias away from
 	// whatever it actually currently serves.
 	if alias.Spec.Version != cfg.Spec.OldFunction {
-		return nil, fmt.Sprintf("function alias %s currently points at %q, expected OldFunction %q — repoint the alias or fix the canary spec",
+		return fmt.Sprintf("function alias %s currently points at %q, expected OldFunction %q — repoint the alias or fix the canary spec",
 			aliasKey, alias.Spec.Version, cfg.Spec.OldFunction), nil
 	}
 
@@ -441,17 +474,17 @@ func (m *canaryConfigMgr) validateAliasRollout(ctx context.Context, cfg *fv1.Can
 		v := &fv1.FunctionVersion{}
 		if err := m.apiReader.Get(ctx, types.NamespacedName{Namespace: cfg.Namespace, Name: versionName}, v); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil, fmt.Sprintf("function version %s/%s not found", cfg.Namespace, versionName), nil
+				return fmt.Sprintf("function version %s/%s not found", cfg.Namespace, versionName), nil
 			}
-			return nil, "", err
+			return "", err
 		}
 		if v.Spec.FunctionName != alias.Spec.FunctionName {
-			return nil, fmt.Sprintf("function version %s/%s belongs to function %q, not alias %s's function %q",
+			return fmt.Sprintf("function version %s/%s belongs to function %q, not alias %s's function %q",
 				cfg.Namespace, versionName, v.Spec.FunctionName, aliasKey, alias.Spec.FunctionName), nil
 		}
 	}
 
-	return alias, "", nil
+	return "", nil
 }
 
 // rollForwardAlias steps WeightIncrement percent of the primary's share onto
@@ -474,7 +507,7 @@ func (m *canaryConfigMgr) validateAliasRollout(ctx context.Context, cfg *fv1.Can
 // back. Without this gate a WeightIncrement >= 100 canary would terminally
 // promote a 100%-failing secondary in its very first tick, with zero
 // observed evaluation windows.
-func (m *canaryConfigMgr) rollForwardAlias(ctx context.Context, cfg *fv1.CanaryConfig, alias *fv1.FunctionAlias) (bool, error) {
+func (m *canaryConfigMgr) rollForwardAlias(ctx context.Context, cfg *fv1.CanaryConfig, trigger *fv1.HTTPTrigger, alias *fv1.FunctionAlias) (bool, error) {
 	primaryWeight := 100
 	if alias.Spec.Weight != nil {
 		primaryWeight = *alias.Spec.Weight
@@ -483,13 +516,13 @@ func (m *canaryConfigMgr) rollForwardAlias(ctx context.Context, cfg *fv1.CanaryC
 	if primaryWeight < 100 && primaryWeight-cfg.Spec.WeightIncrement <= 0 {
 		m.logger.Info("alias canary rollout complete; promoting secondary to primary",
 			"name", cfg.Name, "namespace", cfg.Namespace, "alias", alias.Name, "version", cfg.Spec.NewFunction)
-		return true, m.updateFunctionAliasWithRetries(ctx, alias.Namespace, alias.Name, cfg.Spec.NewFunction, nil, "")
+		return true, m.updateFunctionAliasWithRetries(ctx, cfg, trigger, alias, cfg.Spec.NewFunction, nil, "")
 	}
 
 	newWeight := max(0, primaryWeight-cfg.Spec.WeightIncrement)
 	m.logger.Info("stepped down alias primary weight",
 		"name", cfg.Name, "namespace", cfg.Namespace, "alias", alias.Name, "primary_weight", newWeight)
-	return false, m.updateFunctionAliasWithRetries(ctx, alias.Namespace, alias.Name, cfg.Spec.OldFunction, &newWeight, cfg.Spec.NewFunction)
+	return false, m.updateFunctionAliasWithRetries(ctx, cfg, trigger, alias, cfg.Spec.OldFunction, &newWeight, cfg.Spec.NewFunction)
 }
 
 // rollbackAlias repoints the alias fully back to the primary (old) target,
@@ -498,22 +531,62 @@ func (m *canaryConfigMgr) rollForwardAlias(ctx context.Context, cfg *fv1.CanaryC
 // never changes ResolvedVersion and produces ZERO History appends; contrast
 // with rollForwardAlias's terminal "done" write, which does repoint Version
 // and is the only write that appends.
-func (m *canaryConfigMgr) rollbackAlias(ctx context.Context, cfg *fv1.CanaryConfig, alias *fv1.FunctionAlias) error {
-	return m.updateFunctionAliasWithRetries(ctx, alias.Namespace, alias.Name, cfg.Spec.OldFunction, nil, "")
+func (m *canaryConfigMgr) rollbackAlias(ctx context.Context, cfg *fv1.CanaryConfig, trigger *fv1.HTTPTrigger, alias *fv1.FunctionAlias) error {
+	return m.updateFunctionAliasWithRetries(ctx, cfg, trigger, alias, cfg.Spec.OldFunction, nil, "")
 }
 
-// updateFunctionAliasWithRetries persists version/weight/secondaryVersion
-// onto the FunctionAlias named by namespace/name, retrying the
-// optimistic-concurrency conflicts a concurrent write produces — mirroring
-// updateHttpTriggerWithRetries. The re-read goes through the uncached
-// apiReader for the same reason: the cache-backed client would keep
-// re-serving the stale object on every retry.
-func (m *canaryConfigMgr) updateFunctionAliasWithRetries(ctx context.Context, namespace, name, version string, weight *int, secondaryVersion string) error {
-	key := types.NamespacedName{Namespace: namespace, Name: name}
+// Recheck the identity and generation used for the decision on every retry.
+// A status-only write can change ResourceVersion without invalidating the
+// metrics window. Update uses the live ResourceVersion to catch a later race.
+func (m *canaryConfigMgr) readObserved(ctx context.Context, observed, live client.Object) error {
+	key := client.ObjectKeyFromObject(observed)
+	if err := m.apiReader.Get(ctx, key, live); err != nil {
+		return err
+	}
+	if live.GetUID() != observed.GetUID() || live.GetGeneration() != observed.GetGeneration() || live.GetDeletionTimestamp() != nil {
+		return fmt.Errorf("%T %s changed during canary evaluation", observed, key)
+	}
+	return nil
+}
+
+func (m *canaryConfigMgr) activeRollout(ctx context.Context, observed *fv1.CanaryConfig) (*fv1.CanaryConfig, error) {
+	live := &fv1.CanaryConfig{}
+	if err := m.readObserved(ctx, observed, live); err != nil {
+		return nil, err
+	}
+	if live.Status.Status != "" && live.Status.Status != fv1.CanaryConfigStatusPending {
+		return nil, fmt.Errorf("canary %s is already %s", client.ObjectKeyFromObject(live), live.Status.Status)
+	}
+	return live, nil
+}
+
+// An alias can become spec-managed through an annotation alone. Recheck
+// ownership even when the generation still matches the initial read.
+func (m *canaryConfigMgr) updateFunctionAliasWithRetries(ctx context.Context, cfg *fv1.CanaryConfig, trigger *fv1.HTTPTrigger, observed *fv1.FunctionAlias, version string, weight *int, secondaryVersion string) error {
+	key := client.ObjectKeyFromObject(observed)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		alias := &fv1.FunctionAlias{}
-		if err := m.apiReader.Get(ctx, key, alias); err != nil {
+		if _, err := m.activeRollout(ctx, cfg); err != nil {
 			return err
+		}
+		if err := m.readObserved(ctx, trigger, &fv1.HTTPTrigger{}); err != nil {
+			return err
+		}
+		alias := &fv1.FunctionAlias{}
+		if err := m.readObserved(ctx, observed, alias); err != nil {
+			return err
+		}
+		if fv1.IsSpecManaged(alias.Annotations) {
+			return fmt.Errorf("function alias %s became spec-managed during rollout", key)
+		}
+		if weight == nil {
+			// Both terminal transitions clear a non-nil weight. Kubernetes
+			// increments the CR generation once for that spec mutation.
+			if alias.Annotations == nil {
+				alias.Annotations = map[string]string{}
+			}
+			alias.Annotations[aliasResultAnnotation] = aliasResultKey(cfg, trigger, alias, alias.Generation+1)
+		} else {
+			delete(alias.Annotations, aliasResultAnnotation)
 		}
 		alias.Spec.Version = version
 		alias.Spec.Weight = weight
@@ -543,9 +616,9 @@ func (m *canaryConfigMgr) updateFunctionAliasWithRetries(ctx context.Context, na
 // which the reconciler never re-evaluates or rolls back — with the new
 // function's very first traffic, zero windows observed.
 func (m *canaryConfigMgr) rollForward(ctx context.Context, cfg *fv1.CanaryConfig, trigger *fv1.HTTPTrigger) (bool, error) {
-	weights := trigger.Spec.FunctionReference.FunctionWeights
+	weights := maps.Clone(trigger.Spec.FunctionReference.FunctionWeights)
 	done := false
-	if weights[cfg.Spec.NewFunction]+cfg.Spec.WeightIncrement >= 100 {
+	if cfg.Spec.WeightIncrement >= 100-weights[cfg.Spec.NewFunction] {
 		done = weights[cfg.Spec.NewFunction] > 0
 		weights[cfg.Spec.NewFunction] = 100
 		weights[cfg.Spec.OldFunction] = 0
@@ -557,17 +630,17 @@ func (m *canaryConfigMgr) rollForward(ctx context.Context, cfg *fv1.CanaryConfig
 	m.logger.Info("incremented function weights",
 		"name", cfg.Name, "namespace", cfg.Namespace, "function_weights", weights)
 
-	return done, m.updateHttpTriggerWithRetries(ctx, trigger.Namespace, trigger.Name, weights)
+	return done, m.updateHttpTriggerWithRetries(ctx, cfg, trigger, weights)
 }
 
 // rollbackWeights shifts all traffic back to the old function. Unlike the old
 // rollback it does not write the canary status — the reconciler owns the
 // terminal Failed status write (writeStatus).
 func (m *canaryConfigMgr) rollbackWeights(ctx context.Context, cfg *fv1.CanaryConfig, trigger *fv1.HTTPTrigger) error {
-	weights := trigger.Spec.FunctionReference.FunctionWeights
+	weights := maps.Clone(trigger.Spec.FunctionReference.FunctionWeights)
 	weights[cfg.Spec.NewFunction] = 0
 	weights[cfg.Spec.OldFunction] = 100
-	return m.updateHttpTriggerWithRetries(ctx, trigger.Namespace, trigger.Name, weights)
+	return m.updateHttpTriggerWithRetries(ctx, cfg, trigger, weights)
 }
 
 // updateHttpTriggerWithRetries persists fnWeights onto the HTTPTrigger,
@@ -576,11 +649,14 @@ func (m *canaryConfigMgr) rollbackWeights(ctx context.Context, cfg *fv1.CanaryCo
 // uncached apiReader: the cache-backed client would re-serve the same stale
 // object on each retry, so the conflict would never clear. A conflict that
 // outlasts the backoff is returned so the reconciler can requeue.
-func (m *canaryConfigMgr) updateHttpTriggerWithRetries(ctx context.Context, namespace, name string, fnWeights map[string]int) error {
-	key := types.NamespacedName{Namespace: namespace, Name: name}
+func (m *canaryConfigMgr) updateHttpTriggerWithRetries(ctx context.Context, cfg *fv1.CanaryConfig, observed *fv1.HTTPTrigger, fnWeights map[string]int) error {
+	key := client.ObjectKeyFromObject(observed)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if _, err := m.activeRollout(ctx, cfg); err != nil {
+			return err
+		}
 		trigger := &fv1.HTTPTrigger{}
-		if err := m.apiReader.Get(ctx, key, trigger); err != nil {
+		if err := m.readObserved(ctx, observed, trigger); err != nil {
 			return err
 		}
 		// Copy the computed weights into the freshly-read trigger's own map

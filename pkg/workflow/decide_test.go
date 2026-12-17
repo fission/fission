@@ -102,6 +102,15 @@ func TestDecideRetryFlow(t *testing.T) {
 		assert.Positive(t, got.delay)
 	})
 
+	t.Run("replay rejects a retry before its timer fires", func(t *testing.T) {
+		t.Parallel()
+		s := newRunState()
+		err := s.fold(wfLog(t, started, sched(1), fail(1), sched(2)), nil)
+		require.ErrorContains(t, err, "W1/W5")
+		assert.Equal(t, int32(1), s.Attempts["a"])
+		assert.Equal(t, int64(3), s.LastSeq)
+	})
+
 	t.Run("timer fired -> schedule attempt+1 (W5)", func(t *testing.T) {
 		t.Parallel()
 		got := decide(foldOf(t, started, sched(1), fail(1),
@@ -157,4 +166,38 @@ func TestDecideRetryFlow(t *testing.T) {
 			assert.NotEqual(t, "a", got.state)
 		}
 	})
+}
+
+func TestW25NoBackoffAfterCatch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		failure string
+		budget  int
+	}{
+		{"permanent", fv1.WorkflowErrPermanentError, 2},
+		{"typed", "PaymentDeclined", 2},
+		{"exhausted", fv1.WorkflowErrTimeout, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := pipelineSpec()
+			a, b := spec.States["a"], spec.States["b"]
+			a.Next = "done"
+			a.Retry = &fv1.RetryPolicy{MaxAttempts: new(tc.budget)}
+			a.Catch = []fv1.WorkflowCatchRoute{{ErrorType: fv1.WorkflowErrAll, Next: "b"}}
+			b.Next = "a"
+			spec.States["a"], spec.States["b"] = a, b
+			require.NoError(t, spec.Validate())
+			s := foldOf(t,
+				Event{Type: EvRunStarted, Spec: spec},
+				Event{Type: EvStepScheduled, State: "a", Attempt: 1},
+				Event{Type: EvStepFailed, State: "a", Attempt: 1, ErrorType: tc.failure},
+				Event{Type: EvStepScheduled, State: "b", Attempt: 1},
+				Event{Type: EvStepSucceeded, State: "b", Attempt: 1, Output: json.RawMessage(`{"recovered":true}`)},
+			)
+			require.Equal(t, "a", s.Current)
+			assert.Equal(t, action{kind: actScheduleStep, state: "a", attempt: 2}, decide(s, false, time.Now(), nil)[0])
+		})
+	}
 }

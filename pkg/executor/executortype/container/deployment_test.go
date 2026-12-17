@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -400,7 +402,7 @@ func TestContainerScaleFromZeroWaitsForAvailability(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 
-			_, err := cn.createOrGetDeployment(ctx, fn, "ctr-fn", map[string]string{"app": "ctr"}, nil, ns)
+			_, _, err := cn.createOrGetDeployment(ctx, fn, "ctr-fn", map[string]string{"app": "ctr"}, nil, ns)
 			require.Error(t, err, "scale-from-zero must not report success while no replica is available")
 			assert.ErrorIs(t, err, context.DeadlineExceeded,
 				"expected the readiness wait to run to its deadline, got: %v", err)
@@ -467,7 +469,7 @@ func TestContainerWaitTimeoutClassification(t *testing.T) {
 
 			// The caller context carries no deadline: only the wait's own
 			// window can end the loop.
-			_, err := cn.createOrGetDeployment(t.Context(), fn, "ctr-fn", map[string]string{"app": "ctr"}, nil, ns)
+			_, _, err := cn.createOrGetDeployment(t.Context(), fn, "ctr-fn", map[string]string{"app": "ctr"}, nil, ns)
 			require.Error(t, err)
 			assert.ErrorIs(t, err, util.ErrDeploymentNotAvailable,
 				"the wait's own timeout must surface the sentinel, not a context error")
@@ -485,7 +487,7 @@ func TestContainerWaitTimeoutClassification(t *testing.T) {
 
 			// No pre-existing deployment: createOrGetDeployment creates one,
 			// and the readiness wait for it can only end at its own deadline.
-			_, err := cn.createOrGetDeployment(t.Context(), fn, "ctr-fn", map[string]string{"app": "ctr"}, nil, "default")
+			_, _, err := cn.createOrGetDeployment(t.Context(), fn, "ctr-fn", map[string]string{"app": "ctr"}, nil, "default")
 			require.Error(t, err)
 			assert.ErrorIs(t, err, util.ErrDeploymentNotAvailable,
 				"the wait's own timeout must surface the sentinel, not a context error")
@@ -495,4 +497,143 @@ func TestContainerWaitTimeoutClassification(t *testing.T) {
 				"a create-path timeout must still trigger cleanup")
 		})
 	})
+}
+
+func TestAdoptConfigRevision(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	mgr := newTestContainer()
+	mgr.instanceID = "next"
+	fn := newTestContainerFunction()
+	fn.UID = "owner"
+
+	fn.Spec.EnvFrom = []apiv1.EnvFromSource{{ConfigMapRef: &apiv1.ConfigMapEnvSource{Name: "settings"}}}
+	labels := map[string]string{fv1.FUNCTION_UID: string(fn.UID)}
+	annotations := map[string]string{fv1.EXECUTOR_INSTANCEID_LABEL: mgr.instanceID}
+	cm := &apiv1.ConfigMap{Name: "settings", Namespace: fn.Namespace, ResourceVersion: "revision"}
+	mgr.kubernetesClient = fake.NewSimpleClientset(cm)
+	desired, err := mgr.getDeploymentSpec(ctx, fn, nil, fn.Name, fn.Namespace, labels, annotations)
+	require.NoError(t, err)
+	digest := desired.Spec.Template.Annotations[util.ConfigRevisionAnnotation]
+	require.NotEmpty(t, digest)
+
+	old := desired.DeepCopy()
+	old.Namespace = fn.Namespace
+	old.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] = "previous"
+	old.Spec.Template.Annotations = map[string]string{"keep": "yes", util.ConfigRevisionAnnotation: "outdated"}
+	mgr.kubernetesClient = fake.NewSimpleClientset(cm, old)
+	got, _, err := mgr.createOrGetDeployment(ctx, fn, fn.Name, labels, annotations, fn.Namespace)
+	require.NoError(t, err)
+	assert.Equal(t, digest, got.Spec.Template.Annotations[util.ConfigRevisionAnnotation])
+	assert.Equal(t, "yes", got.Spec.Template.Annotations["keep"])
+}
+
+func TestContainerResourceIsolation(t *testing.T) {
+	t.Parallel()
+	fn := newTestContainerFunction()
+	fn.Spec.Resources.Requests = apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("200m")}
+	fn.Spec.Resources.Limits = apiv1.ResourceList{apiv1.ResourceMemory: resource.MustParse("128Mi")}
+	before := fn.DeepCopy()
+	got := newTestContainer().getResources(fn)
+	delete(got.Requests, apiv1.ResourceCPU)
+	delete(got.Limits, apiv1.ResourceMemory)
+	assert.Equal(t, before.Spec.Resources, fn.Spec.Resources)
+}
+
+func TestDeploymentCreateRaceTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		mgr := newTestContainer()
+		mgr.instanceID = "executor"
+		winner := &appsv1.Deployment{Name: "worker", Namespace: "default", UID: "winner", Annotations: map[string]string{fv1.EXECUTOR_INSTANCEID_LABEL: mgr.instanceID}}
+		winner.Spec.Replicas = new(int32(1))
+		client := fake.NewClientset(winner)
+		mgr.kubernetesClient = client
+		first := true
+		client.PrependReactor("get", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if first {
+				first = false
+				return true, nil, apierrors.NewNotFound(a.GetResource().GroupResource(), winner.Name)
+			}
+			return false, nil, nil
+		})
+		_, createdUID, err := mgr.createOrGetDeployment(t.Context(), newTestContainerFunction(), winner.Name, nil, winner.Annotations, winner.Namespace)
+		require.ErrorIs(t, err, util.ErrDeploymentNotAvailable)
+		assert.Empty(t, createdUID)
+		assert.ErrorIs(t, err, util.ErrDeploymentWaitTimeout)
+		assert.False(t, destroyOnCreateError(err), "a losing create must never remove the winner on timeout")
+	})
+}
+
+func TestCreateRollbackOwnership(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"service read", "deployment create", "readiness timeout"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				mgr := newTestContainer()
+				fn := newTestContainerFunction()
+				fn.Spec.PodSpec.Containers[0].Ports = []apiv1.ContainerPort{{ContainerPort: 8080}}
+				fn.UID = "abcdef01-2345-6789-abcd-ef0123456789"
+				mgr.nsResolver = utils.DefaultNSResolver()
+				mgr.fissionClient = fissionfake.NewSimpleClientset(fn)
+				client := fake.NewClientset()
+				mgr.kubernetesClient = client
+				mgr.hpaops = hpautils.NewHpaOperations(mgr.logger, client, "executor")
+				fail := func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewTimeoutError("API unavailable", 1)
+				}
+				switch failure {
+				case "service read":
+					client.PrependReactor("get", "services", fail)
+				case "deployment create":
+					ns := mgr.nsResolver.GetFunctionNS(fn.Namespace)
+					_, err := client.CoreV1().Services(ns).Create(t.Context(), &apiv1.Service{Name: mgr.getObjName(fn), Namespace: ns, UID: "prior"}, metav1.CreateOptions{})
+					require.NoError(t, err)
+					client.PrependReactor("create", "deployments", fail)
+				case "readiness timeout":
+					client.PrependReactor("create", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+						action, ok := a.(k8stesting.CreateAction)
+						require.True(t, ok)
+						obj, ok := action.GetObject().(metav1.Object)
+						require.True(t, ok)
+						switch a.GetResource().Resource {
+						case "services":
+							obj.SetUID("created-service")
+						case "deployments":
+							obj.SetUID("created-deployment")
+						}
+						return false, nil, nil
+					})
+				}
+				_, err := mgr.fnCreate(t.Context(), fn)
+				require.Error(t, err)
+				synctest.Wait()
+				if failure == "readiness timeout" {
+					require.ErrorIs(t, err, util.ErrDeploymentNotAvailable)
+				} else {
+					require.ErrorContains(t, err, "API unavailable")
+				}
+				var deleted []string
+				for _, a := range client.Actions() {
+					if a.GetVerb() != "delete" {
+						continue
+					}
+					kind := a.GetResource().Resource
+					deleted = append(deleted, kind)
+					action, ok := a.(k8stesting.DeleteAction)
+					require.True(t, ok)
+					opts := action.GetDeleteOptions()
+					if assert.NotNil(t, opts.Preconditions, kind) && assert.NotNil(t, opts.Preconditions.UID, kind) {
+						assert.Equal(t, map[string]string{"services": "created-service", "deployments": "created-deployment"}[kind], string(*opts.Preconditions.UID))
+					}
+				}
+				if failure == "readiness timeout" {
+					assert.ElementsMatch(t, []string{"services", "deployments"}, deleted)
+				} else {
+					assert.Empty(t, deleted)
+				}
+			})
+		})
+	}
 }

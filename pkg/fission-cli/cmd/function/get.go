@@ -44,7 +44,8 @@ func (opts *GetSubCommand) do(input cli.Input) error {
 		return fmt.Errorf("error getting function: %w", err)
 	}
 
-	pkg, err := opts.Client().FissionClientSet.CoreV1().Packages(fn.Spec.Package.PackageRef.Namespace).Get(input.Context(), fn.Spec.Package.PackageRef.Name, metav1.GetOptions{})
+	ref := fn.ResolvedPackageRef()
+	pkg, err := opts.Client().FissionClientSet.CoreV1().Packages(ref.Namespace).Get(input.Context(), ref.Name, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("error getting package: %w", err)
 	}
@@ -84,7 +85,7 @@ func (opts *GetSubCommand) getVersion(ctx context.Context, namespace, fnName, ve
 		return err
 	}
 
-	ref := version.Spec.Snapshot.Package.PackageRef
+	ref := version.Spec.Snapshot.Package.PackageRef.WithDefaultNamespace(version.Namespace)
 	pkg, err := opts.Client().FissionClientSet.CoreV1().Packages(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("error getting package %s/%s for version %q: %w", ref.Namespace, ref.Name, versionName, err)

@@ -27,7 +27,7 @@ import (
 func newReconcilerTS(t *testing.T, crObjs ...client.Object) (*HTTPTriggerSet, client.Client, *k8sfake.Clientset) {
 	t.Helper()
 	logger := loggerfactory.GetLogger()
-	cl := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(crObjs...).Build()
+	cl := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithIndex(&fv1.FunctionAlias{}, aliasFunctionIndex, aliasFunctionNames).WithObjects(crObjs...).Build()
 	kc := k8sfake.NewClientset()
 	ts := &HTTPTriggerSet{
 		logger:                     logger,
@@ -40,7 +40,7 @@ func newReconcilerTS(t *testing.T, crObjs ...client.Object) (*HTTPTriggerSet, cl
 	// The reconcilers drive the incremental route path (RFC-0013); wire its
 	// route table so applyTriggerIncremental / applyFunctionIncremental have a
 	// table to mutate.
-	ts.initIncrementalRoutes()
+	ts.initIncrementalRoutes(nil)
 	return ts, cl, kc
 }
 

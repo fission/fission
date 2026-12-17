@@ -699,3 +699,12 @@ way from the values file that caused it.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Normalize the flag for both the Deployment and its Lease permissions. */}}
+{{- define "executor.leaderElection" -}}
+{{- $enabled := has (toString .Values.executor.leaderElection.enabled) (list "true" "True" "TRUE" "t" "T" "1") -}}
+{{- if and (gt (int .Values.executor.replicas) 1) (not $enabled) -}}
+{{- fail "Multiple executor replicas require executor.leaderElection.enabled=true" -}}
+{{- end -}}
+{{- $enabled -}}
+{{- end -}}

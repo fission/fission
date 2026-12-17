@@ -47,6 +47,9 @@ type functionAliasReconciler struct {
 }
 
 func (r *functionAliasReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if !r.ts.routeTable.AdmitsNamespace(req.Namespace) {
+		return ctrl.Result{}, nil
+	}
 	alias := &fv1.FunctionAlias{}
 	if err := r.client.Get(ctx, req.NamespacedName, alias); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -74,6 +77,9 @@ type functionVersionReconciler struct {
 }
 
 func (r *functionVersionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if !r.ts.routeTable.AdmitsNamespace(req.Namespace) {
+		return ctrl.Result{}, nil
+	}
 	v := &fv1.FunctionVersion{}
 	if err := r.client.Get(ctx, req.NamespacedName, v); err != nil {
 		if apierrors.IsNotFound(err) {

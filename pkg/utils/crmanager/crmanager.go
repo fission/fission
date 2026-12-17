@@ -33,8 +33,9 @@ import (
 // Function CRDs to be served, and build the leader-elected Manager. lockName is the
 // per-subsystem Lease name passed to NewLeaderElected. Subsystems do their own
 // extra setup (e.g. kubewatcher's Kubernetes client, mqtrigger's queue) and then
-// register their reconciler on the returned Manager.
-func NewTriggerManager(ctx context.Context, clientGen crd.ClientGeneratorInterface, lockName string, logger logr.Logger) (ctrl.Manager, error) {
+// register their reconciler on the returned Manager. Optional hooks run
+// after tenant membership changes (see tenant.AddResolverSync).
+func NewTriggerManager(ctx context.Context, clientGen crd.ClientGeneratorInterface, lockName string, logger logr.Logger, hooks ...func() bool) (ctrl.Manager, error) {
 	fissionClient, err := clientGen.GetFissionClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get fission client: %w", err)
@@ -46,7 +47,7 @@ func NewTriggerManager(ctx context.Context, clientGen crd.ClientGeneratorInterfa
 	if err := crd.WaitForFunctionCRDs(ctx, logger, fissionClient); err != nil {
 		return nil, fmt.Errorf("error waiting for CRDs: %w", err)
 	}
-	return NewLeaderElected(restConfig, lockName, logger)
+	return NewLeaderElected(restConfig, lockName, logger, hooks...)
 }
 
 // NewLeaderElected builds a Manager whose only job is native leader election.
@@ -57,7 +58,7 @@ func NewTriggerManager(ctx context.Context, clientGen crd.ClientGeneratorInterfa
 // lockName is the Lease name (e.g. "fission-timer") and must be unique per
 // subsystem. On losing the lease the Manager stops, so the pod exits and
 // rejoins as a standby.
-func NewLeaderElected(restConfig *rest.Config, lockName string, logger logr.Logger) (ctrl.Manager, error) {
+func NewLeaderElected(restConfig *rest.Config, lockName string, logger logr.Logger, hooks ...func() bool) (ctrl.Manager, error) {
 	enabled, _ := strconv.ParseBool(os.Getenv("LEADER_ELECTION_ENABLED"))
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                        scheme.Scheme,
@@ -79,7 +80,7 @@ func NewLeaderElected(restConfig *rest.Config, lockName string, logger logr.Logg
 	// current from the FissionTenant CRs, so a namespace onboarded at runtime
 	// reaches each trigger manager without a restart. Read-only — no provisioning;
 	// a no-op when dynamic tenancy is off.
-	if err := tenant.AddResolverSync(mgr); err != nil {
+	if err := tenant.AddResolverSync(mgr, hooks...); err != nil {
 		return nil, err
 	}
 	return mgr, nil

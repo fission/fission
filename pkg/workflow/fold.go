@@ -5,6 +5,7 @@
 package workflow
 
 import (
+	"crypto/sha256"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -19,7 +20,7 @@ import (
 )
 
 // derefFn resolves a spilled document by its KV ref. Spilled entries are
-// immutable (write-once per (state, attempt) key), so dereferencing keeps
+// immutable (keyed by content), so dereferencing keeps
 // the fold deterministic: same log → same refs → same content.
 type derefFn func(ref string) (jsontext.Value, error)
 
@@ -56,6 +57,10 @@ type RunState struct {
 	Results  map[string]stepResult `json:"results,omitempty"`
 	// TimerFired records consumed backoff timers keyed "state/attempt".
 	TimersFired map[string]bool `json:"timersFired,omitempty"`
+
+	// LastWaitSeq changes only when this machine consumes a Wait timer.
+	// Sibling events advance the stream head without starting a new visit.
+	LastWaitSeq int64 `json:"lastWaitSeq,omitempty"`
 
 	// BranchRuns holds the live parallel region's per-branch mini-runs,
 	// keyed by branch index ("0", "1", ...). A branch is a run in miniature:
@@ -125,19 +130,16 @@ func stepKey(state string, attempt int32) string {
 // fail loud, never guess.
 func (s *RunState) fold(events []statestore.Event, deref derefFn) error {
 	for _, se := range events {
-		if se.Seq <= s.LastSeq {
-			return fmt.Errorf("fold: event seq %d not past checkpoint %d", se.Seq, s.LastSeq)
+		if se.Seq != s.LastSeq+1 {
+			return fmt.Errorf("fold: event sequence %d does not follow %d", se.Seq, s.LastSeq)
 		}
 		e, err := decodeEvent(se)
 		if err != nil {
 			return err
 		}
 		if s.Terminal != "" {
-			// One benign exception to strict W4: a timer message that fired
-			// after the run went terminal appends TimerFired without a CAS
-			// conflict (fresh Head == post-terminal head). The fold ignores
-			// it — TimersFired is consulted only for non-terminal runs — and
-			// stays strict for every event the TLA invariants cover.
+			// Older releases could append a timer after termination.
+			// Keep those histories replayable.
 			if e.Type == EvTimerFired {
 				s.LastSeq = se.Seq
 				continue
@@ -213,15 +215,22 @@ func (s *RunState) apply(e Event, se statestore.Event, deref derefFn) error {
 		if e.State != s.Current {
 			return fmt.Errorf("scheduled %q but current state is %q", e.State, s.Current)
 		}
-		if e.Attempt != s.Attempts[e.State]+1 {
-			return fmt.Errorf("scheduled attempt %d for %q, want %d (W1/W5)", e.Attempt, e.State, s.Attempts[e.State]+1)
+		if s.Spec == nil || s.Spec.States[e.State].Type != fv1.WorkflowStateTask {
+			return fmt.Errorf("scheduled non-task state %q", e.State)
+		}
+		// A loop may revisit a completed task. Use the same decision as
+		// the writer to distinguish that visit from an unresolved attempt
+		// or a retry whose backoff timer has not fired.
+		next := decideStep(s, "", e.State, nil)
+		if next.kind != actScheduleStep || e.Attempt <= 0 || e.Attempt != next.attempt {
+			return fmt.Errorf("unexpected schedule for %q attempt %d (W1/W5)", e.State, e.Attempt)
 		}
 		s.Attempts[e.State] = e.Attempt
 		return nil
 
 	case EvStepSucceeded, EvStepFailed:
 		key := stepKey(e.State, e.Attempt)
-		if e.Attempt > s.Attempts[e.State] {
+		if e.Attempt <= 0 || e.Attempt > s.Attempts[e.State] {
 			return fmt.Errorf("result for unscheduled %s (W3)", key)
 		}
 		if _, dup := s.Results[key]; dup {
@@ -251,6 +260,7 @@ func (s *RunState) apply(e Event, se statestore.Event, deref derefFn) error {
 		// with the document unchanged (a wait is a pure pass-through).
 		if s.Current == e.State {
 			if st, ok := s.Spec.States[e.State]; ok && st.Type == fv1.WorkflowStateWait {
+				s.LastWaitSeq = se.Seq
 				if st.End {
 					s.Current = ""
 					s.PendingCompletion = true
@@ -292,6 +302,16 @@ func (s *RunState) applyBranchEvent(e Event, se statestore.Event, deref derefFn)
 	if s.BranchRuns == nil {
 		return fmt.Errorf("branch %q event without a live parallel region (W8 violated — corrupt stream)", e.Branch)
 	}
+	// Stale results and timers were filtered by fold. A schedule is a
+	// CAS append and must belong to this exact region, even on reentry.
+	if e.Region != s.RegionID {
+		return fmt.Errorf("branch %q belongs to region %q, current region is %q", e.Branch, e.Region, s.RegionID)
+	}
+	switch e.Type {
+	case EvStepScheduled, EvStepSucceeded, EvStepFailed, EvTimerFired:
+	default:
+		return fmt.Errorf("unexpected %s for branch %q", e.Type, e.Branch)
+	}
 	mini, ok := s.BranchRuns[e.Branch]
 	if !ok {
 		return fmt.Errorf("event for undeclared branch %q", e.Branch)
@@ -308,7 +328,11 @@ func (s *RunState) applyBranchEvent(e Event, se statestore.Event, deref derefFn)
 	}
 
 	if mini.PendingError != "" {
-		return s.failRegion(e.Branch, mini, deref)
+		next, err := s.failRegion(e.Branch, mini, deref)
+		if err != nil || next == "" {
+			return err
+		}
+		return s.advance(next, deref)
 	}
 	return nil
 }
@@ -343,14 +367,14 @@ type branchErrorCause struct {
 // branch whose StartAt resolves straight to a Fail state or an unmatched
 // Choice never produces an event, and MUST still route — otherwise decide
 // would join a failed region and poison the log against its own fold).
-func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) error {
+func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) (string, error) {
 	cause, err := json.Marshal(branchErrorCause{
 		Branch:    branch,
 		Cause:     nonEmpty(mini.Cause),
 		ErrorType: mini.PendingError,
 	}, docEncOpts)
 	if err != nil {
-		return fmt.Errorf("encoding branch error object: %w", err)
+		return "", fmt.Errorf("encoding branch error object: %w", err)
 	}
 	st := s.Spec.States[s.Current]
 	s.BranchRuns, s.RegionID = nil, ""
@@ -360,7 +384,7 @@ func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) erro
 		if route.ResultPath != "" {
 			doc, derr := s.currentDoc(deref)
 			if derr != nil {
-				return derr
+				return "", derr
 			}
 			p, perr := expr.Parse(route.ResultPath)
 			if perr == nil {
@@ -370,20 +394,20 @@ func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) erro
 				s.Current = ""
 				s.PendingError = fv1.WorkflowErrInvalidPath
 				s.Cause = causeOf(fmt.Errorf("catch resultPath %q: %v", route.ResultPath, perr))
-				return nil
+				return "", nil
 			}
 		}
 		errObj, err := json.Marshal(next, docEncOpts)
 		if err != nil {
-			return fmt.Errorf("encoding error object: %w", err)
+			return "", fmt.Errorf("encoding error object: %w", err)
 		}
 		s.Doc, s.DocRef = errObj, ""
-		return s.advance(route.Next, deref)
+		return route.Next, nil
 	}
 	s.Current = ""
 	s.PendingError = fv1.WorkflowErrBranchFailed
 	s.Cause = cause
-	return nil
+	return "", nil
 }
 
 // enterRegion initializes the parallel region's mini-runs when advancement
@@ -393,58 +417,66 @@ func (s *RunState) failRegion(branch string, mini *RunState, deref derefFn) erro
 // (unshapeable input, non-array items, a branch failing at seed) become
 // PendingError/failRegion — NEVER a fold error, which would livelock the
 // run with no terminal path (decide would never run again).
-func (s *RunState) enterRegion(name string, st fv1.WorkflowState, deref derefFn) error {
+// Return a caught seed failure's target to advance so it can detect cycles.
+func (s *RunState) enterRegion(name string, st fv1.WorkflowState, doc flowDocument, deref derefFn) (string, error) {
 	failEntry := func(cause string) {
 		s.Current = ""
 		s.PendingError = fv1.WorkflowErrPermanentError
 		s.Cause, _ = json.Marshal(cause, docEncOpts)
 	}
 
-	doc, err := s.currentDoc(deref)
-	if err != nil {
-		return err // non-deterministic (KV read): retry via reconcile, not terminal
-	}
-	regionInput, err := applyInputPath(st, doc)
+	regionInput, err := applyInputPath(st, doc.value)
 	if err != nil {
 		failEntry(fmt.Sprintf("applying inputPath to region input: %v", err))
-		return nil
+		return "", nil
 	}
 	if len(st.Branches) == 0 {
 		// Admission-impossible, but snapshots outlive dialects and
 		// webhook-bypassed writes exist — a panic here would crash-loop the
 		// whole head on every re-fold.
 		failEntry(fmt.Sprintf("state %s has no branches", name))
-		return nil
+		return "", nil
 	}
 
 	type branchSeed struct {
 		branch fv1.WorkflowBranch
-		input  any
+		input  jsontext.Value
 	}
 	var seeds []branchSeed
 	switch st.Type {
 	case fv1.WorkflowStateParallel:
+		// Parallel branches share the same immutable encoded input.
+		raw, err := json.Marshal(regionInput, docEncOpts)
+		if err != nil {
+			failEntry(fmt.Sprintf("encoding branch 0 input: %v", err))
+			return "", nil
+		}
 		for _, b := range st.Branches {
-			seeds = append(seeds, branchSeed{branch: b, input: regionInput})
+			seeds = append(seeds, branchSeed{branch: b, input: raw})
 		}
 	case fv1.WorkflowStateMap:
 		itemsPath, err := expr.Parse(st.ItemsPath)
 		if err != nil {
 			failEntry(fmt.Sprintf("itemsPath %s does not parse under this dialect: %v", st.ItemsPath, err))
-			return nil
+			return "", nil
 		}
 		items, matched := itemsPath.Get(regionInput)
 		arr, ok := items.([]any)
 		if !matched || !ok {
 			failEntry(fmt.Sprintf("itemsPath %s did not select an array", st.ItemsPath))
-			return nil
+			return "", nil
 		}
 		if len(arr) > maxMapItems {
 			failEntry(fmt.Sprintf("map has %d items; at most %d in v1", len(arr), maxMapItems))
-			return nil
+			return "", nil
 		}
-		for _, item := range arr {
-			seeds = append(seeds, branchSeed{branch: st.Branches[0], input: item})
+		for i, item := range arr {
+			raw, err := json.Marshal(item, docEncOpts)
+			if err != nil {
+				failEntry(fmt.Sprintf("encoding branch %d input: %v", i, err))
+				return "", nil
+			}
+			seeds = append(seeds, branchSeed{branch: st.Branches[0], input: raw})
 		}
 	}
 
@@ -462,29 +494,21 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, deref derefFn)
 			// (retryPolicy falls back to Spec.DefaultRetry).
 			DefaultRetry: s.Spec.DefaultRetry,
 		}
-		raw, err := json.Marshal(seed.input, docEncOpts)
-		if err != nil {
-			failEntry(fmt.Sprintf("encoding branch %d input: %v", i, err))
-			return nil
-		}
-		mini.Doc = raw
+		mini.Doc = seed.input
 		if err := mini.advance(seed.branch.StartAt, deref); err != nil {
-			return fmt.Errorf("branch %d: %w", i, err)
+			return "", fmt.Errorf("branch %d: %w", i, err)
 		}
-		s.BranchRuns[strconv.Itoa(i)] = mini
-	}
-
-	// A branch can fail terminally AT SEED (StartAt resolving to a Fail
-	// state, or an unmatched Choice for this item — data-dependent and
-	// admission-valid). No event will ever arrive for it, so route the
-	// fail-fast NOW; decide joining over a failed branch would append an
-	// event the fold itself rejects (W7), wedging the log forever.
-	for key, mini := range s.BranchRuns {
+		// A Fail or an unmatched Choice can terminate a branch at entry.
+		// No event orders simultaneous failures. Use the first failing
+		// branch in declaration or item order so every replay agrees on
+		// the cause, including the document passed to a Catch route.
+		key := strconv.Itoa(i)
 		if mini.PendingError != "" {
 			return s.failRegion(key, mini, deref)
 		}
+		s.BranchRuns[key] = mini
 	}
-	return nil
+	return "", nil
 }
 
 // applyStepFailure routes a recorded failure — all deterministic from the
@@ -493,7 +517,7 @@ func (s *RunState) enterRegion(name string, st fv1.WorkflowState, deref derefFn)
 // reschedules). Otherwise: the first matching Catch route advances with the
 // error object as the flowing document, or the failure goes run-level.
 func (s *RunState) applyStepFailure(e Event, deref derefFn) error {
-	if isRetryable(e.ErrorType) && int(e.Attempt) < s.maxAttempts(e.State) {
+	if s.shouldRetry(e.State, e.Attempt, e.ErrorType) {
 		return nil
 	}
 	st := s.Spec.States[e.State]
@@ -531,6 +555,12 @@ func (s *RunState) applyStepFailure(e Event, deref derefFn) error {
 	s.PendingError = e.ErrorType
 	s.Cause = e.Cause
 	return nil
+}
+
+// shouldRetry keeps failure routing and timer decisions consistent even
+// when a Catch path returns to a state that has a recorded failure.
+func (s *RunState) shouldRetry(state string, attempt int32, errorType string) bool {
+	return isRetryable(errorType) && int(attempt) < s.maxAttempts(state)
 }
 
 // isRetryable: only transport-class failures retry; permanent classes and
@@ -573,21 +603,58 @@ func nonEmpty(raw jsontext.Value) jsontext.Value {
 // Task (awaiting schedule), flags completion at Succeed, and flags a
 // pending error at Fail or an unmatched Choice.
 func (s *RunState) advance(to string, deref derefFn) error {
-	doc, err := s.currentDoc(deref)
+	raw, err := s.documentBytes(deref)
 	if err != nil {
 		return err
 	}
+	doc, err := decodeDocument(raw)
+	if err != nil {
+		return err
+	}
+	// Choice and caught branch-entry failures can revisit a state
+	// without a log event. On the same document their decisions repeat
+	// forever. Scope visits to this advance so a later event starts fresh.
+	type visit struct {
+		state string
+		input [sha256.Size]byte
+	}
+	seen := make(map[visit]struct{})
+	var input [sha256.Size]byte
 	for {
 		st, ok := s.Spec.States[to]
 		if !ok {
 			return fmt.Errorf("advance: state %q not in snapshot", to)
 		}
 		switch st.Type {
+		case fv1.WorkflowStateChoice, fv1.WorkflowStateParallel, fv1.WorkflowStateMap:
+			if len(seen) == 0 {
+				input = sha256.Sum256(doc.raw)
+			}
+			key := visit{state: to, input: input}
+			if _, repeated := seen[key]; repeated {
+				s.Current = ""
+				s.PendingError = fv1.WorkflowErrPermanentError
+				s.Cause = causeOf(fmt.Errorf("workflow cycle at state %q without a change in input", to))
+				return nil
+			}
+			seen[key] = struct{}{}
+		}
+		switch st.Type {
 		case fv1.WorkflowStateTask, fv1.WorkflowStateWait:
 			s.Current = to
 			return nil
 		case fv1.WorkflowStateParallel, fv1.WorkflowStateMap:
-			return s.enterRegion(to, st, deref)
+			next, err := s.enterRegion(to, st, doc, deref)
+			if err != nil || next == "" {
+				return err
+			}
+			// A Catch route replaces or merges the input before advancing.
+			doc, err = decodeDocument(s.Doc)
+			if err != nil {
+				return err
+			}
+			input = sha256.Sum256(doc.raw)
+			to = next
 		case fv1.WorkflowStateSucceed:
 			s.Current = ""
 			s.PendingCompletion = true
@@ -597,7 +664,7 @@ func (s *RunState) advance(to string, deref derefFn) error {
 			s.PendingError = fv1.WorkflowErrFailed
 			return nil
 		case fv1.WorkflowStateChoice:
-			next, matched := evalChoice(st, doc)
+			next, matched := evalChoice(st, doc.value)
 			if !matched {
 				s.Current = ""
 				s.PendingError = fv1.WorkflowErrNoChoiceMatched
@@ -612,25 +679,44 @@ func (s *RunState) advance(to string, deref derefFn) error {
 
 // currentDoc decodes the flowing document, dereferencing a spill if needed.
 func (s *RunState) currentDoc(deref derefFn) (any, error) {
-	raw := s.Doc
-	if s.DocRef != "" {
-		if deref == nil {
-			return nil, fmt.Errorf("document %q is spilled but no deref is available", s.DocRef)
-		}
-		var err error
-		raw, err = deref(s.DocRef)
-		if err != nil {
-			return nil, fmt.Errorf("dereferencing %q: %w", s.DocRef, err)
-		}
+	raw, err := s.documentBytes(deref)
+	if err != nil {
+		return nil, err
 	}
+	doc, err := decodeDocument(raw)
+	return doc.value, err
+}
+
+func (s *RunState) documentBytes(deref derefFn) (jsontext.Value, error) {
+	if s.DocRef == "" {
+		return s.Doc, nil
+	}
+	if deref == nil {
+		return nil, fmt.Errorf("document %q is spilled but no deref is available", s.DocRef)
+	}
+	raw, err := deref(s.DocRef)
+	if err != nil {
+		return nil, fmt.Errorf("dereferencing %q: %w", s.DocRef, err)
+	}
+	return raw, nil
+}
+
+// Keep the encoded bytes used for cycle detection with the JSON tree
+// used for path evaluation. A Catch transition replaces both together.
+type flowDocument struct {
+	raw   jsontext.Value
+	value any
+}
+
+func decodeDocument(raw jsontext.Value) (flowDocument, error) {
 	if len(raw) == 0 {
-		return nil, nil
+		return flowDocument{}, nil
 	}
 	var doc any
 	if err := json.Unmarshal(raw, &doc, docDecOpts); err != nil {
-		return nil, fmt.Errorf("decoding flowing document: %w", err)
+		return flowDocument{}, fmt.Errorf("decoding flowing document: %w", err)
 	}
-	return doc, nil
+	return flowDocument{raw: raw, value: doc}, nil
 }
 
 // retryPolicy resolves the effective policy for a state (state override,

@@ -13,19 +13,21 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 )
 
-func newReconciler(t *testing.T, objs ...client.Object) (*FunctionToolReconciler, *Registry, client.Client) {
+func newReconciler(t *testing.T, objs ...client.Object) (*FunctionToolReconciler, *Registry, client.WithWatch) {
 	t.Helper()
 	c := fake.NewClientBuilder().
 		WithScheme(scheme.Scheme).
@@ -45,7 +47,7 @@ func newReconciler(t *testing.T, objs ...client.Object) (*FunctionToolReconciler
 
 func exposedFn(name string, tool *fv1.ToolConfig) *fv1.Function {
 	return &fv1.Function{
-		Name: name, Namespace: "default", Generation: 1,
+		Name: name, Namespace: "default", Generation: 1, UID: types.UID("uid-" + name),
 		Spec: fv1.FunctionSpec{Tool: tool},
 	}
 }
@@ -83,6 +85,7 @@ func TestFunctionToolReconcilerNotExposed(t *testing.T) {
 }
 
 func TestFunctionToolReconcilerToggleOff(t *testing.T) {
+	t.Parallel()
 	fn := exposedFn("toggle", &fv1.ToolConfig{Description: "d"})
 	r, reg, c := newReconciler(t, fn)
 	key := types.NamespacedName{Namespace: "default", Name: "toggle"}
@@ -103,6 +106,8 @@ func TestFunctionToolReconcilerToggleOff(t *testing.T) {
 	require.NoError(t, err)
 	_, ok = reg.Lookup("default-toggle")
 	assert.False(t, ok, "tool should be removed once Tool is cleared")
+	require.NoError(t, c.Get(ctx, key, got))
+	assert.Nil(t, conditions.Find(got.Status.Conditions, fv1.FunctionConditionToolExposed))
 }
 
 func TestFunctionToolReconcilerRename(t *testing.T) {
@@ -182,12 +187,13 @@ func TestFunctionToolReconcilerNameConflict(t *testing.T) {
 
 // mkVersion builds a minimal FunctionVersion snapshot for tests. The fake
 // client does not run CEL/webhook admission, so only the fields resolveEntry
-// itself reads (FunctionName, Snapshot) need to be populated.
+// itself reads (FunctionName, FunctionUID, Snapshot) need to be populated.
 func mkVersion(name, fnName string, snapshot fv1.FunctionSpec) *fv1.FunctionVersion {
 	return &fv1.FunctionVersion{
 		Name: name, Namespace: "default",
 		Spec: fv1.FunctionVersionSpec{
 			FunctionName:  fnName,
+			FunctionUID:   types.UID("uid-" + fnName),
 			Sequence:      1,
 			Snapshot:      snapshot,
 			PackageDigest: "sha256:" + strings.Repeat("a", 64),
@@ -446,4 +452,240 @@ func TestFunctionToolReconcilerRefusesBadHeaderAnnotation(t *testing.T) {
 	require.NotNil(t, cond)
 	assert.Equal(t, metav1.ConditionFalse, cond.Status)
 	assert.Equal(t, fv1.FunctionReasonToolInvalidSchema, cond.Reason)
+}
+
+func TestAliasToolOwnership(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"tool absent", "old version", "different function", "wrong alias", "missing after recreate", "changed alias"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			fn := exposedFn("hello", &fv1.ToolConfig{Description: "live", Alias: "prod"})
+			fn.UID = "original"
+			alias := mkAlias("prod", fn.Name, "hello-v1", "")
+			old := mkVersion("hello-v1", fn.Name, fv1.FunctionSpec{Tool: &fv1.ToolConfig{Description: "snapshot"}})
+			old.Spec.FunctionUID = fn.UID
+			next := mkVersion("hello-v2", fn.Name, fv1.FunctionSpec{Tool: &fv1.ToolConfig{Description: "next"}})
+			next.Spec.FunctionUID = fn.UID
+			switch mode {
+			case "tool absent":
+				next.Spec.Snapshot.Tool = nil
+			case "old version":
+				next.Spec.FunctionUID = "other"
+			case "different function":
+				next.Spec.FunctionName = "other"
+			}
+			r, reg, c := newReconciler(t, fn, alias, old, next)
+			key := client.ObjectKeyFromObject(fn)
+			reconcile := func() {
+				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				require.NoError(t, err)
+			}
+			reconcile()
+			require.True(t, reg.HasFunction(key))
+			if mode == "changed alias" {
+				live := &fv1.Function{}
+				require.NoError(t, c.Get(ctx, key, live))
+				live.Spec.Tool.Alias = "waiting"
+				require.NoError(t, c.Update(ctx, live))
+				reconcile()
+				e, ok := reg.Lookup("default-hello")
+				require.True(t, ok)
+				assert.Equal(t, "live", e.Description)
+				assert.Empty(t, e.Alias)
+				return
+			}
+			if mode == "missing after recreate" {
+				require.NoError(t, c.Delete(ctx, fn))
+				require.NoError(t, c.Delete(ctx, alias))
+				fn.UID = "replacement"
+				fn.ResourceVersion = ""
+				require.NoError(t, c.Create(ctx, fn))
+				reconcile()
+				e, ok := reg.Lookup("default-hello")
+				require.True(t, ok)
+				assert.Equal(t, "live", e.Description)
+				assert.Empty(t, e.Alias)
+				return
+			}
+			alias.Spec.Version = next.Name
+			if mode == "wrong alias" {
+				alias.Spec.FunctionName = "other"
+			}
+			require.NoError(t, c.Update(ctx, alias))
+			require.NotPanics(t, reconcile)
+			assert.False(t, reg.HasFunction(key))
+			got := &fv1.Function{}
+			require.NoError(t, c.Get(ctx, key, got))
+			cond := meta.FindStatusCondition(got.Status.Conditions, fv1.FunctionConditionToolExposed)
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Equal(t, fv1.FunctionReasonToolAliasUnavailable, cond.Reason)
+			alias.Spec.Version = old.Name
+			alias.Spec.FunctionName = fn.Name
+			require.NoError(t, c.Update(ctx, alias))
+			reconcile()
+			assert.True(t, reg.HasFunction(key))
+		})
+	}
+}
+
+func TestToolNameHandoff(t *testing.T) {
+	t.Parallel()
+	for _, order := range []string{"conflict", "eviction"} {
+		for _, change := range []string{"delete", "rename", "opt-out", "waiting opts out"} {
+			t.Run(order+"/"+change, func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				tool := func(name string) *fv1.Function {
+					return exposedFn(name, &fv1.ToolConfig{Description: name, ToolName: "shared"})
+				}
+				a, b, c := tool("a"), tool("b"), tool("c")
+				r, reg, cl := newReconciler(t, a, b, c)
+				var pending []ctrl.Request
+				r.enqueue = func(req ctrl.Request) { pending = append(pending, req) }
+				reconcile := func(fn *fv1.Function) {
+					_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fn)})
+					require.NoError(t, err)
+				}
+				if order == "conflict" {
+					reconcile(a)
+					reconcile(b)
+					reconcile(c)
+				} else {
+					reconcile(c)
+					reconcile(b)
+					reconcile(a)
+				}
+				require.Empty(t, pending)
+				conflictStatus(t, cl, ctx, b.Name)
+				conflictStatus(t, cl, ctx, c.Name)
+				edit := func(fn *fv1.Function, tc *fv1.ToolConfig) {
+					require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(fn), fn))
+					fn.Spec.Tool = tc
+					require.NoError(t, cl.Update(ctx, fn))
+				}
+				switch change {
+				case "delete":
+					require.NoError(t, cl.Delete(ctx, a))
+				case "rename":
+					edit(a, &fv1.ToolConfig{ToolName: "renamed", Description: "new"})
+				default:
+					edit(a, nil)
+				}
+				reconcile(a)
+				require.Len(t, pending, 2)
+				want := b.Name
+				if change == "waiting opts out" {
+					edit(b, nil)
+					want = c.Name
+				}
+				for _, req := range pending {
+					_, err := r.Reconcile(ctx, req)
+					require.NoError(t, err)
+				}
+				entry, ok := reg.Lookup("shared")
+				require.True(t, ok)
+				assert.Equal(t, want, entry.FnName)
+				assert.Len(t, pending, 2, "settled conflicts must not generate retries")
+				if change == "rename" {
+					renamed, exists := reg.Lookup("renamed")
+					require.True(t, exists)
+					assert.Equal(t, a.Name, renamed.FnName)
+				}
+				if want == b.Name {
+					conflictStatus(t, cl, ctx, c.Name)
+				} else {
+					assert.Empty(t, r.waiting)
+				}
+			})
+		}
+	}
+}
+
+// The tenant can disappear after a tool event enters the worker queue.
+// Cleanup must preserve unrelated tools and wake only live contenders.
+func TestToolTenantWithdrawal(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tool := func(ns, name, claim string) *fv1.Function {
+		fn := exposedFn(name, &fv1.ToolConfig{ToolName: claim, Description: name})
+		fn.Namespace = ns
+		return fn
+	}
+	owner := tool("before", "one", "shared")
+	stale := tool("before", "two", "shared")
+	active := tool("current", "three", "shared")
+	other := tool("current", "four", "other")
+	r, reg, _ := newReconciler(t, owner, stale, active, other)
+	members := map[string]bool{"before": true, "current": true}
+	r.isTenant = func(ns string) bool { return members[ns] }
+	var pending []ctrl.Request
+	r.enqueue = func(req ctrl.Request) { pending = append(pending, req) }
+	run := func(req ctrl.Request) {
+		t.Helper()
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+	request := func(fn *fv1.Function) ctrl.Request {
+		return ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fn)}
+	}
+	for _, fn := range []*fv1.Function{owner, stale, active, other} {
+		run(request(fn))
+	}
+	require.Equal(t, 2, reg.Len())
+	delete(members, "before")
+	run(ctrl.Request{})
+	assert.False(t, reg.HasFunction(client.ObjectKeyFromObject(owner)))
+	require.Equal(t, []ctrl.Request{request(active)}, pending)
+	run(pending[0])
+	run(request(stale))
+	run(request(owner))
+	assert.Empty(t, r.waiting)
+	assert.Equal(t, 2, reg.Len())
+	current, ok := reg.Lookup("shared")
+	require.True(t, ok)
+	assert.Equal(t, active.Namespace, current.Namespace)
+	assert.True(t, reg.HasFunction(client.ObjectKeyFromObject(other)))
+}
+
+func TestToolStatusConflict(t *testing.T) {
+	t.Parallel()
+	for _, displace := range []bool{false, true} {
+		t.Run(map[bool]string{false: "retry", true: "displace"}[displace], func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			a := exposedFn("a", &fv1.ToolConfig{ToolName: "shared", Description: "a"})
+			b := exposedFn("b", &fv1.ToolConfig{ToolName: "shared", Description: "b"})
+			r, reg, c := newReconciler(t, a, b)
+			r.enqueue = func(ctrl.Request) {}
+			fail := true
+			r.client = interceptor.NewClient(c, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if fail && sub == "status" {
+						fail = false
+						return apierrors.NewConflict(fv1.Resource("functions"), obj.GetName(), assert.AnError)
+					}
+					return cl.SubResource(sub).Update(ctx, obj, opts...)
+				},
+			})
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)}
+			_, err := r.Reconcile(ctx, req)
+			require.True(t, apierrors.IsConflict(err), "lost status update must requeue the function")
+			entry, ok := reg.Lookup("shared")
+			require.True(t, ok)
+			assert.Equal(t, "b", entry.Description)
+			if displace {
+				_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+				require.NoError(t, err)
+			}
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, c.Get(ctx, req.NamespacedName, b))
+			assert.Equal(t, !displace, conditions.IsTrue(b.Status.Conditions, fv1.FunctionConditionToolExposed))
+			if displace {
+				conflictStatus(t, c, ctx, b.Name)
+			}
+		})
+	}
 }

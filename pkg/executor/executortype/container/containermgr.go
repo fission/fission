@@ -11,7 +11,6 @@ import (
 	"os"
 	"reflect"
 	"strconv"
-	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -20,7 +19,6 @@ import (
 	k8sErrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	k8sTypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	k8sCache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -158,7 +156,7 @@ func (caaf *Container) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 // RFC-0025 versioned projection pinning an older Generation of a UID whose
 // live entry is also cached, and a UID-only lookup would return whichever
 // generation's fsvc was cached last — silently serving the wrong version's
-// container (IsValid only checks the backing objects exist).
+// container (IsValid checks the backing objects, not the function generation).
 func (caaf *Container) GetFuncSvcFromCache(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
 	otelUtils.SpanTrackEvent(ctx, "GetFuncSvcFromCache", otelUtils.GetAttributesForFunction(fn)...)
 	return caaf.fsCache.GetByFunction(&fn.ObjectMeta)
@@ -178,76 +176,18 @@ func (caaf *Container) TapService(ctx context.Context, svcHost string) error {
 	return nil
 }
 
-// IsValid does a get on the service address to ensure it's a valid service, then
-// scale deployment to 1 replica if there are no available replicas for function.
-// Return true if no error occurs, return false otherwise.
+// IsValid checks that the cached service and deployment still serve this entry.
 func (caaf *Container) IsValid(ctx context.Context, fsvc *fscache.FuncSvc) bool {
 	logger := otelUtils.LoggerWithTraceID(ctx, caaf.logger)
 	otelUtils.SpanTrackEvent(ctx, "IsValid", fscache.GetAttributesForFuncSvc(fsvc)...)
-	if len(strings.Split(fsvc.Address, ".")) == 0 {
-		logger.Info("address not found in function service")
-		return false
-	}
-	if len(fsvc.KubernetesObjects) == 0 {
-		logger.Info("no kubernetes object related to function", "function", fsvc.Function.Name)
-		return false
-	}
-	for _, obj := range fsvc.KubernetesObjects {
-		objKey := client.ObjectKey{Namespace: obj.Namespace, Name: obj.Name}
-		if strings.ToLower(obj.Kind) == "service" {
-			if err := caaf.crClient.Get(ctx, objKey, &apiv1.Service{}); err != nil {
-				if !k8sErrs.IsNotFound(err) {
-					logger.Error(err, "error validating function service", "function", fsvc.Function.Name)
-				}
-				return false
-			}
-		} else if strings.ToLower(obj.Kind) == "deployment" {
-			currentDeploy := &appsv1.Deployment{}
-			if err := caaf.crClient.Get(ctx, objKey, currentDeploy); err != nil {
-				if !k8sErrs.IsNotFound(err) {
-					logger.Error(err, "error validating function deployment", "function", fsvc.Function.Name)
-				}
-				return false
-			}
-			if !executorUtils.DeploymentAvailable(currentDeploy, 1) {
-				return false
-			}
-		}
-	}
-	return true
+	return fsvc.HasReadyDeployment(ctx, caaf.crClient, logger)
 }
 
-// RefreshFuncPods deletes pods related to the function so that new pods are replenished
+// RefreshFuncPods rolls the deployment when a referenced object changes.
 func (caaf *Container) RefreshFuncPods(ctx context.Context, logger logr.Logger, f fv1.Function) error {
 
-	funcLabels := caaf.getDeployLabels(f.ObjectMeta)
-
-	nsResolver := utils.DefaultNSResolver()
-	dep, err := caaf.kubernetesClient.AppsV1().Deployments(nsResolver.GetFunctionNS(f.ObjectMeta.Namespace)).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.Set(funcLabels).AsSelector().String(),
-	})
-	if err != nil {
-		return err
-	}
-
-	// Ideally there should be only one deployment but for now we rely on label/selector to ensure that condition
-	for _, deployment := range dep.Items {
-		rvCount, err := executorUtils.ReferencedResourcesRVSum(ctx, caaf.kubernetesClient, deployment.Namespace, f.Spec)
-		if err != nil {
-			return err
-		}
-
-		patch := fmt.Sprintf(`{"spec" : {"template": {"spec":{"containers":[{"name": "%s", "env":[{"name": "%s", "value": "%d"}]}]}}}}`,
-			f.Name, fv1.ResourceVersionCount, rvCount)
-
-		_, err = caaf.kubernetesClient.AppsV1().Deployments(deployment.ObjectMeta.Namespace).Patch(ctx, deployment.Name,
-			k8sTypes.StrategicMergePatchType,
-			[]byte(patch), metav1.PatchOptions{})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	selector := caaf.getDeployLabels(metav1.ObjectMeta{Name: f.Name, Namespace: f.Namespace, UID: f.UID})
+	return executorUtils.RefreshDeploymentConfig(ctx, caaf.kubernetesClient, caaf.nsResolver.GetFunctionNS(f.Namespace), &f, selector, f.Name)
 }
 
 // AdoptExistingResources re-claims the function objects this executor type left
@@ -256,8 +196,8 @@ func (caaf *Container) RefreshFuncPods(ctx context.Context, logger logr.Logger, 
 // re-stamps existing objects on its initial sync — single-flight per function
 // UID instead of racing on the in-place Update (which previously produced
 // resourceVersion conflicts that tripped fnCreate's destroy-on-error path).
-func (caaf *Container) AdoptExistingResources(ctx context.Context) {
-	executorUtils.AdoptFunctions(ctx, caaf.logger, caaf.fissionClient, fv1.ExecutorTypeContainer,
+func (caaf *Container) AdoptExistingResources(ctx context.Context) error {
+	return executorUtils.AdoptFunctions(ctx, caaf.logger, caaf.fissionClient, fv1.ExecutorTypeContainer,
 		func(ctx context.Context, fn *fv1.Function) error {
 			_, err := caaf.createFunction(ctx, fn)
 			return err
@@ -372,13 +312,6 @@ func (caaf *Container) fnCreate(ctx context.Context, fn *fv1.Function) (*fscache
 			fmt.Sprintf("function %s is being deleted, not creating service", k8sCache.MetaObjectToName(fn)))
 	}
 
-	cleanupFunc := func(ns string, name string) {
-		err := caaf.cleanupContainer(ctx, ns, name)
-		if err != nil {
-			caaf.logger.Error(err, "received error while cleaning function resources",
-				"namespace", ns, "name", name)
-		}
-	}
 	objName := caaf.getObjName(fn)
 	deployLabels := caaf.getDeployLabels(fn.ObjectMeta)
 	deployAnnotations := caaf.getDeployAnnotations(fn.ObjectMeta)
@@ -394,23 +327,20 @@ func (caaf *Container) fnCreate(ctx context.Context, fn *fv1.Function) (*fscache
 	// then deployment) to take advantage of waiting time.
 	// Transient executor errors are not written to Function.Status; see
 	// the analogous note in pkg/executor/executortype/poolmgr/gp.go.
-	svc, err := caaf.createOrGetSvc(ctx, fn, deployLabels, deployAnnotations, objName, ns)
+	svc, serviceUID, err := caaf.createOrGetSvc(ctx, fn, deployLabels, deployAnnotations, objName, ns)
 	if err != nil {
 		caaf.logger.Error(err, "error creating service", "service", objName)
-		if destroyOnCreateError(err) {
-			go cleanupFunc(ns, objName)
-		}
 		return nil, fmt.Errorf("error creating service %s: %w", objName, err)
 	}
 	// Absolute FQDN — same rationale as the newdeploy site: keep the
 	// router's per-request dials off the resolv.conf search path.
 	svcAddress := utils.ServiceFQDN(svc.Name, svc.Namespace)
 
-	depl, err := caaf.createOrGetDeployment(ctx, fn, objName, deployLabels, deployAnnotations, ns)
+	depl, deploymentUID, err := caaf.createOrGetDeployment(ctx, fn, objName, deployLabels, deployAnnotations, ns)
 	if err != nil {
 		caaf.logger.Error(err, "error creating deployment", "deployment", objName)
 		if destroyOnCreateError(err) {
-			go cleanupFunc(ns, objName)
+			go executorUtils.RollbackCreate(ctx, caaf.kubernetesClient, caaf.logger, ns, objName, serviceUID, deploymentUID)
 		}
 		return nil, fmt.Errorf("error creating deployment %s: %w", objName, err)
 	}
@@ -421,7 +351,7 @@ func (caaf *Container) fnCreate(ctx context.Context, fn *fv1.Function) (*fscache
 	if err != nil {
 		caaf.logger.Error(err, "error creating HPA", "hpa", objName)
 		if destroyOnCreateError(err) {
-			go cleanupFunc(ns, objName)
+			go executorUtils.RollbackCreate(ctx, caaf.kubernetesClient, caaf.logger, ns, objName, serviceUID, deploymentUID)
 		}
 		return nil, fmt.Errorf("error creating HPA %s: %w", objName, err)
 	}
@@ -685,6 +615,10 @@ func (caaf *Container) updateFuncDeployment(ctx context.Context, fn *fv1.Functio
 		return nil
 	}
 
+	// The desired replica count came from this deployment read. Reject a
+	// concurrent scale or replacement so the next reconcile reads it again.
+	newDeployment.ResourceVersion = existingDepl.ResourceVersion
+	newDeployment.UID = existingDepl.UID
 	err = caaf.updateDeployment(ctx, newDeployment, ns)
 	if err != nil {
 		caaf.updateStatus(fn, err, "failed to update deployment while updating function")
@@ -711,7 +645,7 @@ func (caaf *Container) fnDelete(ctx context.Context, fn *fv1.Function) error {
 	objNames := map[string]struct{}{computedName: {}}
 	fsvcs := caaf.fsCache.ListByFunctionUID(fn.UID)
 	if len(fsvcs) == 0 {
-		caaf.logger.V(1).Info("fsvc not in cache, cleaning up by computed name",
+		caaf.logger.V(1).Info("fsvc not in cache, using computed name for fallback lookup",
 			"function", k8sCache.MetaObjectToName(fn), "obj_name", computedName)
 	}
 	for _, fsvc := range fsvcs {
@@ -735,17 +669,8 @@ func (caaf *Container) fnDelete(ctx context.Context, fn *fv1.Function) error {
 	selector := labels.Set{
 		fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypeContainer),
 		fv1.FUNCTION_UID:  string(fn.UID),
-	}.AsSelector().String()
-	listed, listErr := executorUtils.FunctionObjectNames(ctx, caaf.kubernetesClient, ns, selector)
-	multierr = errors.Join(multierr, listErr)
-	for objName := range listed {
-		objNames[objName] = struct{}{}
-	}
-
-	for objName := range objNames {
-		multierr = errors.Join(multierr, caaf.cleanupContainer(ctx, ns, objName))
-	}
-	return multierr
+	}.AsSelector()
+	return errors.Join(multierr, executorUtils.DeleteFunctionObjects(ctx, caaf.kubernetesClient, ns, selector, objNames))
 }
 
 // CleanupFunctionVersion tears down the per-version Deployment/Service/HPA
@@ -760,7 +685,7 @@ func (caaf *Container) CleanupFunctionVersion(ctx context.Context, fnNamespace, 
 
 	// Cache first: evict the projection's entry so the idle reaper stops
 	// tracking a service whose backing objects are about to vanish, and so
-	// its object name is torn down even if a list below fails.
+	// its name is available for a fallback GET if a list fails.
 	objNames := make(map[string]struct{})
 	for _, fsvc := range caaf.fsCache.ListByFunctionVersion(fnNamespace, versionName) {
 		objNames[fsvc.Name] = struct{}{}
@@ -774,18 +699,8 @@ func (caaf *Container) CleanupFunctionVersion(ctx context.Context, fnNamespace, 
 		fv1.EXECUTOR_TYPE:      string(fv1.ExecutorTypeContainer),
 		fv1.FUNCTION_NAMESPACE: fnNamespace,
 		fv1.FUNCTION_VERSION:   versionName,
-	}.AsSelector().String()
-	listed, listErr := executorUtils.FunctionObjectNames(ctx, caaf.kubernetesClient, ns, selector)
-	errs = errors.Join(errs, listErr)
-	for objName := range listed {
-		objNames[objName] = struct{}{}
-	}
-
-	for objName := range objNames {
-		errs = errors.Join(errs, caaf.cleanupContainer(ctx, ns, objName))
-	}
-
-	return errs
+	}.AsSelector()
+	return errors.Join(errs, executorUtils.DeleteFunctionObjects(ctx, caaf.kubernetesClient, ns, selector, objNames))
 }
 
 // getObjName returns a unique name for kubernetes objects of function. A

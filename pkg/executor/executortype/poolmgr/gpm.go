@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	k8sCache "k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/util/workqueue"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -62,6 +61,7 @@ const (
 	CLEANUP_POOL
 	GET_ENV_POOLS
 	REAP_IDLE_POOLS
+	TRACK_IMAGE_POOL
 )
 
 type (
@@ -71,16 +71,22 @@ type (
 		// pools is keyed by poolKey(env UID, image hash): the env UID alone
 		// for plain fetcher-based pools, or env UID + "/" + image hash for
 		// per-image image-volume pools (RFC-0001 Path B).
-		pools            map[string]*GenericPool
+		pools map[string]*GenericPool
+		// The actor tracks adopted Deployments until the first request
+		// supplies the OCI package spec needed to build a GenericPool.
+		unattachedImages map[k8sTypes.UID]imageDeployment
 		kubernetesClient kubernetes.Interface
 		metricsClient    metricsclient.Interface
 		nsResolver       *utils.NamespaceResolver
 
-		fissionClient  versioned.Interface
-		functionEnv    *cache.Cache[crd.CacheKeyUG, *fv1.Environment]
-		fsCache        *fscache.FunctionServiceCache
-		instanceID     string
-		requestChannel chan *request
+		fissionClient versioned.Interface
+		envCacheMu    sync.RWMutex // serialize reconciliation against in-flight cache fills
+		functionEnv   *cache.Cache[client.ObjectKey, *fv1.Environment]
+		fsCache       *fscache.FunctionServiceCache
+		instanceID    string
+		// Startup runs adoption and cleanup serially for each executor type.
+		serviceAdoptionAttempted bool
+		requestChannel           chan *request
 
 		// crClient is the executor Manager's cache-backed client, used by
 		// getFunctionEnv to resolve a function's Environment and by the pool /
@@ -128,15 +134,13 @@ type (
 		// functions are addressed via Istio services instead.
 		functionServicesEnabled bool
 
-		// fnSvcEnsured debounces ensureFunctionService per (function UID,
-		// version) -- see fnSvcKey: map[fnSvcKey]time.Time keyed on the
-		// struct (uid, versionLabel) pair (unversioned functions get
-		// version==""), holding the last successful-or-in-flight ensure per
-		// key so one version's debounce window never starves another's
-		// (RFC-0025). Entries are dropped on function delete
-		// (deleteFnSvcEnsuredForUID sweeps every version's entry for the
-		// UID) and on ensure failure (so the next request retries).
+		// fnSvcEnsured holds one *fnSvcAttempt per (Function UID, version).
+		// A generation change bypasses the debounce window immediately.
 		fnSvcEnsured sync.Map
+		// Serialize background writes with deletion for the same UID. A
+		// fixed set of locks bounds memory as Functions come and go.
+		fnSvcLocks      [256]sync.Mutex
+		versionSvcLocks [256]sync.Mutex
 
 		// provisioner maintains warm specialized pods for functions opted
 		// into ProvisionedConcurrency (RFC-0026). nil if the feature is
@@ -155,8 +159,10 @@ type (
 	}
 	request struct {
 		requestType
-		ctx context.Context
-		env *fv1.Environment
+		ctx       context.Context
+		env       *fv1.Environment
+		image     *imageDeployment // TRACK_IMAGE_POOL only
+		verifyEnv bool             // a function lookup can race reconciliation
 		// oci selects a per-image image-volume pool (RFC-0001 Path B),
 		// including its pod-spec variant (RFC-0012 B-fetcher);
 		// nil selects the env's plain fetcher-based pool.
@@ -207,7 +213,7 @@ func MakeGenericPoolManager(ctx context.Context,
 		nsResolver:                 utils.DefaultNSResolver(),
 		metricsClient:              metricsClient,
 		fissionClient:              fissionClient,
-		functionEnv:                cache.MakeCache[crd.CacheKeyUG, *fv1.Environment](10*time.Second, 0),
+		functionEnv:                cache.MakeCache[client.ObjectKey, *fv1.Environment](10*time.Second, 0),
 		fsCache:                    fscache.MakeFunctionServiceCache(gpmLogger),
 		instanceID:                 instanceID,
 		requestChannel:             make(chan *request),
@@ -233,6 +239,23 @@ func (gpm *GenericPoolManager) Run(ctx context.Context, mgr *errgroup.Group) {
 	// starts), so there is no informer cache to wait for here.
 	go gpm.service()
 	gpm.poolPodC.InjectGpm(gpm)
+	if ns := os.Getenv("POD_NAMESPACE"); ns != "" && os.Getenv("REAP_ROUTER_ADMISSIONS") == "true" {
+		mgr.Go(func() error {
+			wait.UntilWithContext(ctx, func(ctx context.Context) {
+				gpm.fsCache.ReapRouterAdmissions(ctx, func(ctx context.Context, name string) (*apiv1.Pod, error) {
+					lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					var pod apiv1.Pod
+					err := gpm.kubernetesClient.CoreV1().RESTClient().Get().Namespace(ns).Resource("pods").Name(name).SubResource("status").Do(lookup).Into(&pod)
+					if err != nil && !k8serrors.IsNotFound(err) && ctx.Err() == nil {
+						gpm.logger.Error(err, "cannot check router admission owner", "pod", name)
+					}
+					return &pod, err
+				})
+			}, 30*time.Second)
+			return nil
+		})
+	}
 
 	mgr.Go(func() error {
 		err := gpm.WebsocketStartEventChecker(ctx, gpm.kubernetesClient)
@@ -273,7 +296,17 @@ func (gpm *GenericPoolManager) GetTypeName(ctx context.Context) fv1.ExecutorType
 	return fv1.ExecutorTypePoolmgr
 }
 
-func (gpm *GenericPoolManager) GetFuncSvc(ctx context.Context, fn *fv1.Function) (fnSvc *fscache.FuncSvc, fErr error) {
+// GetFuncSvc handles callers without a pending slot, including the provisioner.
+func (gpm *GenericPoolManager) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
+	return gpm.getFuncSvc(ctx, fn, false)
+}
+
+// GetReservedFuncSvc settles an admission reservation on successful publication.
+func (gpm *GenericPoolManager) GetReservedFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
+	return gpm.getFuncSvc(ctx, fn, true)
+}
+
+func (gpm *GenericPoolManager) getFuncSvc(ctx context.Context, fn *fv1.Function, reserved bool) (fnSvc *fscache.FuncSvc, fErr error) {
 	defer func() {
 		if fErr != nil {
 			metrics.RecordColdStartError(ctx, fn.Name, fn.Namespace)
@@ -310,20 +343,20 @@ func (gpm *GenericPoolManager) GetFuncSvc(ctx context.Context, fn *fv1.Function)
 		}
 	}
 
-	pool, created, err := gpm.getPool(ctx, env, oci)
+	pool, created, err := gpm.getPool(&request{ctx: ctx, env: env, oci: oci, verifyEnv: true})
 	if err != nil {
 		fErr = err
 		return nil, fErr
 	}
 
 	if created {
-		logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.ResolveNamespace(gpm.nsResolver.FunctionNamespace))
+		logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.GetFunctionNS(env.Namespace))
 	}
 
 	// from GenericPool -> get one function container
 	// (this also adds to the cache)
 	logger.V(1).Info("getting function service from pool", "function", fn.Name)
-	fnSvc, fErr = pool.getFuncSvc(ctx, fn)
+	fnSvc, fErr = pool.snapshot().getFuncSvc(ctx, fn, reserved)
 	if fErr == nil {
 		// Ensure the function's headless Service (RFC-0002) strictly off the
 		// cold-start path: the pod address has already been produced; the
@@ -398,6 +431,26 @@ func (gpm *GenericPoolManager) ReserveCapacity(ctx context.Context, fnMeta *meta
 	return err
 }
 
+// BindAdmission identifies a pool slot for a router that supports release IDs.
+func (gpm *GenericPoolManager) BindAdmission(svc *fscache.FuncSvc, pending bool) string {
+	return gpm.fsCache.BindAdmission(svc, pending)
+}
+
+// ConfirmAdmission transfers a pending slot to its router.
+func (gpm *GenericPoolManager) ConfirmAdmission(key crd.CacheKeyUG, address, id string, owner fscache.RouterOwner) bool {
+	return gpm.fsCache.ConfirmAdmission(key, address, id, owner)
+}
+
+// ReleaseAdmission returns only the matching pool slot.
+func (gpm *GenericPoolManager) ReleaseAdmission(key crd.CacheKeyUG, address, id string) {
+	gpm.fsCache.ReleaseAdmission(key, address, id)
+}
+
+// ReleaseLocalRequest returns the slot if the original pod still owns the address.
+func (gpm *GenericPoolManager) ReleaseLocalRequest(svc *fscache.FuncSvc) {
+	gpm.fsCache.ReleaseLocalRequest(svc)
+}
+
 func (gpm *GenericPoolManager) UnTapService(ctx context.Context, fnMeta *metav1.ObjectMeta, svcHost string) {
 	key := crd.CacheKeyUGFromMeta(fnMeta)
 	otelUtils.SpanTrackEvent(ctx, "UnTapService",
@@ -431,30 +484,25 @@ func (gpm *GenericPoolManager) MarkSpecializationFailure(ctx context.Context, fn
 	gpm.fsCache.MarkSpecializationFailure(key)
 }
 
-// IsValid checks if pod is not deleted and that it has the address passed as the argument. Also checks that all the
-// containers in it are reporting a ready status for the healthCheck.
+// IsValid requires the ready pod that supplied the cached address.
+// A pod name and even its IP can be reused. Istio routes through a Service,
+// so only direct routes also need to match the runtime address.
 func (gpm *GenericPoolManager) IsValid(ctx context.Context, fsvc *fscache.FuncSvc) bool {
 	otelUtils.SpanTrackEvent(ctx, "IsValid", fscache.GetAttributesForFuncSvc(fsvc)...)
 	for _, obj := range fsvc.KubernetesObjects {
-		if strings.ToLower(obj.Kind) == "pod" {
-			pod := &apiv1.Pod{}
-			err := gpm.crClient.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Name}, pod)
-			if err == nil && utils.IsReadyPod(pod) {
-				// Normally, the address format is http://[pod-ip]:[port], however, if the
-				// Istio is enabled the address format changes to http://[svc-name]:[port].
-				// So if the Istio is enabled and pod is in ready state, we return true directly;
-				// Otherwise, we need to ensure that the address contains pod ip.
-				if gpm.enableIstio ||
-					(!gpm.enableIstio && strings.Contains(fsvc.Address, pod.Status.PodIP)) {
-					gpm.logger.V(1).Info("valid address",
-						"address", fsvc.Address,
-						"function", fsvc.Function,
-						"executor", string(fsvc.Executor),
-					)
-					return true
-				}
-			}
+		if !strings.EqualFold(obj.Kind, "pod") || obj.UID == "" {
+			continue
 		}
+		pod := &apiv1.Pod{}
+		err := gpm.crClient.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Name}, pod)
+		if err != nil || pod.UID != obj.UID || !utils.IsReadyPod(pod) {
+			continue
+		}
+		if !gpm.enableIstio && fsvc.Address != podRuntimeAddress(pod.Status.PodIP) {
+			continue
+		}
+		gpm.logger.V(1).Info("valid address", "address", fsvc.Address, "function", fsvc.Function, "executor", string(fsvc.Executor))
+		return true
 	}
 	return false
 }
@@ -471,7 +519,17 @@ func (gpm *GenericPoolManager) IsValid(ctx context.Context, fsvc *fscache.FuncSv
 // reconciler's spec-change refresh instead goes through refreshFuncPods
 // (funchandlers.go), which spares retained generations.
 func (gpm *GenericPoolManager) RefreshFuncPods(ctx context.Context, logger logr.Logger, f fv1.Function) error {
-	return gpm.refreshFuncPodsFiltered(ctx, logger, f, nil)
+	return gpm.refreshFuncPodsFiltered(ctx, logger, f, nil, 0)
+}
+
+// RefreshVersionPods refreshes a configuration reference absent from the live
+// Function. The generation also selects pods specialized before publication.
+func (gpm *GenericPoolManager) RefreshVersionPods(ctx context.Context, logger logr.Logger, v *fv1.FunctionVersion) error {
+	if v.Spec.FunctionGeneration <= 0 {
+		return fmt.Errorf("missing generation on version %s/%s", v.Namespace, v.Name)
+	}
+	fn := fv1.Function{Name: v.Spec.FunctionName, Namespace: v.Namespace, UID: v.Spec.FunctionUID}
+	return gpm.refreshFuncPodsFiltered(ctx, logger, fn, nil, v.Spec.FunctionGeneration)
 }
 
 // refreshSparesPod reports whether a refresh driven by the live Function f must
@@ -515,33 +573,26 @@ func refreshSparesPod(podLabels map[string]string, f *fv1.Function, retained fun
 // The predicate is a parameter — not read from gpm.retainedFn — so each caller
 // states explicitly whether it spares (Function reconciler) or recycles
 // everything (cms Secret/ConfigMap refresh, nil).
-func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logger logr.Logger, f fv1.Function, retained func(uid k8sTypes.UID, gen int64) bool) error {
+func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logger logr.Logger, f fv1.Function, retained func(uid k8sTypes.UID, gen int64) bool, onlyGeneration int64) error {
 
-	env, err := gpm.fissionClient.CoreV1().Environments(f.Spec.Environment.Namespace).Get(ctx, f.Spec.Environment.Name, metav1.GetOptions{})
-	if err != nil {
-		return err
+	// A pinned version may still use an earlier Environment. Scope by
+	// Function UID so a same-name replacement cannot inherit this refresh.
+	if f.UID == "" {
+		return fmt.Errorf("cannot refresh pods for function %s/%s without a UID", f.Namespace, f.Name)
+	}
+	funcLabels := labels.Set{
+		fv1.EXECUTOR_TYPE:      string(fv1.ExecutorTypePoolmgr),
+		"managed":              "false",
+		fv1.FUNCTION_NAME:      f.Name,
+		fv1.FUNCTION_UID:       string(f.UID),
+		fv1.FUNCTION_NAMESPACE: f.Namespace,
 	}
 
-	gp, created, err := gpm.getPool(ctx, env, nil)
-	if err != nil {
-		return err
+	if onlyGeneration > 0 {
+		funcLabels[fv1.FUNCTION_GENERATION] = strconv.FormatInt(onlyGeneration, 10)
 	}
-
-	if created {
-		gpm.logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.ResolveNamespace(gpm.nsResolver.FunctionNamespace))
-	}
-
-	funcSvc, err := gp.fsCache.GetByFunction(&f.ObjectMeta)
-
-	// delete function service address from cache only when function service address found in cache
-	if err == nil {
-		gp.fsCache.DeleteEntry(funcSvc)
-	}
-
-	funcLabels := gp.labelsForFunction(&f.ObjectMeta)
-
-	podList, err := gpm.kubernetesClient.CoreV1().Pods(f.Spec.Environment.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.Set(funcLabels).AsSelector().String(),
+	podList, err := gpm.kubernetesClient.CoreV1().Pods(gpm.nsResolver.GetFunctionNS(f.Namespace)).List(ctx, metav1.ListOptions{
+		LabelSelector: funcLabels.AsSelector().String(),
 	})
 
 	if err != nil {
@@ -558,73 +609,55 @@ func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logg
 				"live_generation", f.Generation)
 			continue
 		}
-		err := gpm.kubernetesClient.CoreV1().Pods(po.ObjectMeta.Namespace).Delete(ctx, po.Name, metav1.DeleteOptions{})
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
+		err := gpm.kubernetesClient.CoreV1().Pods(po.Namespace).Delete(ctx, po.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &po.UID},
+		})
+		if err != nil && !k8serrors.IsNotFound(err) {
 			return err
 		}
+		gpm.fsCache.RetirePoolPod(po.UID)
 	}
 
 	return nil
 }
 
-func (gpm *GenericPoolManager) AdoptExistingResources(ctx context.Context) {
-	wg := &sync.WaitGroup{}
+// Keep processing independent pools and pods after a failure. The
+// first error prevents a partial pass from authorizing a broad sweep.
+type adoptionPass struct {
+	sync.WaitGroup
+	once sync.Once
+	err  error
+}
+
+func (a *adoptionPass) fail(err error) {
+	if err != nil {
+		a.once.Do(func() { a.err = err })
+	}
+}
+
+func (gpm *GenericPoolManager) AdoptExistingResources(ctx context.Context) error {
+	wg := &adoptionPass{}
 
 	envMap := gpm.adoptPools(ctx, wg)
 	gpm.adoptPerImagePoolDeployments(ctx, wg)
-	gpm.adoptFunctionServices(ctx, wg)
+	gpm.adoptFunctionServices(ctx, &wg.WaitGroup)
 	gpm.adoptSpecializedPods(ctx, wg, envMap)
 
 	wg.Wait()
-}
-
-// adoptFunctionServices re-stamps the instanceID annotation of the per-function
-// headless Services (RFC-0002) so the post-adopt stale-instanceID reaper keeps
-// them. Like per-image pool deployments, they are created lazily on first
-// invoke, so nothing else refreshes their annotation across an executor restart.
-func (gpm *GenericPoolManager) adoptFunctionServices(ctx context.Context, wg *sync.WaitGroup) {
-	selector := labels.Set(map[string]string{
-		fv1.MANAGED_BY_LABEL: fv1.MANAGED_BY_VALUE,
-		fv1.EXECUTOR_TYPE:    string(fv1.ExecutorTypePoolmgr),
-	}).AsSelector().String()
-	for _, namespace := range gpm.nsResolver.FunctionNamespaces() {
-		svcList, err := gpm.kubernetesClient.CoreV1().Services(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: selector,
-		})
-		if err != nil {
-			gpm.logger.Error(err, "error listing function services for adoption", "namespace", namespace)
-			continue
-		}
-		for i := range svcList.Items {
-			svc := &svcList.Items[i]
-			wg.Go(func() {
-				patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s":"%s"}}}`, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
-				_, err := gpm.kubernetesClient.CoreV1().Services(svc.Namespace).Patch(ctx, svc.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
-				if err != nil {
-					gpm.logger.Error(err, "error adopting function service", "service", svc.Name, "ns", svc.Namespace)
-				}
-			})
-		}
-	}
+	return errors.Join(wg.err, ctx.Err())
 }
 
 // adoptPools re-creates (and thereby re-stamps) each environment's plain warm
 // pool, and returns the env map keyed by namespace/name for the specialized-pod
 // adoption pass.
-func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *sync.WaitGroup) map[string]fv1.Environment {
+func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *adoptionPass) map[string]fv1.Environment {
 	envMap := make(map[string]fv1.Environment)
 
 	for _, namespace := range utils.DefaultNSResolver().FissionResourceNamespaces() {
 		envs, err := gpm.fissionClient.CoreV1().Environments(namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			// continue, not return: a truncated envMap is not merely
-			// incomplete — every specialized pod whose env is missing from it
-			// fails adoption, goes unstamped, and is DELETED by the cleanup
-			// pass that follows. One namespace's transient list failure must
-			// not cost another namespace its warm pods.
+			// Other namespaces can still adopt their warm pods.
+			wg.fail(err)
 			gpm.logger.Error(err, "error getting environment list", "namespace", namespace)
 			continue
 		}
@@ -634,12 +667,13 @@ func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *sync.WaitGrou
 
 			if getEnvPoolSize(&env) > 0 {
 				wg.Go(func() {
-					_, created, err := gpm.getPool(ctx, &env, nil)
+					_, created, err := gpm.getPool(&request{ctx: ctx, env: &env})
 					if err != nil {
+						wg.fail(err)
 						gpm.logger.Error(err, "adopt pool failed")
 					}
 					if created {
-						gpm.logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.ResolveNamespace(gpm.nsResolver.FunctionNamespace))
+						gpm.logger.Info("created pool for the environment", "env", env.Name, "namespace", gpm.nsResolver.GetFunctionNS(env.Namespace))
 					}
 				})
 			}
@@ -658,7 +692,7 @@ func (gpm *GenericPoolManager) adoptPools(ctx context.Context, wg *sync.WaitGrou
 // refreshes their annotation — and the post-adopt reaper deletes any poolmgr
 // deployment with a stale instanceID. Adopt them in place here; the pool object
 // re-attaches to the deployment on the next request for its image.
-func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context, wg *sync.WaitGroup) {
+func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context, wg *adoptionPass) {
 	l := map[string]string{
 		fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypePoolmgr),
 	}
@@ -669,26 +703,38 @@ func (gpm *GenericPoolManager) adoptPerImagePoolDeployments(ctx context.Context,
 			LabelSelector: perImageSelector,
 		})
 		if err != nil {
+			wg.fail(err)
 			gpm.logger.Error(err, "error listing per-image pool deployments for adoption", "namespace", namespace)
 			continue
 		}
 		for i := range deployList.Items {
 			depl := &deployList.Items[i]
+			if depl.DeletionTimestamp != nil || depl.UID == "" || depl.Labels[fv1.ENVIRONMENT_UID] == "" || depl.Labels[fv1.POOL_OCI_IMAGE_HASH] == "" {
+				continue
+			}
 			wg.Go(func() {
-				patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s":"%s"}}}`, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
-				_, err := gpm.kubernetesClient.AppsV1().Deployments(depl.Namespace).Patch(ctx, depl.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
+				// Do not mark a replacement that reused the listed name.
+				patch := fmt.Sprintf(`{"metadata":{"uid":%q,"annotations":{"%s":%q}}}`, depl.UID, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
+				adopted, err := gpm.kubernetesClient.AppsV1().Deployments(depl.Namespace).Patch(ctx, depl.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 				if err != nil {
+					wg.fail(err)
 					gpm.logger.Error(err, "error adopting per-image pool deployment", "deployment", depl.Name, "ns", depl.Namespace)
+					return
+				}
+				image := imageDeploymentFrom(adopted)
+				select {
+				case gpm.requestChannel <- &request{requestType: TRACK_IMAGE_POOL, image: &image}:
+				case <-ctx.Done():
 				}
 			})
 		}
 	}
 }
 
-// adoptSpecializedPods re-stamps every ready poolmgr pod's instanceID annotation
+// adoptSpecializedPods re-stamps every active poolmgr pod's instanceID annotation
 // and re-registers specialized pods (managed=false) into the fsCache from their
 // labels/annotations, so functions keep being served across an executor restart.
-func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *sync.WaitGroup, envMap map[string]fv1.Environment) {
+func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *adoptionPass, envMap map[string]fv1.Environment) {
 	l := map[string]string{
 		fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypePoolmgr),
 	}
@@ -705,6 +751,7 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 		})
 
 		if err != nil {
+			wg.fail(err)
 			gpm.logger.Error(err, "error getting pod list", "namespace", namespace)
 			continue
 		}
@@ -733,14 +780,15 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 				// stamping first and then failing a check minted a class of
 				// pods that were protected from cleanup but never registered
 				// in fsCache — invisible to the idle reaper, leaked until a
-				// human noticed. An unstamped pod that fails adoption is
-				// recycled by the post-adopt cleanup pass, which is the
-				// correct fate for it.
+				// human noticed. Confirmed stale pods stay unstamped for cleanup.
+				// Transient read or write errors suppress the sweep.
 				stamp := func(p *apiv1.Pod) (*apiv1.Pod, bool) {
-					patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s":"%s"}}}`, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
+					// Preserve the UID read with the function labels and address.
+					// A replacement cannot inherit the listed pod's cache entry.
+					patch := fmt.Sprintf(`{"metadata":{"uid":%q,"annotations":{"%s":%q}}}`, p.UID, fv1.EXECUTOR_INSTANCEID_LABEL, gpm.instanceID)
 					claimed, perr := gpm.kubernetesClient.CoreV1().Pods(p.Namespace).Patch(ctx, p.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 					if perr != nil {
-						// just log the error since it won't affect the function serving
+						wg.fail(perr)
 						gpm.logger.Error(perr, "error patching executor instance ID of pod", "pod", p.Name, "ns", p.Namespace)
 						return nil, false
 					}
@@ -782,64 +830,57 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 						"podEnvRuntimeHash", pod.Labels[fv1.ENVIRONMENT_RUNTIME_HASH], "liveEnvRuntimeHash", envRuntimeHash(&env))
 					return
 				}
-				// All label/annotation checks passed: claim the pod, then
-				// read the post-patch object below (fresh ResourceVersion)
-				// exactly as the pre-restructure code did.
+				// Older pods may lack a generation label. Resolve their key
+				// before stamping so a failed lookup leaves them reclaimable.
+				retain := 0
+				fnGen, parseErr := strconv.ParseInt(pod.Labels[fv1.FUNCTION_GENERATION], 10, 64)
+				var fn fv1.Function
+				if parseErr != nil || fnGen <= 0 {
+					live, err := gpm.fissionClient.CoreV1().Functions(fnNS).Get(ctx, fnName, metav1.GetOptions{})
+					if err != nil || string(live.UID) != fnUID {
+						if err != nil && !k8serrors.IsNotFound(err) {
+							wg.fail(err)
+						}
+						gpm.logger.Info("cannot verify legacy pod owner", "pod", pod.Name, "function", fnName, "namespace", fnNS, "error", err)
+						return
+					}
+					fn = *live
+					fnGen = fn.Generation
+				} else if gpm.crClient != nil {
+					key := client.ObjectKey{Namespace: fnNS, Name: fnName}
+					if err := gpm.crClient.Get(ctx, key, &fn); err != nil || string(fn.UID) != fnUID {
+						if err != nil && !k8serrors.IsNotFound(err) {
+							wg.fail(err)
+						}
+						gpm.logger.Info("cannot verify pod owner", "pod", pod.Name, "function", fnName, "namespace", fnNS, "error", err)
+						return
+					}
+				}
+				if fn.Generation == fnGen {
+					retain = fn.GetRetainPods()
+				}
+				if gpm.crClient != nil {
+					spec, err := gpm.adoptionSpec(ctx, &fn, fnGen)
+					if err != nil {
+						if !errors.Is(err, errNoSnapshot) {
+							wg.fail(err)
+						}
+						gpm.logger.V(1).Info("cannot verify pod generation", "pod", pod.Name, "reason", err.Error())
+						return
+					}
+					revision, err := configRevision(ctx, gpm.crClient, fnNS, spec)
+					if err != nil || revision != pod.Annotations[configRevisionAnnotation] {
+						wg.fail(err)
+						gpm.logger.Info("skipping pod with changed or unverified configuration", "pod", pod.Name, "namespace", pod.Namespace)
+						return
+					}
+				}
+
 				claimed, ok := stamp(pod)
 				if !ok {
 					return
 				}
 				pod = claimed
-
-				// fsCache keys on (UID, Generation), not ResourceVersion (see
-				// #3596 and functionServiceCache.go's UR->UG migration). A synthetic
-				// ObjectMeta left at the zero-value Generation would key this
-				// entry as (UID, 0), which no live Function (Generation >= 1)
-				// can ever match — GetByFunction would deterministically miss
-				// every adopted pod, leaking stale byFunction/byAddress
-				// entries until TTL reap. Parse it from the pod's
-				// FUNCTION_GENERATION label (stamped at specialization time,
-				// gp_pod.go's specializedPodLabels). When the label is missing
-				// or malformed — a pod specialized by a release predating the
-				// label, still warm during a rolling upgrade — fall back to
-				// the live Function's CURRENT generation instead of skipping:
-				// on a completed rollout there is no old-code replica left to
-				// adopt a skipped pod, so skipping every pre-label pod turns
-				// the upgrade window AdoptExistingResources exists to smooth
-				// into a cluster-wide cold-start spike. The fallback guards on
-				// UID so a pod belonging to a deleted-and-recreated function
-				// of the same name is never adopted against the new Function.
-				var fnGen int64
-				genParsed := false
-				if fnGenStr, ok := pod.Labels[fv1.FUNCTION_GENERATION]; ok {
-					g, perr := strconv.ParseInt(fnGenStr, 10, 64)
-					if perr == nil {
-						fnGen = g
-						genParsed = true
-					} else {
-						gpm.logger.Error(perr, "unparsable function-generation label, falling back to the live Function's generation",
-							"pod", pod.Name, "value", fnGenStr)
-					}
-				}
-				if !genParsed {
-					fn, gerr := gpm.fissionClient.CoreV1().Functions(fnNS).Get(ctx, fnName, metav1.GetOptions{})
-					if gerr != nil {
-						gpm.logger.Error(gerr, "failed to adopt pod for function: no usable function-generation label and live Function lookup failed",
-							"pod", pod.Name, "function", fnName, "ns", fnNS)
-						return
-					}
-					if string(fn.UID) != fnUID {
-						gpm.logger.Info("failed to adopt pod for function: pod's function UID does not match the live Function (name reused)",
-							"pod", pod.Name, "podFunctionUID", fnUID, "liveFunctionUID", string(fn.UID))
-						return
-					}
-					fnGen = fn.Generation
-				}
-
-				// Carry the pod's version label into the synthetic meta:
-				// GetLiveByFunctionUID classifies entries as live by the
-				// ABSENCE of FUNCTION_VERSION, so an adopted versioned pod's
-				// entry must keep the label or it masquerades as live.
 				var fnLabels map[string]string
 				if v := pod.Labels[fv1.FUNCTION_VERSION]; v != "" {
 					fnLabels = map[string]string{fv1.FUNCTION_VERSION: v}
@@ -867,28 +908,12 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 						},
 					},
 					Executor: fv1.ExecutorTypePoolmgr,
+					CPULimit: podCPUThreshold(pod),
 					Ctime:    time.Now(),
 					Atime:    time.Now(),
 				}
 
-				existing, aerr := gpm.fsCache.Add(fsvc)
-				if aerr != nil {
-					gpm.logger.Error(aerr, "failed to adopt pod for function", "pod", pod.Name)
-					return
-				}
-				if existing != nil {
-					// Add DEDUPS by (function UID, generation) and returns the
-					// incumbent with a NIL error — the old IsNameExistError
-					// branch here was dead code. This pod is stamped (shielded
-					// from cleanup) but has no cache identity, so no reaper
-					// owns it; it is recycled only by a Function update or an
-					// env change. Pre-existing behaviour, now at least said
-					// out loud instead of silently minted.
-					gpm.logger.Info("adopt: duplicate specialized pod for function generation; pod has no cache identity",
-						"pod", pod.Name, "incumbent", existing.Name)
-					return
-				}
-
+				gpm.fsCache.AdoptPoolPod(fsvc, retain)
 				gpm.logger.Info("adopt function pod",
 					"pod", pod.Name, "labels", pod.Labels, "annotations", pod.Annotations)
 			})
@@ -914,19 +939,13 @@ func (gpm *GenericPoolManager) CleanupOldExecutorObjects(ctx context.Context) {
 		errs = errors.Join(errs, err)
 	}
 
-	// Per-function headless Services (RFC-0002). The selector includes
-	// managed-by so the legacy useSvc/istio Services (which carry no
-	// instanceID annotation and are skipped by CleanupServices anyway) are
-	// never even listed.
-	fnSvcListOpts := metav1.ListOptions{
-		LabelSelector: labels.Set(map[string]string{
-			fv1.MANAGED_BY_LABEL: fv1.MANAGED_BY_VALUE,
-			fv1.EXECUTOR_TYPE:    string(fv1.ExecutorTypePoolmgr),
-		}).AsSelector().String(),
-	}
-	err = reaper.CleanupServices(ctx, gpm.logger, gpm.kubernetesClient, gpm.instanceID, fnSvcListOpts)
-	if err != nil {
-		errs = errors.Join(errs, err)
+	// Adoption already removed confirmed orphans. A second sweep would
+	// delete live Services on a failed owner lookup or conflicting update.
+	if !gpm.serviceAdoptionAttempted {
+		opts := metav1.ListOptions{LabelSelector: functionServiceLabels().AsSelector().String()}
+		if err := reaper.CleanupServices(ctx, gpm.logger, gpm.kubernetesClient, gpm.instanceID, opts); err != nil {
+			errs = errors.Join(errs, err)
+		}
 	}
 
 	if errs != nil {
@@ -938,8 +957,7 @@ func (gpm *GenericPoolManager) CleanupOldExecutorObjects(ctx context.Context) {
 // service is the pool-manager actor: it owns gpm.pools and serializes every
 // access to it through gpm.requestChannel.
 func (gpm *GenericPoolManager) service() {
-	for {
-		req := <-gpm.requestChannel
+	for req := range gpm.requestChannel {
 		switch req.requestType {
 		case GET_POOL:
 			gpm.handleGetPool(req)
@@ -947,6 +965,8 @@ func (gpm *GenericPoolManager) service() {
 			gpm.handleCleanupPool(req)
 		case GET_ENV_POOLS:
 			gpm.handleGetEnvPools(req)
+		case TRACK_IMAGE_POOL:
+			gpm.trackImageDeployment(*req.image)
 		case REAP_IDLE_POOLS:
 			gpm.handleReapIdlePools(req)
 		}
@@ -956,7 +976,23 @@ func (gpm *GenericPoolManager) service() {
 // handleGetPool returns the env's pool (plain, or per-image when req.oci is
 // set), creating and seeding it on first use.
 func (gpm *GenericPoolManager) handleGetPool(req *request) {
-	// just because they are missing in the cache, we end up creating another duplicate pool.
+	// Package resolution can run across an Environment change. Check
+	// inside the actor so an older request cannot recreate a retired pool.
+	if req.verifyEnv {
+		current, err := gpm.environmentSnapshot(req.ctx, client.ObjectKeyFromObject(req.env))
+		if err != nil {
+			req.responseChannel <- &response{error: err}
+			return
+		}
+		if current.UID != req.env.UID || current.ResourceVersion != req.env.ResourceVersion {
+			req.responseChannel <- &response{error: fmt.Errorf("environment %s/%s changed during pool lookup", req.env.Namespace, req.env.Name)}
+			return
+		}
+	}
+	if getEnvPoolSize(req.env) == 0 {
+		req.responseChannel <- &response{error: fmt.Errorf("environment %s/%s has pool size zero", req.env.Namespace, req.env.Name)}
+		return
+	}
 	var err error
 	created := false
 	imageHash := ""
@@ -975,10 +1011,12 @@ func (gpm *GenericPoolManager) handleGetPool(req *request) {
 			gpm.podReadyTimeout)
 		err = pool.setup(req.ctx)
 		if err != nil {
+			pool.readyPodQueue.ShutDown()
 			req.responseChannel <- &response{error: err}
 			return
 		}
 		gpm.pools[key] = pool
+		delete(gpm.unattachedImages, pool.deployment.UID)
 		// Publish the pool's readyPodQueue so the Pod reconciler can feed it
 		// warm pods. Keyed by pool key, read lock-free from the reconciler.
 		gpm.readyPodQueues.Store(key, pool.readyPodQueue)
@@ -1017,7 +1055,11 @@ func (gpm *GenericPoolManager) handleCleanupPool(req *request) {
 		delete(gpm.pools, key)
 		gpm.readyPodQueues.Delete(key)
 		if pool != nil {
-			err := pool.destroy(req.ctx)
+			// The caller returns as soon as this actor accepts the request.
+			// Give each deletion its own bounded lifetime.
+			destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(req.ctx), 30*time.Second)
+			err := pool.destroy(destroyCtx)
+			cancel()
 			if err != nil {
 				gpm.logger.Error(err, "failed to destroy pool",
 					"environment", env.Name,
@@ -1042,17 +1084,12 @@ func (gpm *GenericPoolManager) handleGetEnvPools(req *request) {
 	req.responseChannel <- &response{pools: pools}
 }
 
-func (gpm *GenericPoolManager) getPool(ctx context.Context, env *fv1.Environment, oci *ociPoolSpec) (*GenericPool, bool, error) {
-	otelUtils.SpanTrackEvent(ctx, "getPool", otelUtils.GetAttributesForEnv(env)...)
-	c := make(chan *response)
-	gpm.requestChannel <- &request{
-		ctx:             ctx,
-		requestType:     GET_POOL,
-		env:             env,
-		oci:             oci,
-		responseChannel: c,
-	}
-	resp := <-c
+func (gpm *GenericPoolManager) getPool(req *request) (*GenericPool, bool, error) {
+	otelUtils.SpanTrackEvent(req.ctx, "getPool", otelUtils.GetAttributesForEnv(req.env)...)
+	req.requestType = GET_POOL
+	req.responseChannel = make(chan *response)
+	gpm.requestChannel <- req
+	resp := <-req.responseChannel
 	return resp.pool, resp.created, resp.error
 }
 
@@ -1124,7 +1161,7 @@ const readyPodEnqueueDelay = 10 * time.Millisecond
 // simply skipped — its queue is gone and choosePod won't run.
 func (gpm *GenericPoolManager) enqueueReadyPod(queueKey, podKey string) {
 	if q, ok := gpm.readyPodQueues.Load(queueKey); ok {
-		q.(workqueue.TypedDelayingInterface[string]).AddAfter(podKey, readyPodEnqueueDelay)
+		q.(*readyPodQueue).AddAfter(podKey, readyPodEnqueueDelay)
 	}
 }
 
@@ -1137,7 +1174,7 @@ func (gpm *GenericPoolManager) enqueueReadyPod(queueKey, podKey string) {
 // the plain pool requires the label to be absent, so it never steals an
 // image-volume pod (which has no fetcher and must not serve fetcher-path
 // functions).
-func (gpm *GenericPoolManager) seedReadyPodQueue(ctx context.Context, env *fv1.Environment, imageHash string, queue workqueue.TypedDelayingInterface[string]) {
+func (gpm *GenericPoolManager) seedReadyPodQueue(ctx context.Context, env *fv1.Environment, imageHash string, queue *readyPodQueue) {
 	ns := gpm.nsResolver.GetFunctionNS(env.Namespace)
 	selector := labels.SelectorFromSet(labels.Set{
 		fv1.EXECUTOR_TYPE:   string(fv1.ExecutorTypePoolmgr),
@@ -1185,19 +1222,18 @@ func (gpm *GenericPoolManager) seedReadyPodQueue(ctx context.Context, env *fv1.E
 // (replacing poolpodcontroller's envCreateUpdateQueue handler).
 func (gpm *GenericPoolManager) reconcileEnvPool(ctx context.Context, env *fv1.Environment) error {
 	log := gpm.logger.WithValues("env", env.Name, "namespace", env.Namespace)
-	_, created, err := gpm.getPool(ctx, env, nil)
-	if err != nil {
-		return err
-	}
-	if created {
-		log.Info("created pool for the environment")
-		return nil
-	}
+	gpm.envCacheMu.Lock()
+	gpm.functionEnv.Upsert(client.ObjectKeyFromObject(env), env)
+	gpm.envCacheMu.Unlock()
 	if getEnvPoolSize(env) == 0 {
 		log.Info("pool size is zero, cleaning up pool")
 		gpm.cleanupPool(ctx, env)
 		return nil
 	}
+	if _, _, err := gpm.getPool(&request{ctx: ctx, env: env}); err != nil {
+		return err
+	}
+	// An image pool may already exist when the plain pool is created.
 	var errs error
 	for _, pool := range gpm.getEnvPools(ctx, env) {
 		errs = errors.Join(errs, pool.updatePoolDeployment(ctx, env))
@@ -1218,12 +1254,17 @@ func (gpm *GenericPoolManager) reconcileEnvPool(ctx context.Context, env *fv1.En
 func (gpm *GenericPoolManager) cleanupEnvPool(ctx context.Context, env *fv1.Environment) {
 	gpm.logger.V(1).Info("env delete: destroying pool and reaping specialized pods",
 		"env", env.Name, "namespace", env.Namespace)
+	key := client.ObjectKeyFromObject(env)
+	gpm.envCacheMu.Lock()
+	if current, err := gpm.functionEnv.Get(key); err == nil && current.UID == env.UID {
+		gpm.functionEnv.Delete(key)
+	}
+	gpm.envCacheMu.Unlock()
 	gpm.cleanupPool(ctx, env)
 	gpm.poolPodC.cleanupSpecializedPodsForEnv(ctx, env)
 }
 
 func (gpm *GenericPoolManager) getFunctionEnv(ctx context.Context, fn *fv1.Function) (*fv1.Environment, error) {
-	var env *fv1.Environment
 	otelUtils.SpanTrackEvent(ctx, "getFunctionEnv", otelUtils.GetAttributesForFunction(fn)...)
 
 	// Defence in depth for GHSA-cvw6-gfvv-953q — the admission webhook
@@ -1235,35 +1276,24 @@ func (gpm *GenericPoolManager) getFunctionEnv(ctx context.Context, fn *fv1.Funct
 			fn.Namespace, envNs)
 	}
 
-	// Cached ?
-	// TODO: the cache should be able to search by <env name, fn namespace> instead of function metadata.
-	// Keyed on UID+Generation, not ResourceVersion (see #3596): the
-	// function's environment reference only changes on a spec update, so
-	// keying on RV (which also moves on status-only writes) would miss
-	// this cache on every status update and re-fetch the environment for
-	// no reason.
-	result, err := gpm.functionEnv.Get(crd.CacheKeyUGFromMeta(&fn.ObjectMeta))
-	if err == nil {
-		return result, nil
-	}
+	return gpm.environmentSnapshot(ctx, client.ObjectKey{Namespace: fn.Namespace, Name: fn.Spec.Environment.Name})
+}
 
-	// Resolve the environment from the executor Manager cache.
-	env = &fv1.Environment{}
-	err = gpm.crClient.Get(ctx, client.ObjectKey{
-		Namespace: fn.Spec.Environment.Namespace,
-		Name:      fn.Spec.Environment.Name,
-	}, env)
-	if err != nil {
+// Cache by Environment so every referring function sees a reconciliation
+// immediately. Function status writes still leave the cache intact (#3596).
+func (gpm *GenericPoolManager) environmentSnapshot(ctx context.Context, key client.ObjectKey) (*fv1.Environment, error) {
+	// Keep a slow cache fill from republishing an object after cleanup.
+	gpm.envCacheMu.RLock()
+	defer gpm.envCacheMu.RUnlock()
+	if env, err := gpm.functionEnv.Get(key); err == nil {
+		return env, nil
+	}
+	env := &fv1.Environment{}
+	if err := gpm.crClient.Get(ctx, key, env); err != nil {
 		return nil, err
 	}
-
-	// cache for future lookups
-	m := fn.ObjectMeta
-	_, err = gpm.functionEnv.Set(crd.CacheKeyUGFromMeta(&m), env)
-	if err != nil {
-		gpm.logger.Error(err,
-			"failed to set the key", "function", fn.Name,
-		)
+	if previous, err := gpm.functionEnv.Set(key, env); err != nil {
+		return previous, nil // another reader filled the same entry
 	}
 	return env, nil
 }
@@ -1285,67 +1315,27 @@ func (gpm *GenericPoolManager) SetVersionRetain(retained func(uid k8sTypes.UID, 
 	gpm.retainedFn = retained
 }
 
-// WebsocketStartEventChecker checks if the pod has emitted a websocket connection start event
+// WebsocketStartEventChecker watches the first connection on each pod.
 func (gpm *GenericPoolManager) WebsocketStartEventChecker(ctx context.Context, kubeClient kubernetes.Interface) error {
-	var wg wait.Group
-	for _, informer := range utils.GetInformerEventChecker(kubeClient, "WsConnectionStarted") {
-		_, err := informer.AddEventHandler(k8sCache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj any) {
-				mObj := obj.(metav1.Object)
-				gpm.logger.Info("Websocket event detected for pod",
-					"Pod name", mObj.GetName())
-
-				podName := strings.SplitAfter(mObj.GetName(), ".")
-				if fsvc, ok := gpm.fsCache.PodToFsvc.Load(strings.TrimSuffix(podName[0], ".")); ok {
-					fsvc, ok := fsvc.(*fscache.FuncSvc)
-					if !ok {
-						gpm.logger.Error(nil, "could not convert item from PodToFsvc")
-						return
-					}
-					gpm.fsCache.WebsocketFsvc.Store(fsvc.Name, true)
-				}
-			},
-		})
-		if err != nil {
-			return err
-		}
-		wg.StartWithChannel(ctx.Done(), informer.Run)
-	}
-	wg.Wait()
-	return nil
+	return gpm.watchWebsocketEvents(ctx, kubeClient, "WsConnectionStarted")
 }
 
-// NoActiveConnectionEventChecker checks if the pod has emitted an inactive event
+// NoActiveConnectionEventChecker watches the last connection close.
 func (gpm *GenericPoolManager) NoActiveConnectionEventChecker(ctx context.Context, kubeClient kubernetes.Interface) error {
+	return gpm.watchWebsocketEvents(ctx, kubeClient, "NoActiveConnections")
+}
+
+func (gpm *GenericPoolManager) watchWebsocketEvents(ctx context.Context, kubeClient kubernetes.Interface, reason string) error {
+	apply := func(obj any) {
+		if event, ok := obj.(*apiv1.Event); ok && event.Reason == reason {
+			gpm.fsCache.ApplyWebsocketEvent(event)
+		}
+	}
 	var wg wait.Group
-	for _, informer := range utils.GetInformerEventChecker(kubeClient, "NoActiveConnections") {
+	for _, informer := range utils.GetInformerEventChecker(kubeClient, reason) {
 		_, err := informer.AddEventHandler(k8sCache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj any) {
-				mObj := obj.(metav1.Object)
-				gpm.logger.Info("Inactive event detected for pod",
-					"Pod name", mObj.GetName())
-
-				podName := strings.SplitAfter(mObj.GetName(), ".")
-				if fsvc, ok := gpm.fsCache.PodToFsvc.Load(strings.TrimSuffix(podName[0], ".")); ok {
-					fsvc, ok := fsvc.(*fscache.FuncSvc)
-					if !ok {
-						gpm.logger.Error(nil, "could not convert value from PodToFsvc")
-						return
-					}
-					gpm.fsCache.DeleteFunctionSvc(ctx, fsvc)
-					for i := range fsvc.KubernetesObjects {
-						gpm.logger.Info("release idle function resources due to  inactivity",
-							"function", fsvc.Function.Name,
-							"address", fsvc.Address,
-							"executor", string(fsvc.Executor),
-							"pod", fsvc.Name,
-						)
-						reaper.CleanupKubeObject(ctx, gpm.logger, gpm.kubernetesClient, &fsvc.KubernetesObjects[i])
-						time.Sleep(50 * time.Millisecond)
-					}
-				}
-
-			},
+			AddFunc:    apply,
+			UpdateFunc: func(_, obj any) { apply(obj) },
 		})
 		if err != nil {
 			return err

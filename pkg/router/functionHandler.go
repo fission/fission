@@ -321,21 +321,23 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 	}
 
 	rrt := &RetryingRoundTripper{
-		logger:      fh.roundTripperLogger(),
-		resolver:    fh.resolver,
-		tapper:      fh.tapper,
-		fn:          fh.function,
-		trigger:     fh.httpTrigger,
-		params:      fh.tsRoundTripperParams,
-		isDebugEnv:  fh.isDebugEnv,
-		funcTimeout: time.Duration(fnTimeout) * time.Second,
-		policy:      policy,
-		stickyKey:   stickyKey,
-		bases:       fh.basesFor(fh.function),
+		handlerSettles: true,
+		logger:         fh.roundTripperLogger(),
+		resolver:       fh.resolver,
+		tapper:         fh.tapper,
+		fn:             fh.function,
+		trigger:        fh.httpTrigger,
+		params:         fh.tsRoundTripperParams,
+		isDebugEnv:     fh.isDebugEnv,
+		funcTimeout:    time.Duration(fnTimeout) * time.Second,
+		policy:         policy,
+		stickyKey:      stickyKey,
+		bases:          fh.basesFor(fh.function),
 	}
 
 	start := time.Now()
 
+	var finishUpgrade func()
 	proxy := &httputil.ReverseProxy{
 		Rewrite:      directorParityRewrite,
 		Transport:    rrt,
@@ -350,13 +352,18 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 			// fallback) or any other marker consumer. Strip it from every
 			// proxied response.
 			resp.Header.Del(utils.HeaderRouteMiss)
+			// ReverseProxy calls ModifyResponse before hijacking. From that
+			// point Server.Shutdown can lose sight of the active handler.
+			if resp.StatusCode == http.StatusSwitchingProtocols && rrt.params != nil {
+				finishUpgrade = rrt.params.releases.Begin()
+			}
 			// One goroutine for metric collection + the cached-URL tap (the
 			// historical pairing — the tap is a buffered channel send and does
 			// not warrant a spawn of its own).
 			go func() {
 				fh.collectFunctionMetric(start, rrt, request, resp)
 				if rrt.urlFromCache {
-					fh.tapper.Tap(fh.function, rrt.tapURL)
+					fh.tapper.Tap(rrt.accountingFunction(), rrt.tapURL)
 				}
 			}()
 			if policy.streaming {
@@ -372,6 +379,10 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 	}
 
 	defer func() {
+		if finishUpgrade != nil {
+			// Keep the drain open until settle registers the slot return.
+			defer finishUpgrade()
+		}
 		// If the context is closed when RoundTrip returns, client may receive
 		// truncated response body due to "context canceled" error. To avoid
 		// this, we need to close request context after proxy.ServeHTTP finished.
@@ -388,12 +399,10 @@ func (fh functionHandler) handler(responseWriter http.ResponseWriter, request *h
 			streamCancel(nil)
 		}
 		rrt.closeContext()
-		// Streaming functions settle here — after ServeHTTP has fully drained
-		// the stream — rather than at RoundTrip return (headers). settle
-		// dispatches between the two accounting modes (local release vs RPC
-		// untap).
-		if policy.streaming && rrt.serviceURL != nil {
-			rrt.settle(rrt.release, rrt.tapURL)
+		// Headers can arrive while a classic function is still writing.
+		// Keep its slot through the final copy or upgrade, including aborts.
+		if rrt.serviceURL != nil {
+			rrt.settle()
 		}
 	}()
 
@@ -495,7 +504,7 @@ func (fh functionHandler) getProxyErrorHandler(start time.Time, rrt *RetryingRou
 			// error-path behavior (the tap used to ride inside
 			// collectFunctionMetric).
 			if rrt.urlFromCache {
-				fh.tapper.Tap(fh.function, rrt.tapURL)
+				fh.tapper.Tap(rrt.accountingFunction(), rrt.tapURL)
 			}
 		}()
 

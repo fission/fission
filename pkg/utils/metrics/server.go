@@ -31,5 +31,5 @@ func ServeMetrics(ctx context.Context, parent string, logger logr.Logger, mgr *e
 			EnableOpenMetrics: true,
 		},
 	))
-	httpserver.Serve(ctx, logger, mgr, httpserver.ServerOptions{Name: parent + "/metrics", Addr: metricsAddr, Handler: mux})
+	httpserver.Serve(ctx, logger, mgr, httpserver.ServerOptions{Optional: true, Name: parent + "/metrics", Addr: metricsAddr, Handler: mux})
 }

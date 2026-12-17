@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/controller"
 	"github.com/fission/fission/pkg/versioning"
 )
@@ -30,11 +31,15 @@ import (
 // function's own Tool config) rather than failing or removing the tool.
 var errAliasUnresolved = errors.New("function alias has not resolved a target yet")
 
+// A known incompatible target must withdraw the previous tool. It differs
+// from a missing target, which can be a temporary informer miss.
+var errAliasToolUnavailable = errors.New("alias target does not expose this function as a tool")
+
 // FunctionToolReconciler keeps the in-memory tool registry and the shared MCP
 // server's tool set in sync with the Function CRDs. It mirrors the timer's
-// reconciler: cache-backed client.Get, IsNotFound → remove, and a best-effort
-// ToolExposed status condition. The GenerationChangedPredicate (applied in
-// controller.Register) drops the status-only updates this reconciler writes.
+// reconciler: cache-backed client.Get, IsNotFound → remove, and ToolExposed status.
+// The UID and generation filter drops status updates, so a failed write
+// must retry even if no new spec event arrives.
 //
 // It runs on every replica (no leader election): each replica serves tools/list
 // from its own registry, so each must reconcile. The work is idempotent registry
@@ -44,9 +49,25 @@ type FunctionToolReconciler struct {
 	client client.Client
 	reg    *Registry
 	server *Server
+
+	// Owned by the single Function worker. Retain only keys, since the
+	// Function, alias or snapshot can change while a name is contested.
+	waiting  map[types.NamespacedName]string
+	enqueue  func(ctrl.Request)
+	isTenant func(string) bool // nil for a namespace-scoped cache
 }
 
 func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.isTenant != nil && req.NamespacedName == (types.NamespacedName{}) {
+		r.withdrawInactive()
+		return ctrl.Result{}, nil
+	}
+	delete(r.waiting, req.NamespacedName)
+	// An alias notification or a name retry can outlive tenant membership.
+	if r.isTenant != nil && !r.isTenant(req.Namespace) {
+		r.removeTool(req.NamespacedName)
+		return ctrl.Result{}, nil
+	}
 	fn := &fv1.Function{}
 	if err := r.client.Get(ctx, req.NamespacedName, fn); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -56,47 +77,38 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	// Not exposed (Tool nil): ensure any prior tool is gone and do not assert
-	// ToolExposed.
+	// An opt-out must clear stale success and conflict conditions, including
+	// after a restart when the local registry may already be empty.
 	if fn.Spec.Tool == nil {
 		r.removeTool(req.NamespacedName)
+		if conditions.Delete(&fn.Status.Conditions, fv1.FunctionConditionToolExposed) {
+			return ctrl.Result{}, client.IgnoreNotFound(r.client.Status().Update(ctx, fn))
+		}
 		return ctrl.Result{}, nil
 	}
 
 	entry, err := r.resolveEntry(ctx, fn)
-	// fallback marks that this reconcile is serving entry from the live
-	// function's own Tool config because the alias it names has never
-	// resolved -- NOT from the alias's resolved snapshot. Threaded through to
-	// the ToolExposed condition below (distinct Reason) so an operator can
-	// tell snapshot-serving from fallback-serving via kubectl without reading
-	// logs; it flips back to the normal Reason on the reconcile after the
-	// alias first resolves, since that pass takes the non-error branch above
-	// and fallback stays false.
+	// Report when the tool uses the live configuration during an alias miss.
 	fallback := false
 	if errors.Is(err, errAliasUnresolved) {
-		if r.reg.HasFunction(req.NamespacedName) {
-			// Keep the last tool entry serving -- mirrors the router's own
-			// eventual-consistency posture for an alias mid-resolve (or
-			// momentarily broken) rather than yanking a working tool out from
-			// under an agent for a transient condition. The condition is left
-			// untouched too: whatever Reason the last successful reconcile
-			// wrote (ToolExposed or ToolAliasFallback) already accurately
-			// describes what's still being served.
+		if r.reg.hasResolvedAlias(req.NamespacedName, fn.UID, fn.Spec.Tool.Alias) {
+			// A temporary miss can reuse a snapshot only for the same Function and alias.
 			r.logger.V(1).Info("alias target unresolved; keeping last-known tool entry",
 				"function", req.NamespacedName, "alias", fn.Spec.Tool.Alias)
 			return ctrl.Result{}, nil
 		}
-		// Never resolved before: fall back to the live function's own Tool
-		// config so a tool is advertised immediately rather than staying
-		// invisible until the alias first resolves. Clear Alias so the entry
-		// proxies straight to the live function -- toolEntryFromFunction sets
-		// it from tc.Alias unconditionally, but routing tools/call through a
-		// ":<alias>" route the router has never materialized would just 404
-		// the whole time the alias stays unresolved, which defeats the point
-		// of advertising a working fallback tool at all.
+		// Route directly to the live Function until this alias resolves.
 		entry = toolEntryFromFunction(fn)
 		entry.Alias = ""
 		fallback = true
+	} else if errors.Is(err, errAliasToolUnavailable) {
+		r.removeTool(req.NamespacedName)
+		return ctrl.Result{}, controller.UpdateConditions(ctx, r.client, fn, metav1.Condition{
+			Type:    fv1.FunctionConditionToolExposed,
+			Status:  metav1.ConditionFalse,
+			Reason:  fv1.FunctionReasonToolAliasUnavailable,
+			Message: err.Error(),
+		})
 	} else if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -113,13 +125,12 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		r.logger.Info("refusing to advertise tool: SDK rejects it",
 			"function", req.NamespacedName, "tool", entry.ToolName, "reason", err.Error())
 		r.removeTool(req.NamespacedName)
-		controller.SetConditions(ctx, r.logger, r.client, fn, metav1.Condition{
+		return ctrl.Result{}, controller.UpdateConditions(ctx, r.client, fn, metav1.Condition{
 			Type:    fv1.FunctionConditionToolExposed,
 			Status:  metav1.ConditionFalse,
 			Reason:  fv1.FunctionReasonToolInvalidSchema,
 			Message: "MCP tool input schema is not registrable: " + err.Error(),
 		})
-		return ctrl.Result{}, nil
 	}
 
 	res, oldName, evicted := r.reg.Upsert(entry)
@@ -129,31 +140,29 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// Don't advertise a hijacked name; drop any prior registration for this
 		// function and surface the conflict so it's visible via kubectl.
 		r.removeTool(req.NamespacedName)
-		r.setConflict(ctx, fn, entry.ToolName)
-		return ctrl.Result{}, nil
+		r.waitForName(req.NamespacedName, entry.ToolName)
+		return ctrl.Result{}, r.setConflict(ctx, fn, entry.ToolName)
 	}
 
 	if evicted != nil {
-		// This function won a contested name from a prior owner. Mark the loser
-		// not-exposed so its condition doesn't lag at True until it next reconciles
-		// (best-effort; its own reconcile will reach the same result).
-		r.markEvicted(ctx, *evicted, entry.ToolName)
+		// This function won a contested name from a prior owner.
+		r.waitForName(*evicted, entry.ToolName)
+		if err := r.markEvicted(ctx, *evicted, entry.ToolName); err != nil {
+			// The winner will no longer see this eviction on a retry.
+			r.enqueue(ctrl.Request{NamespacedName: *evicted})
+		}
 	}
 
 	if oldName != "" && oldName != entry.ToolName {
 		// ToolName changed: drop the stale registration before adding the new one.
-		r.server.ApplyToolDelta(nil, []string{oldName})
+		r.releaseName(oldName)
 	}
 	if res == UpsertApplied {
 		r.server.ApplyToolDelta([]ToolEntry{entry}, nil)
 	}
 
-	// Best-effort condition; never gates exposure. SetConditions skips the
-	// write when nothing changed -- which is also what makes the reason flip
-	// back to FunctionReasonToolExposed a normal, observable write: the
-	// reconcile right after the alias first resolves takes the non-fallback
-	// branch above, so this call's Reason differs from what's currently on
-	// Status and the update actually lands.
+	// Publish before writing status. A conflict requeues the key so the
+	// next attempt recomputes ownership from the current Function.
 	reason := fv1.FunctionReasonToolExposed
 	message := "exposed as MCP tool " + entry.ToolName
 	if fallback {
@@ -161,13 +170,12 @@ func (r *FunctionToolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		message = fmt.Sprintf("exposed as MCP tool %s: alias %q has not resolved a target yet; serving this function's live Tool config directly instead of the alias's snapshot",
 			entry.ToolName, fn.Spec.Tool.Alias)
 	}
-	controller.SetConditions(ctx, r.logger, r.client, fn, metav1.Condition{
+	return ctrl.Result{}, controller.UpdateConditions(ctx, r.client, fn, metav1.Condition{
 		Type:    fv1.FunctionConditionToolExposed,
 		Status:  metav1.ConditionTrue,
 		Reason:  reason,
 		Message: message,
 	})
-	return ctrl.Result{}, nil
 }
 
 // resolveEntry builds the ToolEntry to advertise for fn (which must carry a
@@ -205,6 +213,9 @@ func (r *FunctionToolReconciler) resolveEntry(ctx context.Context, fn *fv1.Funct
 		return ToolEntry{}, err
 	}
 
+	if alias.Spec.FunctionName != fn.Name {
+		return ToolEntry{}, fmt.Errorf("%w: alias %q belongs to a different function", errAliasToolUnavailable, alias.Name)
+	}
 	target := alias.EffectiveTarget()
 	if target == "" {
 		return ToolEntry{}, errAliasUnresolved
@@ -221,21 +232,61 @@ func (r *FunctionToolReconciler) resolveEntry(ctx context.Context, fn *fv1.Funct
 		return ToolEntry{}, err
 	}
 
+	if !versioning.OwnedBy(v, fn) {
+		return ToolEntry{}, fmt.Errorf("%w: version %q belongs to a different function", errAliasToolUnavailable, v.Name)
+	}
+	if v.Spec.Snapshot.Tool == nil {
+		return ToolEntry{}, fmt.Errorf("%w: version %q has no tool configuration", errAliasToolUnavailable, v.Name)
+	}
 	entry := toolEntryFromFunction(versioning.VersionedFunction(fn, v))
 	entry.Alias = tc.Alias
 	return entry, nil
 }
 
+// Run on the Function worker so an earlier read cannot publish after
+// cleanup. Discard inactive contenders before releasing any names.
+func (r *FunctionToolReconciler) withdrawInactive() {
+	for nn := range r.waiting {
+		if !r.isTenant(nn.Namespace) {
+			delete(r.waiting, nn)
+		}
+	}
+	for _, nn := range r.reg.registeredFunctions() {
+		if !r.isTenant(nn.Namespace) {
+			r.removeTool(nn)
+		}
+	}
+}
+
+func (r *FunctionToolReconciler) waitForName(nn types.NamespacedName, name string) {
+	if r.waiting == nil {
+		r.waiting = make(map[types.NamespacedName]string)
+	}
+	r.waiting[nn] = name
+}
+
+// Re-read all contenders when a name becomes available. The registry's
+// ordering rule still selects the same owner regardless of queue order.
+func (r *FunctionToolReconciler) releaseName(name string) {
+	r.server.ApplyToolDelta(nil, []string{name})
+	for nn, want := range r.waiting {
+		if want == name {
+			r.enqueue(ctrl.Request{NamespacedName: nn})
+			delete(r.waiting, nn)
+		}
+	}
+}
+
 // removeTool drops a function's tool from the registry and the server if present.
 func (r *FunctionToolReconciler) removeTool(nn types.NamespacedName) {
 	if oldName, existed := r.reg.RemoveByFunction(nn); existed {
-		r.server.ApplyToolDelta(nil, []string{oldName})
+		r.releaseName(oldName)
 	}
 }
 
 // setConflict marks a function not-exposed because its tool name is taken.
-func (r *FunctionToolReconciler) setConflict(ctx context.Context, fn *fv1.Function, toolName string) {
-	controller.SetConditions(ctx, r.logger, r.client, fn, metav1.Condition{
+func (r *FunctionToolReconciler) setConflict(ctx context.Context, fn *fv1.Function, toolName string) error {
+	return controller.UpdateConditions(ctx, r.client, fn, metav1.Condition{
 		Type:    fv1.FunctionConditionToolExposed,
 		Status:  metav1.ConditionFalse,
 		Reason:  fv1.FunctionReasonToolNameConflict,
@@ -243,14 +294,15 @@ func (r *FunctionToolReconciler) setConflict(ctx context.Context, fn *fv1.Functi
 	})
 }
 
-// markEvicted best-effort marks the function that just lost a contested tool
-// name not-exposed. It re-fetches the object (it may have changed or been
-// deleted); failures are non-gating since the loser's own reconcile reaches the
-// same conclusion.
-func (r *FunctionToolReconciler) markEvicted(ctx context.Context, nn types.NamespacedName, toolName string) {
+// markEvicted records the loss immediately when the previous owner still
+// exposes a tool. A failed write must be retried on the loser's key.
+func (r *FunctionToolReconciler) markEvicted(ctx context.Context, nn types.NamespacedName, toolName string) error {
 	fn := &fv1.Function{}
 	if err := r.client.Get(ctx, nn, fn); err != nil {
-		return
+		return client.IgnoreNotFound(err)
 	}
-	r.setConflict(ctx, fn, toolName)
+	if fn.Spec.Tool == nil {
+		return nil
+	}
+	return r.setConflict(ctx, fn, toolName)
 }

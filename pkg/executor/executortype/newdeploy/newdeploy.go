@@ -6,16 +6,14 @@ package newdeploy
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
-	k8s_err "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -26,7 +24,7 @@ import (
 )
 
 func (deploy *NewDeploy) createOrGetDeployment(ctx context.Context, fn *fv1.Function, env *fv1.Environment,
-	deployName string, deployLabels map[string]string, deployAnnotations map[string]string, deployNamespace string) (*appsv1.Deployment, error) {
+	deployName string, deployLabels map[string]string, deployAnnotations map[string]string, deployNamespace string) (*appsv1.Deployment, types.UID, error) {
 
 	specializationTimeout := fn.Spec.InvokeStrategy.ExecutionStrategy.SpecializationTimeout
 	minScale := int32(fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale)
@@ -40,92 +38,15 @@ func (deploy *NewDeploy) createOrGetDeployment(ctx context.Context, fn *fv1.Func
 
 	deployment, err := deploy.getDeploymentSpec(ctx, fn, env, &minScale, deployName, deployNamespace, deployLabels, deployAnnotations)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	existingDepl, err := deploy.kubernetesClient.AppsV1().Deployments(deployNamespace).Get(ctx, deployName, metav1.GetOptions{})
-	if err == nil {
-		// Try to adopt orphan deployment created by the old executor.
-		if existingDepl.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != deploy.instanceID {
-			existingDepl.Annotations = deployment.Annotations
-			existingDepl.Labels = deployment.Labels
-			existingDepl.OwnerReferences = deployment.OwnerReferences
-			existingDepl.Spec.Template.Spec.Containers = deployment.Spec.Template.Spec.Containers
-			existingDepl.Spec.Template.Spec.ServiceAccountName = deployment.Spec.Template.Spec.ServiceAccountName
-			existingDepl.Spec.Template.Spec.TerminationGracePeriodSeconds = deployment.Spec.Template.Spec.TerminationGracePeriodSeconds
-
-			// Update with the latest deployment spec. Kubernetes will trigger
-			// rolling update if spec is different from the one in the cluster.
-			existingDepl, err = deploy.kubernetesClient.AppsV1().Deployments(deployNamespace).Update(ctx, existingDepl, metav1.UpdateOptions{})
-			if err != nil {
-				deploy.logger.Error(err, "error adopting deploy", "deploy", deployName, "ns", deployNamespace)
-				return nil, err
-			}
-			// In this case, we just return without waiting for it for fast bootstraping.
-			return existingDepl, nil
-		}
-
-		// existingDepl was read before any scale request: its spec can predate the
-		// scale-up and its status can still count the pod the idle reaper is
-		// tearing down. Gate the wait on the same predicate the cache path uses,
-		// so a stale status waits here instead of being re-cached and re-invalidated.
-		if *existingDepl.Spec.Replicas < minScale {
-			err = util.ScaleDeployment(ctx, deploy.kubernetesClient, deploy.logger, existingDepl.Namespace, existingDepl.Name, minScale)
-			if err != nil {
-				deploy.logger.Error(err, "error scaling up function deployment", "function", fn.Name)
-				return nil, err
-			}
-		}
-		if !util.DeploymentAvailable(existingDepl, minScale) {
-			existingDepl, err = util.WaitForDeployment(ctx, deploy.kubernetesClient, deploy.logger, existingDepl, minScale, specializationTimeout)
-			if err != nil {
-				// Only a timeout — the wait's own window or the caller's deadline —
-				// marks the error non-destructive: the deployment predates this
-				// request and may still be serving (a paused rollout or a stalled
-				// deployment controller holds the status behind the spec past the
-				// whole window). Polling and API failures keep their original
-				// classification and still trigger cleanup.
-				if errors.Is(err, util.ErrDeploymentNotAvailable) || errors.Is(err, context.DeadlineExceeded) {
-					err = fmt.Errorf("%w: %w", util.ErrDeploymentWaitTimeout, err)
-				}
-			}
-		}
-
-		return existingDepl, err
-	} else if k8s_err.IsNotFound(err) {
-
-		depl, err := deploy.kubernetesClient.AppsV1().Deployments(deployNamespace).Create(ctx, deployment, metav1.CreateOptions{})
-		if err != nil {
-			if k8s_err.IsAlreadyExists(err) {
-				depl, err = deploy.kubernetesClient.AppsV1().Deployments(deployNamespace).Get(ctx, deployName, metav1.GetOptions{})
-			}
-			if err != nil {
-				deploy.logger.Error(err, "error while creating function deployment", "function", fn.Name,
-					"deployment_name", deployName,
-					"deployment_namespace", deployNamespace)
-				return nil, err
-			}
-		}
-		if minScale > 0 {
-			depl, err = util.WaitForDeployment(ctx, deploy.kubernetesClient, deploy.logger, depl, minScale, specializationTimeout)
-		}
-		return depl, err
-	}
-	return nil, err
+	return util.CreateOrGetDeployment(ctx, deploy.kubernetesClient, deploy.logger, deploy.instanceID, deployNamespace, deployment, specializationTimeout)
 }
 
 func (deploy *NewDeploy) updateDeployment(ctx context.Context, deployment *appsv1.Deployment, ns string) error {
 	_, err := deploy.kubernetesClient.AppsV1().Deployments(ns).Update(ctx, deployment, metav1.UpdateOptions{})
 	return err
-}
-
-func (deploy *NewDeploy) deleteDeployment(ctx context.Context, ns string, name string) error {
-	// DeletePropagationBackground deletes the object immediately and dependent are deleted later
-	// DeletePropagationForeground not advisable; it marks for deletion and API can still serve those objects
-	deletePropagation := metav1.DeletePropagationBackground
-	return deploy.kubernetesClient.AppsV1().Deployments(ns).Delete(ctx, name, metav1.DeleteOptions{
-		PropagationPolicy: &deletePropagation,
-	})
 }
 
 func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function, env *fv1.Environment, targetReplicas *int32,
@@ -142,7 +63,7 @@ func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function
 	// became a pointer — means no drain window.
 	gracePeriodSeconds := env.Spec.EffectiveTerminationGracePeriod()
 
-	podAnnotations := env.Annotations
+	podAnnotations := maps.Clone(env.Annotations)
 	if podAnnotations == nil {
 		podAnnotations = make(map[string]string)
 	}
@@ -154,7 +75,7 @@ func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function
 		podAnnotations["sidecar.istio.io/inject"] = "false"
 	}
 
-	podLabels := env.Labels
+	podLabels := maps.Clone(env.Labels)
 	if podLabels == nil {
 		podLabels = make(map[string]string)
 	}
@@ -174,15 +95,18 @@ func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function
 	maxUnavailable := intstr.FromString("20%")
 	maxSurge := intstr.FromString("20%")
 
-	// Newdeploy updates the environment variable "LastUpdateTimestamp" of deployment
-	// whenever a configmap/secret gets an update, but it also leaves multiple ReplicaSets for
-	// rollback purpose. Since fission always update a deployment instead of performing a
-	// rollback, set RevisionHistoryLimit to 0 to disable this feature.
+	// Fission updates the pod template directly and does not use
+	// Deployment rollback, so old ReplicaSets can be removed.
 	revisionHistoryLimit := int32(0)
 
-	rvCount, err := util.ReferencedResourcesRVSum(ctx, deploy.kubernetesClient, fn.Namespace, fn.Spec)
+	rvCount, digest, err := util.DeploymentConfigRevision(ctx, deploy.kubernetesClient, fn.Namespace, fn.Spec)
 	if err != nil {
 		return nil, err
+	}
+
+	delete(podAnnotations, util.ConfigRevisionAnnotation)
+	if digest != "" {
+		podAnnotations[util.ConfigRevisionAnnotation] = digest
 	}
 
 	// Platform-owned env for the user container. Kept as one slice because
@@ -396,41 +320,28 @@ func (deploy *NewDeploy) mainContainerName(env *fv1.Environment) (string, error)
 	return mainContainerName, nil
 }
 
-// getResources overrides only the resources which are overridden at function level otherwise
-// default to resources specified at environment level
+// getResources applies nonzero CPU and memory overrides to a private copy.
+// An image update builds several deployments from the same environment.
 func (deploy *NewDeploy) getResources(env *fv1.Environment, fn *fv1.Function) apiv1.ResourceRequirements {
-	resources := env.Spec.Resources
+	resources := env.Spec.Resources.DeepCopy()
 	if resources.Requests == nil {
-		resources.Requests = make(map[apiv1.ResourceName]resource.Quantity)
+		resources.Requests = apiv1.ResourceList{}
 	}
 	if resources.Limits == nil {
-		resources.Limits = make(map[apiv1.ResourceName]resource.Quantity)
+		resources.Limits = apiv1.ResourceList{}
 	}
-	// Only override the once specified at function, rest default to values from env.
-	val, ok := fn.Spec.Resources.Requests[apiv1.ResourceCPU]
-	if ok && !val.IsZero() {
-		resources.Requests[apiv1.ResourceCPU] = fn.Spec.Resources.Requests[apiv1.ResourceCPU]
+	for _, key := range []apiv1.ResourceName{apiv1.ResourceCPU, apiv1.ResourceMemory} {
+		if q := fn.Spec.Resources.Requests[key]; !q.IsZero() {
+			resources.Requests[key] = q.DeepCopy()
+		}
+		if q := fn.Spec.Resources.Limits[key]; !q.IsZero() {
+			resources.Limits[key] = q.DeepCopy()
+		}
 	}
-
-	val, ok = fn.Spec.Resources.Requests[apiv1.ResourceMemory]
-	if ok && !val.IsZero() {
-		resources.Requests[apiv1.ResourceMemory] = fn.Spec.Resources.Requests[apiv1.ResourceMemory]
-	}
-
-	val, ok = fn.Spec.Resources.Limits[apiv1.ResourceCPU]
-	if ok && !val.IsZero() {
-		resources.Limits[apiv1.ResourceCPU] = fn.Spec.Resources.Limits[apiv1.ResourceCPU]
-	}
-
-	val, ok = fn.Spec.Resources.Limits[apiv1.ResourceMemory]
-	if ok && !val.IsZero() {
-		resources.Limits[apiv1.ResourceMemory] = fn.Spec.Resources.Limits[apiv1.ResourceMemory]
-	}
-
-	return resources
+	return *resources
 }
 
-func (deploy *NewDeploy) createOrGetSvc(ctx context.Context, fn *fv1.Function, deployLabels map[string]string, deployAnnotations map[string]string, svcName string, svcNamespace string) (*apiv1.Service, error) {
+func (deploy *NewDeploy) createOrGetSvc(ctx context.Context, fn *fv1.Function, deployLabels map[string]string, deployAnnotations map[string]string, svcName string, svcNamespace string) (*apiv1.Service, types.UID, error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, deploy.logger)
 	var ownerReferences []metav1.OwnerReference
 	if deploy.enableOwnerReferences {
@@ -469,42 +380,11 @@ func (deploy *NewDeploy) createOrGetSvc(ctx context.Context, fn *fv1.Function, d
 
 	svc, created, err := util.CreateOrAdoptService(ctx, deploy.kubernetesClient, logger, deploy.instanceID, svcNamespace, service)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if created {
 		otelUtils.SpanTrackEvent(ctx, "createdService", otelUtils.GetAttributesForSvc(svc)...)
+		return svc, svc.UID, nil
 	}
-	return svc, nil
-}
-
-func (deploy *NewDeploy) deleteSvc(ctx context.Context, ns string, name string) error {
-	return deploy.kubernetesClient.CoreV1().Services(ns).Delete(ctx, name, metav1.DeleteOptions{})
-}
-
-// cleanupNewdeploy cleans all kubernetes objects related to function
-func (deploy *NewDeploy) cleanupNewdeploy(ctx context.Context, ns string, name string) error {
-	var result error
-
-	err := deploy.deleteSvc(ctx, ns, name)
-	if err != nil && !k8s_err.IsNotFound(err) {
-		deploy.logger.Error(err, "error deleting service for newdeploy function", "function_name", name,
-			"function_namespace", ns)
-		result = errors.Join(result, err)
-	}
-
-	err = deploy.hpaops.DeleteHpa(ctx, ns, name)
-	if err != nil && !k8s_err.IsNotFound(err) {
-		deploy.logger.Error(err, "error deleting HPA for newdeploy function", "function_name", name,
-			"function_namespace", ns)
-		result = errors.Join(result, err)
-	}
-
-	err = deploy.deleteDeployment(ctx, ns, name)
-	if err != nil && !k8s_err.IsNotFound(err) {
-		deploy.logger.Error(err, "error deleting deployment for newdeploy function", "function_name", name,
-			"function_namespace", ns)
-		result = errors.Join(result, err)
-	}
-
-	return result
+	return svc, "", nil
 }

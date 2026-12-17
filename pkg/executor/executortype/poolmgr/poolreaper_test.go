@@ -20,7 +20,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/util/workqueue"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -69,7 +68,7 @@ func addTestPool(t *testing.T, gpm *GenericPoolManager, envName, imageHash strin
 		fnNamespace:      metav1.NamespaceDefault,
 		deployment:       &appsv1.Deployment{Name: deployName, Namespace: metav1.NamespaceDefault},
 		kubernetesClient: gpm.kubernetesClient,
-		readyPodQueue:    workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "test"}),
+		readyPodQueue:    newReadyPodQueue("test"),
 		ociImageHash:     imageHash,
 		podReadyTimeout:  time.Minute,
 	}
@@ -86,10 +85,30 @@ func poolPod(name, imageHash, managed string, phase corev1.PodPhase) *corev1.Pod
 		Namespace: metav1.NamespaceDefault,
 		Labels: map[string]string{
 			fv1.POOL_OCI_IMAGE_HASH: imageHash,
+			fv1.ENVIRONMENT_UID:     "env-uid-env",
+			fv1.EXECUTOR_TYPE:       string(fv1.ExecutorTypePoolmgr),
 			"managed":               managed,
 		},
 		Status: corev1.PodStatus{Phase: phase},
 	}
+}
+
+func TestReapSharedImage(t *testing.T) {
+	t.Parallel()
+	hash := ociPoolHash(&ociPoolSpec{archive: &fv1.OCIArchive{Image: "reg.example/pkg:v1"}})
+	pod := poolPod("specialized", hash, "false", corev1.PodRunning)
+	gpm := newReaperGpm(t, pod)
+	busy := addTestPool(t, gpm, "env", hash, time.Hour)
+	idle := addTestPool(t, gpm, "other", hash, time.Hour)
+	gpm.handleReapIdlePools(&request{ctx: t.Context()})
+
+	require.Contains(t, gpm.pools, busy)
+	_, present := gpm.pools[idle]
+	assert.False(t, present, "a different environment uses the same image")
+	deployments, err := gpm.kubernetesClient.AppsV1().Deployments(pod.Namespace).List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, deployments.Items, 1)
+	assert.Equal(t, gpm.pools[busy].deployment.Name, deployments.Items[0].Name)
 }
 
 // TestReapIdlePoolsDecisionTable pins the reap-eligibility contract.

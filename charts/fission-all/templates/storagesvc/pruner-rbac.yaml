@@ -1,0 +1,24 @@
+{{- if and .Values.storagesvc.archivePruner.enabled (include "fission.tenancyControllerEnabled" .) }}
+# An archive can be referenced by a Package in a tenant added after startup.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-storagesvc-pruner
+rules:
+  - apiGroups: ["fission.io"]
+    resources: ["packages"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-storagesvc-pruner
+subjects:
+  - kind: ServiceAccount
+    name: fission-storagesvc
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Name }}-storagesvc-pruner
+{{- end }}

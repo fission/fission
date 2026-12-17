@@ -49,19 +49,12 @@ type fakeGPM struct {
 	err        error
 	refs       []corev1.ObjectReference
 
-	// untaps / markFailures count the two PoolCache accounting callbacks the
-	// provisioner owes after a GetFuncSvc. GetFuncSvc books a reservation on
-	// the caller's behalf (SetSvcValue bumps activeRequests and settles
-	// svcWaiting); the router normally settles up over the UnTap RPC, but the
-	// provisioner calls GetFuncSvc in-process and must settle up itself.
-	// Skipping either one corrupts the executor's concurrency accounting —
-	// see the "two disjoint modes" note in CLAUDE.md.
+	// Eager specialization owns an active request on success but never
+	// reserves a pending slot. Count both callbacks to detect over-release.
 	untaps       atomic.Int64
 	markFailures atomic.Int64
-	// lastUntapAddr records the svcHost the last UnTapService was called with,
-	// so a test can prove the release is keyed on the FuncSvc the call
-	// returned rather than on some other address.
-	lastUntapAddr atomic.Value
+	// Retain the exact service to check the pod UID as well as its address.
+	lastRelease atomic.Pointer[fscache.FuncSvc]
 }
 
 func (f *fakeGPM) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
@@ -87,9 +80,9 @@ func (f *fakeGPM) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.Fu
 	return f.svc, f.err
 }
 
-func (f *fakeGPM) UnTapService(ctx context.Context, fnMeta *metav1.ObjectMeta, svcHost string) {
+func (f *fakeGPM) ReleaseLocalRequest(svc *fscache.FuncSvc) {
 	f.untaps.Add(1)
-	f.lastUntapAddr.Store(svcHost)
+	f.lastRelease.Store(svc)
 }
 
 func (f *fakeGPM) MarkSpecializationFailure(ctx context.Context, fnMeta *metav1.ObjectMeta) {
@@ -98,7 +91,7 @@ func (f *fakeGPM) MarkSpecializationFailure(ctx context.Context, fnMeta *metav1.
 
 // podRef builds an ObjectReference for a pod in the given namespace.
 func podRef(name, ns string) corev1.ObjectReference {
-	return corev1.ObjectReference{Kind: "Pod", Name: name, Namespace: ns}
+	return corev1.ObjectReference{Kind: "Pod", Name: name, Namespace: ns, UID: types.UID("pod-" + name)}
 }
 
 // newTestProvisionerWithGPM wires a Provisioner with a fake gpm, a fake
@@ -195,7 +188,7 @@ func readyPod(name, fnUID string) *corev1.Pod {
 // tests exercising the provisioner's generation filter.
 func readyPodGen(name, fnUID, generation string) *corev1.Pod {
 	return &corev1.Pod{
-		Name:      name,
+		Name: name, UID: types.UID("pod-" + name),
 		Namespace: "default",
 		Labels: map[string]string{
 			fv1.FUNCTION_UID:        fnUID,
@@ -478,7 +471,7 @@ func TestProvisioner_generationTransition(t *testing.T) {
 
 	t.Run("clearProvisionedLabels still finds and clears gen-1 pods", func(t *testing.T) {
 		p := newTestProvisionerWithPods(t, genOnePods...)
-		p.clearProvisionedLabels(t.Context(), fnGen2, -1)
+		assert.NoError(t, p.clearProvisionedLabels(t.Context(), fnGen2, -1))
 		for _, name := range []string{"gen1-a", "gen1-b"} {
 			got := getPod(t, p, name)
 			assert.NotContains(t, got.Labels, fv1.PROVISIONED_LABEL, "%s cleared despite generation mismatch", name)
@@ -491,7 +484,7 @@ func TestProvisioner_generationTransition(t *testing.T) {
 			WithObjects(toClientObjects(genOnePods...)...).WithObjects(fnGen2).Build()
 		p.fissionClient = fClient.NewSimpleClientset(fnGen2) //nolint:staticcheck
 
-		p.disableProvisioning(t.Context(), fnGen2)
+		assert.NoError(t, p.disableProvisioning(t.Context(), fnGen2))
 
 		for _, name := range []string{"gen1-a", "gen1-b"} {
 			got := getPod(t, p, name)
@@ -567,7 +560,7 @@ func TestProvisioner_clearExcessProvisionedLabels(t *testing.T) {
 
 	t.Run("clears oldest excess pods, keeps newest", func(t *testing.T) {
 		p := newTestProvisionerWithPods(t, pods...)
-		p.clearProvisionedLabels(t.Context(), fn, 2)
+		assert.NoError(t, p.clearProvisionedLabels(t.Context(), fn, 2))
 
 		oldest := getPod(t, p, "oldest")
 		middle := getPod(t, p, "middle")
@@ -579,7 +572,7 @@ func TestProvisioner_clearExcessProvisionedLabels(t *testing.T) {
 
 	t.Run("excess > pod count all pods are cleared", func(t *testing.T) {
 		p := newTestProvisionerWithPods(t, pods...)
-		p.clearProvisionedLabels(t.Context(), fn, 10)
+		assert.NoError(t, p.clearProvisionedLabels(t.Context(), fn, 10))
 		for _, name := range []string{"oldest", "middle", "newest"} {
 			got := getPod(t, p, name)
 			assert.NotContains(t, got.Labels, fv1.PROVISIONED_LABEL, "%s cleared", name)
@@ -588,7 +581,7 @@ func TestProvisioner_clearExcessProvisionedLabels(t *testing.T) {
 
 	t.Run("excess=0 clears none", func(t *testing.T) {
 		p := newTestProvisionerWithPods(t, pods...)
-		p.clearProvisionedLabels(t.Context(), fn, 0)
+		assert.NoError(t, p.clearProvisionedLabels(t.Context(), fn, 0))
 		for _, name := range []string{"oldest", "middle", "newest"} {
 			got := getPod(t, p, name)
 			assert.Contains(t, got.Labels, fv1.PROVISIONED_LABEL, "%s kept", name)
@@ -608,7 +601,7 @@ func TestProvisioner_clearAllProvisionedLabels(t *testing.T) {
 		readyPod("b", uid),
 	}
 	p := newTestProvisionerWithPods(t, pods...)
-	p.clearProvisionedLabels(t.Context(), fn, -1)
+	assert.NoError(t, p.clearProvisionedLabels(t.Context(), fn, -1))
 
 	for _, name := range []string{"a", "b"} {
 		got := getPod(t, p, name)
@@ -625,26 +618,24 @@ func TestProvisioner_tryAcquire_release(t *testing.T) {
 	p.config.MaxInflightPerFunction = 3
 	const uid = types.UID("u1")
 
-	t.Run("admits up to max then rejects", func(t *testing.T) {
-		assert.True(t, p.tryAcquire(uid), "1st")
-		assert.True(t, p.tryAcquire(uid), "2nd")
-		assert.True(t, p.tryAcquire(uid), "3rd")
-		assert.False(t, p.tryAcquire(uid), "4th over cap")
-	})
-
-	t.Run("release frees a slot", func(t *testing.T) {
-		p.release(uid)
-		assert.True(t, p.tryAcquire(uid), "slot freed after release")
-	})
-
-	t.Run("different UID is independent", func(t *testing.T) {
-		const uid2 = types.UID("u2")
-		assert.True(t, p.tryAcquire(uid2), "different fn not blocked by u1")
-	})
-
-	t.Run("release of unknown UID is a no-op", func(t *testing.T) {
-		p.release(types.UID("never-acquired")) // must not panic
-	})
+	first := p.tryAcquire(uid)
+	require.NotNil(t, first)
+	require.NotNil(t, p.tryAcquire(uid))
+	require.NotNil(t, p.tryAcquire(uid))
+	require.Nil(t, p.tryAcquire(uid), "4th over cap")
+	require.NotNil(t, p.tryAcquire("other"), "different UID is independent")
+	first.release()
+	require.NotNil(t, p.tryAcquire(uid), "slot freed after release")
+	// A worker finishing after deletion still owns its original counter.
+	p.forget(uid)
+	first = p.tryAcquire(uid)
+	require.NotNil(t, first)
+	p.forget(uid)
+	next := p.tryAcquire(uid)
+	require.NotNil(t, next)
+	first.release()
+	assert.Equal(t, int32(1), next.state.running.Load())
+	next.release()
 }
 
 // ---------------------------------------------------------------------------
@@ -669,9 +660,9 @@ func TestProvisioner_tryAcquire_concurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range iters {
-				if p.tryAcquire(uid) {
+				if ticket := p.tryAcquire(uid); ticket != nil {
 					// simulate work, then release
-					p.release(uid)
+					ticket.release()
 				}
 			}
 		}()
@@ -681,7 +672,7 @@ func TestProvisioner_tryAcquire_concurrent(t *testing.T) {
 	// After all goroutines finish, the counter must be back to zero.
 	v, ok := p.inflight.Load(uid)
 	require.True(t, ok, "uid entry should exist")
-	count := v.(*atomic.Int32)
+	count := &v.(*warmupState).running
 	assert.Equal(t, int32(0), count.Load(), "inflight must drain to zero")
 }
 
@@ -705,7 +696,7 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 		}}
 		p := newTestProvisionerWithGPM(t, gpm, fn, pod)
 
-		err := p.eagerSpecialize(t.Context(), fn)
+		err := p.eagerSpecialize(t.Context(), fn, p.tryAcquire(fn.UID))
 		require.NoError(t, err)
 
 		got := getPod(t, p, "warm-pod")
@@ -722,10 +713,8 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 		// reaped once its provisioned label is cleared, and with the default
 		// requestsPerPod=1 it is never handed to real traffic either.
 		assert.Equal(t, int64(1), gpm.untaps.Load(), "must release the booked slot exactly once")
-		assert.Equal(t, "10.0.0.1:8888", gpm.lastUntapAddr.Load(),
-			"release must use the address of the FuncSvc that booked the slot")
-		// A successful specialization already settled svcWaiting inside
-		// SetSvcValue; marking a failure here too would double-decrement.
+		assert.Same(t, gpm.svc, gpm.lastRelease.Load(), "release must retain the original pod identity")
+		// The provisioner never owned a pending specialization.
 		assert.Zero(t, gpm.markFailures.Load(), "success path must not mark a specialization failure")
 	})
 
@@ -735,7 +724,7 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 		gpm := &fakeGPM{err: errors.New("pool exhausted")}
 		p := newTestProvisionerWithGPM(t, gpm, fn, pod)
 
-		err := p.eagerSpecialize(t.Context(), fn)
+		err := p.eagerSpecialize(t.Context(), fn, p.tryAcquire(fn.UID))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "pool exhausted")
 
@@ -765,7 +754,7 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 		}}
 		p := newTestProvisionerWithGPM(t, gpm, fn) // no pods seeded
 
-		err := p.eagerSpecialize(t.Context(), fn)
+		err := p.eagerSpecialize(t.Context(), fn, p.tryAcquire(fn.UID))
 		// eagerSpecialize returns nil even on patch failure (the error is
 		// only logged) — the pod is specialized and serving.
 		assert.NoError(t, err)
@@ -774,10 +763,7 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 		// pod IS specialized and serving, it just is not reaper-exempt. So the
 		// booked slot still has to be released...
 		assert.Equal(t, int64(1), gpm.untaps.Load(), "slot must be released even when the label patch fails")
-		// ...but svcWaiting was already settled by SetSvcValue when GetFuncSvc
-		// succeeded. Marking a failure here decrements it a second time, which
-		// under-counts concurrencyUsed and under-enforces the concurrency cap.
-		// MarkSpecializationFailure belongs on the GetFuncSvc error path only.
+		// A label patch failure cannot release another caller's reservation.
 		assert.Zero(t, gpm.markFailures.Load(),
 			"a failed label patch is not a failed specialization")
 	})
@@ -791,7 +777,7 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 		}}
 		p := newTestProvisionerWithGPM(t, gpm, fn)
 
-		err := p.eagerSpecialize(t.Context(), fn)
+		err := p.eagerSpecialize(t.Context(), fn, p.tryAcquire(fn.UID))
 		assert.NoError(t, err, "non-pod refs are skipped, no error")
 	})
 }
@@ -801,43 +787,38 @@ func TestProvisioner_eagerSpecialize(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestProvisioner_fireEagerSpecializations_pacing(t *testing.T) {
-	const uid = "u1"
-	fn := provisionedFnWithUID("fn", uid, 10)
+	synctest.Test(t, func(t *testing.T) {
+		const uid = "u1"
+		fn := provisionedFnWithUID("fn", uid, 10)
 
-	// fakeGPM blocks every call until we close the channel. This lets us
-	// observe peak concurrency while delta goroutines are launched.
-	block := make(chan struct{})
-	gpm := &fakeGPM{
-		block: block,
-		svc: &fscache.FuncSvc{
-			KubernetesObjects: []corev1.ObjectReference{podRef("p", "default")},
-		},
-	}
+		// fakeGPM blocks every call until we close the channel. This lets us
+		// observe peak concurrency while delta goroutines are launched.
+		block := make(chan struct{})
+		gpm := &fakeGPM{
+			block: block,
+			svc: &fscache.FuncSvc{
+				KubernetesObjects: []corev1.ObjectReference{podRef("p", "default")},
+			},
+		}
 
-	p := newTestProvisionerWithGPM(t, gpm, fn)
-	p.config.MaxInflightPerFunction = 2
+		p := newTestProvisionerWithGPM(t, gpm, fn)
+		p.config.MaxInflightPerFunction = 2
 
-	// delta=5 but MaxInflight=2: only 2 calls should be in-flight at once.
-	p.fireEagerSpecializations(t.Context(), fn, 5)
+		// delta=5 but MaxInflight=2: only 2 calls should be in-flight at once.
+		p.fireEagerSpecializations(t.Context(), fn, 5)
 
-	// Wait long enough for the 2 admitted goroutines to enter GetFuncSvc.
-	// tryAcquire is synchronous in fireEagerSpecializations' loop, so the
-	// 3rd acquire fails immediately and the loop breaks — only 2 calls
-	// reach GetFuncSvc.
-	require.Eventually(t, func() bool {
-		return gpm.calls.Load() == 2
-	}, 2*time.Second, 10*time.Millisecond, "exactly MaxInflight calls admitted")
-	assert.Equal(t, int64(2), gpm.peakConc.Load(),
-		"peak concurrency must not exceed MaxInflightPerFunction")
+		// The fake increments calls before it records peak concurrency.
+		// Wait until all admitted workers are blocked inside GetFuncSvc.
+		synctest.Wait()
+		assert.Equal(t, int64(2), gpm.calls.Load())
+		assert.Equal(t, int64(2), gpm.concurrent.Load())
+		assert.Equal(t, int64(2), gpm.peakConc.Load())
 
-	// Release the blocked calls; the remaining 3 are NOT queued (the loop
-	// broke on the 3rd rejected tryAcquire). Verify no further calls.
-	close(block)
-	require.Eventually(t, func() bool {
-		return gpm.concurrent.Load() == 0
-	}, 2*time.Second, 10*time.Millisecond, "all admitted calls drain")
-	assert.Equal(t, int64(2), gpm.calls.Load(),
-		"rejected acquires must not retry — only MaxInflight calls total")
+		close(block)
+		synctest.Wait()
+		assert.Zero(t, gpm.concurrent.Load())
+		assert.Equal(t, int64(2), gpm.calls.Load(), "rejected acquires must not retry")
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -976,9 +957,9 @@ func TestProvisioner_disableProvisioning(t *testing.T) {
 		WithObjects(toClientObjects(pods...)...).WithObjects(fn).Build()
 	p.fissionClient = fClient.NewSimpleClientset(fn) //nolint:staticcheck
 	// Pre-seed inflight counter to verify it's deleted.
-	_, _ = p.inflight.LoadOrStore(types.UID(uid), new(atomic.Int32))
+	_, _ = p.inflight.LoadOrStore(types.UID(uid), new(warmupState))
 
-	p.disableProvisioning(t.Context(), fn)
+	assert.NoError(t, p.disableProvisioning(t.Context(), fn))
 
 	// Labels cleared on all pods.
 	for _, name := range []string{"a", "b"} {
@@ -1154,7 +1135,7 @@ func TestProvisioner_lockForget_race(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range iterations {
-			p.disableProvisioning(t.Context(), fn)
+			assert.NoError(t, p.disableProvisioning(t.Context(), fn))
 		}
 	}()
 	go func() {
@@ -1387,7 +1368,7 @@ func TestProvisionerScheduleStopProvisionerDeleteFunction(t *testing.T) {
 		err = p.fissionClient.CoreV1().Functions(fn.Namespace).Delete(t.Context(), fn.Name, metav1.DeleteOptions{})
 		require.NoError(t, err)
 		p.forget(fn.UID)
-		p.clearProvisionedLabels(t.Context(), fn, -1)
+		assert.NoError(t, p.clearProvisionedLabels(t.Context(), fn, -1))
 		synctest.Wait()
 
 		_, ok := p.timers.Load(fn.UID)
@@ -1434,8 +1415,10 @@ func TestProvisionerScheduleStopProvisionerDeleteFunctionWhileArming(t *testing.
 			}
 			return false, nil, nil
 		})
+		p.armTransition(fn)
+		synctest.Sleep(9 * time.Hour)
 		synctest.Wait()
-		time.Sleep(9 * time.Hour)
+		assert.True(t, react.Load(), "timer must enter the read before deletion")
 		gvr := schema.GroupVersionResource{
 			Group:    "fission.io",
 			Version:  "v1",
@@ -1443,7 +1426,7 @@ func TestProvisionerScheduleStopProvisionerDeleteFunctionWhileArming(t *testing.
 		}
 		require.NoError(t, fakeClient.Tracker().Delete(gvr, fn.Namespace, fn.Name, metav1.DeleteOptions{}))
 		p.forget(fn.UID)
-		p.clearProvisionedLabels(t.Context(), fn, -1)
+		assert.NoError(t, p.clearProvisionedLabels(t.Context(), fn, -1))
 		close(block)
 		synctest.Wait()
 		_, ok := p.timers.Load(fn.UID)
@@ -1468,7 +1451,8 @@ func TestProvisionerScheduleStopProvisionerDeleteFunctionWhileArming(t *testing.
 // fires each pod's eagerSpecialize/GetFuncSvc call from its own background
 // goroutine, so a count there conflates "how many pods this one reconcile is
 // warming" with "how many reconciles are running" — it would climb even with
-// the lock working perfectly. Instead this test intercepts crClient's List
+// the lock working perfectly. Phase 1 intercepts the live pod list on disable.
+// Phase 2 intercepts crClient's List
 // (via crfake's WithInterceptorFuncs): countProvisionedPods calls List
 // exactly once per reconcileFunctionLocked call, synchronously, right after
 // the lock is taken and before any pod work starts. So listCalls climbing
@@ -1586,15 +1570,23 @@ func TestProvisionerScheduleTickerTimer(t *testing.T) {
 		// before the target-0 check, so this call also arms a real 9h
 		// timer as a side effect — forget() below stops it before phase 2,
 		// so it can't fire independently and corrupt phase 2's count.
-		listCalls1, listBlock1, crClient1 := newProbe()
-		p1 := newTestProvisioner(crClient1)
+		var listCalls1 atomic.Int64
+		listBlock1 := make(chan struct{})
+		p1 := newTestProvisioner(crfake.NewClientBuilder().WithScheme(scheme()).WithObjects(fn).Build())
+		kube := k8sfake.NewClientset()
+		kube.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			listCalls1.Add(1)
+			<-listBlock1
+			return false, nil, nil
+		})
+		p1.kubernetesClient = kube
 
 		go p1.reconcileFunction(t.Context(), fn)
 		synctest.Wait()
 		assert.Equal(t, int64(1), listCalls1.Load())
 		close(listBlock1)
-		p1.forget(fn.UID)
 		synctest.Wait()
+		p1.forget(fn.UID)
 
 		// Phase 2: the real collision. A fresh Provisioner (own crClient,
 		// own probe) avoids reassigning anything p1's now-stopped timer
@@ -1624,4 +1616,173 @@ func TestProvisionerScheduleTickerTimer(t *testing.T) {
 		// proof they were serialized by lockFor, not run concurrently.
 		assert.Equal(t, int64(2), listCalls2.Load())
 	})
+}
+
+func TestProvisionerWarmupLifecycle(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"disable", "delete", "reenable", "stale informer", "replacement"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				fn := provisionedFnWithUID("fn", "u1", 1)
+				pod := podNoProvisionedLabel("warm", "u1")
+				pod.UID = "pod-a"
+				block := make(chan struct{})
+				ref := podRef(pod.Name, pod.Namespace)
+				ref.UID = pod.UID
+				if scenario == "replacement" {
+					ref.UID = "pod-old"
+				}
+				gpm := &fakeGPM{block: block, svc: &fscache.FuncSvc{Function: &fn.ObjectMeta, Address: "pod", KubernetesObjects: []corev1.ObjectReference{ref}}}
+				p := newTestProvisionerWithGPM(t, gpm, fn, pod)
+				p.config.MaxInflightPerFunction = 1
+				ctx := t.Context()
+				p.fireEagerSpecializations(ctx, fn, 1)
+				synctest.Wait()
+				assert.Equal(t, int64(1), gpm.concurrent.Load())
+				if scenario == "stale informer" {
+					close(block)
+					synctest.Wait()
+					assert.Contains(t, getPod(t, p, pod.Name).Labels, fv1.PROVISIONED_LABEL)
+				}
+				switch scenario {
+				case "delete":
+					assert.NoError(t, p.retireFunction(ctx, fn))
+				case "replacement":
+				default:
+					assert.NoError(t, p.disableProvisioning(ctx, fn))
+				}
+				if scenario == "reenable" {
+					p.fireEagerSpecializations(ctx, fn, 1)
+					synctest.Wait()
+					assert.Equal(t, int64(1), gpm.calls.Load(), "old worker must still count against the limit")
+				}
+				if scenario != "stale informer" {
+					close(block)
+				}
+				synctest.Wait()
+				assert.NotContains(t, getPod(t, p, pod.Name).Labels, fv1.PROVISIONED_LABEL)
+				assert.Equal(t, int64(1), gpm.untaps.Load())
+				if scenario == "reenable" {
+					p.fireEagerSpecializations(ctx, fn, 1)
+					synctest.Wait()
+					assert.Equal(t, int64(2), gpm.calls.Load())
+					assert.Contains(t, getPod(t, p, pod.Name).Labels, fv1.PROVISIONED_LABEL)
+				}
+			})
+		})
+	}
+}
+
+func TestProvisionerStaleStatus(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"uid", "generation"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			fn := provisionedFnWithUID("fn", "u1", 1)
+			live := fn.DeepCopy()
+			if change == "uid" {
+				live.UID = "u2"
+			} else {
+				live.Generation++
+			}
+			p := newTestProvisionerWithGPM(t, &fakeGPM{}, live)
+			require.NoError(t, p.updateFunctionStatus(t.Context(), fn, 1, 1, 1))
+			assert.Zero(t, getFnStatus(t, p, fn.Name).ProvisionedReady)
+		})
+	}
+}
+
+func TestProvisionerClearPodReplacement(t *testing.T) {
+	t.Parallel()
+	pod := readyPod("warm", "u1")
+	p := newTestProvisionerWithPods(t, pod)
+	old := pod.DeepCopy()
+	old.UID = "old"
+	require.Error(t, p.clearProvisionedLabel(t.Context(), old))
+	assert.Contains(t, getPod(t, p, pod.Name).Labels, fv1.PROVISIONED_LABEL)
+}
+
+func TestProvisionerDisableBeforeServe(t *testing.T) {
+	t.Parallel()
+	fn := provisionedFnWithUID("fn", "u1", 0)
+	pending := readyPod("pending", "u1")
+	delete(pending.Labels, fv1.SERVED_LABEL)
+	peer := readyPod("peer", "u2")
+	p := newTestProvisionerWithGPM(t, &fakeGPM{}, fn, pending, peer)
+	assert.NoError(t, p.disableProvisioning(t.Context(), fn))
+	assert.NotContains(t, getPod(t, p, pending.Name).Labels, fv1.PROVISIONED_LABEL)
+	assert.Contains(t, getPod(t, p, peer.Name).Labels, fv1.PROVISIONED_LABEL)
+}
+
+func TestProvisionerCleanupRetry(t *testing.T) {
+	t.Parallel()
+	for _, deleting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleting=%t", deleting), func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			old := provisionedFnWithUID("fn", "u1", 1)
+			fn := old.DeepCopy()
+			fn.Spec.ProvisionedConcurrency = nil
+			fn.Status.ProvisionedReady = 1
+			a, b := readyPod("a", "u1"), readyPod("b", "u1")
+			p := newTestProvisionerWithGPM(t, &fakeGPM{}, fn, a, b)
+			gpm := newReaperGpm(t)
+			gpm.provisioner = p
+			failure := errors.New("temporary pod update failure")
+			failOnce := true
+			kube := k8sfake.NewClientset(a, b)
+			kube.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if failOnce && action.(k8stesting.PatchAction).GetName() == "a" {
+					failOnce = false
+					return true, nil, failure
+				}
+				return false, nil, nil
+			})
+			p.kubernetesClient = kube
+			reconcile := func() error {
+				if deleting {
+					return gpm.DeleteFunction(ctx, fn)
+				}
+				return gpm.ReconcileFunction(ctx, old, fn)
+			}
+			require.ErrorIs(t, reconcile(), failure)
+			assert.Contains(t, getPod(t, p, "a").Labels, fv1.PROVISIONED_LABEL)
+			assert.NotContains(t, getPod(t, p, "b").Labels, fv1.PROVISIONED_LABEL)
+			assert.Equal(t, 1, getFnStatus(t, p, fn.Name).ProvisionedReady)
+			require.NoError(t, reconcile())
+			assert.NotContains(t, getPod(t, p, "a").Labels, fv1.PROVISIONED_LABEL)
+			if !deleting {
+				assert.Zero(t, getFnStatus(t, p, fn.Name).ProvisionedReady)
+			}
+		})
+	}
+}
+
+func TestProvisionerRejectsSupersededWarmup(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"generation", "deleting", "replacement", "disabled"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			fn := provisionedFnWithUID("fn", "u1", 1)
+			live := fn.DeepCopy()
+			switch change {
+			case "generation":
+				live.Generation++
+			case "deleting":
+				live.DeletionTimestamp = new(metav1.Now())
+				live.Finalizers = []string{"fission.io/test"}
+			case "replacement":
+				live.UID = "new"
+			case "disabled":
+				live.Spec.ProvisionedConcurrency = nil
+			}
+			pod := podNoProvisionedLabel("warm", "u1")
+			gpm := &fakeGPM{svc: &fscache.FuncSvc{Function: &fn.ObjectMeta, Address: "pod", KubernetesObjects: []corev1.ObjectReference{podRef("warm", "default")}}}
+			p := newTestProvisionerWithGPM(t, gpm, live, pod)
+			require.NoError(t, p.eagerSpecialize(t.Context(), fn, p.tryAcquire(fn.UID)))
+			assert.NotContains(t, getPod(t, p, pod.Name).Labels, fv1.PROVISIONED_LABEL)
+			assert.Equal(t, int64(1), gpm.untaps.Load())
+		})
+	}
 }

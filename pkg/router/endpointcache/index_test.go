@@ -531,3 +531,45 @@ func TestRemoveNamespace(t *testing.T) {
 		assert.Equal(t, 0, ix.Size())
 	})
 }
+
+// Independent namespace informers can publish different slices of the same
+// function. In either serial order, only the incoming slice must remain.
+func TestH1PublishedSliceReachable(t *testing.T) {
+	t.Parallel()
+	old := slice("s1", "fn", "functions", 8888, "10.0.0.1")
+	old.Namespace = "workloads-a"
+	next := slice("s2", "fn", "functions", 8888, "10.0.0.2")
+	next.Namespace = "workloads-b"
+	for _, removal := range []string{"delete", "offboard"} {
+		t.Run(removal, func(t *testing.T) {
+			t.Parallel()
+			ix := NewIndex()
+			for range 1000 {
+				ix.ApplySlice(old)
+				var wg sync.WaitGroup
+				wg.Go(func() { ix.ApplySlice(next) })
+				wg.Go(func() {
+					if removal == "offboard" {
+						ix.RemoveNamespace(old.Namespace)
+					} else {
+						ix.DeleteSlice(old)
+					}
+				})
+				wg.Wait()
+				require.Equal(t, []string{"10.0.0.2:8888"}, addrs(ix.Lookup("functions", "fn", "")))
+				ix.DeleteSlice(next)
+			}
+		})
+	}
+}
+
+func TestEndpointIPv6(t *testing.T) {
+	t.Parallel()
+	es := slice("v6", "fn", "default", 8888, "2001:db8::1")
+	es.AddressType = discoveryv1.AddressTypeIPv6
+	eps := endpointsFromSlice(es)
+	require.Len(t, eps, 1)
+	assert.Equal(t, "[2001:db8::1]:8888", eps[0].Address)
+	assert.Equal(t, "2001:db8::1", eps[0].URL.Hostname())
+	assert.Equal(t, "8888", eps[0].URL.Port())
+}

@@ -91,6 +91,20 @@ jobs:
           cluster_name: ${{ env.KIND_CLUSTER_NAME }}
           config: kind.yaml
 
+      # Alpine builders can stop on an empty DNS answer for a package host
+      # with an inherited runner suffix. Keep the node nameservers and options.
+      # Kubelet adds the cluster search domains when it creates each pod.
+      - name: Exclude runner DNS search domains from Kind pods
+        run: |
+          docker exec "${{ env.KIND_CLUSTER_NAME }}-control-plane" sh -ec '
+            if grep -Eq "^[[:space:]]*(search|domain)[[:space:]]" /etc/resolv.conf; then
+              grep -Ev "^[[:space:]]*(search|domain)[[:space:]]" /etc/resolv.conf > /tmp/cluster-resolv.conf
+              grep -Eq "^[[:space:]]*nameserver[[:space:]]" /tmp/cluster-resolv.conf
+              cat /tmp/cluster-resolv.conf > /etc/resolv.conf
+              echo "Removed inherited DNS search domains from the Kind node"
+            fi
+          '
+
       - name: Configuring and testing the Installation
         run: |
           kubectl cluster-info --context kind-${{ env.KIND_CLUSTER_NAME }}
@@ -367,14 +381,12 @@ jobs:
           # (TestRustEnv); no code-only path.
           RUST_RUNTIME_IMAGE: ghcr.io/fission/rust-env
           RUST_BUILDER_IMAGE: ghcr.io/fission/rust-builder
-          # JVM (Spring Boot) via the builder path (TestJavaBuilder); the
-          # jar-deploy test (TestJavaEnv) stays skipped without JAVA_HELLO_JAR_PATH.
-          JVM_RUNTIME_IMAGE: ghcr.io/fission/jvm-env
-          JVM_BUILDER_IMAGE: ghcr.io/fission/jvm-builder
-          # JVM Jersey via the builder path (TestJVMJerseyBuilder); the
-          # jar-deploy test (TestJVMJerseyEnv) stays skipped without JVM_JERSEY_JAR_PATH.
-          JVM_JERSEY_RUNTIME_IMAGE: ghcr.io/fission/jvm-jersey-env-25
-          JVM_JERSEY_BUILDER_IMAGE: ghcr.io/fission/jvm-jersey-builder-25
+          # Keep the paired runtimes and builders on the release that fixes
+          # multi-release JAR loading in both Java environments.
+          JVM_RUNTIME_IMAGE: ghcr.io/fission/jvm-env:1.32.1
+          JVM_BUILDER_IMAGE: ghcr.io/fission/jvm-builder:1.32.1
+          JVM_JERSEY_RUNTIME_IMAGE: ghcr.io/fission/jvm-jersey-env-25:1.32.1
+          JVM_JERSEY_BUILDER_IMAGE: ghcr.io/fission/jvm-jersey-builder-25:1.32.1
           # TensorFlow Serving runtime (TestTensorflowServingEnv): deploys the
           # vendored half_plus_two SavedModel (deploy archive, no builder). The
           # image is large (~1GB) so it dominates the preload, but the test is
@@ -415,27 +427,30 @@ jobs:
             wait "$pid" || { echo "image preload failed (pid $pid)"; exit 1; }
           done
 
-          # Build the Java fat jars for the jar-deploy subtests (TestJavaEnv/deploy_jar,
-          # TestJVMJerseyEnv/deploy_jar). The example poms depend on fission-java-core /
-          # fission-jvm-jersey, which are not on Maven Central — they live in the builder
-          # images' local .m2. So run `mvn package` *inside* the (already-pulled) builder
-          # image, which resolves them exactly as an in-cluster build does. Output goes to
-          # a dir outside the repo tree so it doesn't pollute the testdata embed or leave
-          # root-owned files in the checkout. Export the jar paths for the go test below.
+          # The deploy tests need only HelloWorld and the runtime-provided APIs.
+          # Compile offline so Maven Central outages cannot block the entire suite.
+          # The source build tests still run Maven in both in-cluster builders.
           build_jar() {
-            local img="$1" src="$2" out="$3"
-            # Empty image (var blanked to skip) → leave the jar absent; the
-            # jar-deploy subtest then skips itself on the missing path.
-            [ -z "$img" ] && { echo "skip jar build for $src (image unset)"; return 0; }
-            docker run --rm --entrypoint /bin/bash \
+            local img="$1" src="$2" out="$3" layout="$4"
+            [ -z "$img" ] && return 0
+            docker run --rm --network none --entrypoint sh \
               -v "$PWD/$src":/src:ro -v "$(dirname "$out")":/out \
-              "$img" -c "mkdir -p /build && cp -a /src/. /build/ && cd /build \
-                && mvn -q -B clean package && cp target/*with-dependencies.jar /out/$(basename "$out")"
+              "$img" -ec '
+                mkdir /build
+                cd /build
+                cp=/app.jar
+                if [ "$1" = spring ]; then
+                  jar xf /app.jar BOOT-INF
+                  cp="BOOT-INF/classes:BOOT-INF/lib/*"
+                fi
+                javac -proc:none -cp "$cp" -d classes /src/src/main/java/io/fission/HelloWorld.java
+                jar cf "/out/$2" -C classes .
+              ' sh "$layout" "$(basename "$out")"
           }
           JAR_DIR="${RUNNER_TEMP:-/tmp}/java-jars"
           mkdir -p "$JAR_DIR"
-          build_jar "$JVM_BUILDER_IMAGE" test/integration/testdata/java/hello_world "$JAR_DIR/hello-world.jar"
-          build_jar "$JVM_JERSEY_BUILDER_IMAGE" test/integration/testdata/jvm_jersey/hello_world "$JAR_DIR/jersey-hello-world.jar"
+          build_jar "$JVM_RUNTIME_IMAGE" test/integration/testdata/java/hello_world "$JAR_DIR/hello-world.jar" spring
+          build_jar "$JVM_JERSEY_RUNTIME_IMAGE" test/integration/testdata/jvm_jersey/hello_world "$JAR_DIR/jersey-hello-world.jar" jersey
           export JAVA_HELLO_JAR_PATH="$JAR_DIR/hello-world.jar"
           export JVM_JERSEY_JAR_PATH="$JAR_DIR/jersey-hello-world.jar"
           echo "built jars: $(ls -l "$JAR_DIR")"
@@ -589,6 +604,12 @@ jobs:
         if: ${{ always() }}
         run: |
           kind export logs --name ${{ env.KIND_CLUSTER_NAME }} kind-logs
+          # The integration dump only includes events in the test namespace.
+          # Keep probe errors and shutdown reasons for control-plane pods.
+          kubectl -n fission get events --field-selector involvedObject.kind=Pod \
+            -o json | jq -r '.items[] | select(.reason == "Unhealthy" or .reason == "Killing") |
+              [.lastTimestamp, .involvedObject.name, .reason, .message] | @tsv' \
+            > kind-logs/control-plane-probes.log || echo "Could not collect pod events"
 
       - name: Collect pprof profiles
         timeout-minutes: 5
