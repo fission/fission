@@ -18,9 +18,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/test/integration/framework"
 	"github.com/fission/fission/test/integration/testdata"
 )
+
+// A fresh Go builder compiles the standard library for plugin mode.
+// Concurrent cold builds on CI runners can exceed the default three minutes.
+const coldGoBuildTimeout = 5 * time.Minute
 
 // TestGoEnv is the Go port of test/tests/test_environments/test_go_env.sh.
 // Two scenarios share one Environment + builder:
@@ -61,7 +66,7 @@ func TestGoEnv(t *testing.T) {
 	ns.CreatePackage(t, ctx, framework.PackageOptions{
 		Name: pkgV1, Env: envName, Src: helloPath,
 	})
-	ns.WaitForPackageBuildSucceeded(t, ctx, pkgV1)
+	ns.WaitForPackageBuildStatus(t, ctx, pkgV1, fv1.BuildStatusSucceeded, coldGoBuildTimeout)
 
 	ns.CreateFunction(t, ctx, framework.FunctionOptions{
 		Name: fnPM, Env: envName, Pkg: pkgV1, Entrypoint: "Handler",
