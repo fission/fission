@@ -5,6 +5,7 @@
 package workflow
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
@@ -28,7 +30,7 @@ func TestCleanupRunReclaimsStreamAndKV(t *testing.T) {
 	require.Equal(t, fv1.WorkflowRunSucceeded, s.Terminal)
 
 	// Seed a spill + checkpoint entry so the cleanup has something to do.
-	_, err := spill(t.Context(), h.kv, h.run.Namespace, h.run.Name, []byte(`"blob"`))
+	_, err := spill(t.Context(), h.kv, h.run.Namespace, h.run.Name, string(h.run.UID), []byte(`"blob"`))
 	require.NoError(t, err)
 
 	require.NoError(t, h.engine.CleanupRun(t.Context(), h.run.Namespace, h.run.Name, h.run.UID))
@@ -99,6 +101,122 @@ func TestRetentionSweeper(t *testing.T) {
 		}
 	}
 	assert.True(t, names["newest"], "newest kept")
+}
+
+func TestRetentionTiedRunsAndLegacyCleanup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newHarness(t, pipelineSpec())
+	wf := &fv1.Workflow{Name: "wf", Namespace: "default", Spec: fv1.WorkflowSpec{
+		HistoryRetention: &fv1.WorkflowRetentionPolicy{MaxCount: new(int32(1))},
+	}}
+	finished := metav1.Now()
+	legacy := func(name string) *fv1.WorkflowRun {
+		return &fv1.WorkflowRun{Name: name, Namespace: wf.Namespace, UID: types.UID("uid-" + name),
+			Spec:   fv1.WorkflowRunSpec{WorkflowRef: wf.Name},
+			Status: fv1.WorkflowRunStatus{Phase: fv1.WorkflowRunSucceeded, FinishedAt: &finished}}
+	}
+	first, second := legacy("a"), legacy("b")
+	fc := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(wf, first, second).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if runs, ok := list.(*fv1.WorkflowRunList); ok {
+					// Force the opposite order to the retention tie-break.
+					for _, run := range []*fv1.WorkflowRun{second, first} {
+						var item fv1.WorkflowRun
+						if err := cl.Get(ctx, client.ObjectKeyFromObject(run), &item); err != nil {
+							return err
+						}
+						runs.Items = append(runs.Items, item)
+					}
+					return nil
+				}
+				return cl.List(ctx, list, opts...)
+			},
+		}).Build()
+	scope := ioScope(second.Namespace, second.Name)
+	const oldKey = "sha256/legacy"
+	require.NoError(t, h.kv.Set(ctx, scope, oldKey, []byte(`"old"`), statestore.SetOptions{}))
+	(&RetentionSweeper{client: fc, engine: h.engine}).sweep(ctx)
+	var kept, deleting fv1.WorkflowRun
+	require.NoError(t, fc.Get(ctx, client.ObjectKeyFromObject(first), &kept))
+	require.NoError(t, fc.Get(ctx, client.ObjectKeyFromObject(second), &deleting))
+	assert.Nil(t, kept.DeletionTimestamp)
+	require.NotNil(t, deleting.DeletionTimestamp)
+	require.Contains(t, deleting.Finalizers, FinalizerName)
+	data, err := h.engine.derefFor(&deleting)(oldKey)
+	require.NoError(t, err)
+	assert.JSONEq(t, `"old"`, string(data))
+	reconciler := &WorkflowRunReconciler{client: fc, engine: h.engine}
+	done, err := reconciler.handleDeletion(ctx, &deleting)
+	require.NoError(t, err)
+	require.True(t, done)
+	_, err = h.kv.Get(ctx, scope, oldKey)
+	require.ErrorIs(t, err, statestore.ErrNotFound)
+}
+
+func TestRetentionStaleListing(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newHarness(t, pipelineSpec())
+	current := h.run
+	current.ResourceVersion = "10"
+	wf := &fv1.Workflow{Name: "wf", Namespace: current.Namespace, Spec: fv1.WorkflowSpec{
+		HistoryRetention: &fv1.WorkflowRetentionPolicy{MaxCount: new(int32(0))},
+	}}
+	old := current.DeepCopy()
+	old.UID = "old-uid"
+	old.ResourceVersion = "1"
+	old.Finalizers = nil
+	old.Status.Phase = fv1.WorkflowRunSucceeded
+	fc := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(wf, current).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if runs, ok := list.(*fv1.WorkflowRunList); ok {
+					runs.Items = []fv1.WorkflowRun{*old}
+					return nil
+				}
+				return cl.List(ctx, list, opts...)
+			},
+		}).Build()
+	// A stale listing must not trigger even legacy cleanup before deletion.
+	scope := ioScope(current.Namespace, current.Name)
+	require.NoError(t, h.kv.Set(ctx, scope, "legacy", []byte("current"), statestore.SetOptions{}))
+	(&RetentionSweeper{client: fc, engine: h.engine}).sweep(ctx)
+	_, err := h.kv.Get(ctx, scope, "legacy")
+	require.NoError(t, err)
+	got := &fv1.WorkflowRun{}
+	require.NoError(t, fc.Get(ctx, client.ObjectKeyFromObject(current), got))
+	assert.Equal(t, current.UID, got.UID)
+	assert.Nil(t, got.DeletionTimestamp)
+}
+
+func TestCleanupRunRecreatedName(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, pipelineSpec())
+	ctx := t.Context()
+	run := h.run
+	ref, err := spill(ctx, h.kv, run.Namespace, run.Name, string(run.UID), []byte(`"replacement"`))
+	require.NoError(t, err)
+	state := newRunState()
+	state.LastSeq = checkpointEvery
+	h.engine.saveCheckpoint(ctx, run, state)
+	previous := run.DeepCopy()
+	previous.UID = "old-uid"
+	oldRef, err := spill(ctx, h.kv, run.Namespace, run.Name, string(previous.UID), []byte(`"replacement"`))
+	require.NoError(t, err)
+	require.NotEqual(t, ref, oldRef)
+	h.engine.saveCheckpoint(ctx, previous, state)
+	// Another replica can finish cleanup after a new run has reused the name.
+	require.NoError(t, h.engine.CleanupRun(ctx, run.Namespace, run.Name, "old-uid"))
+	_, err = h.engine.derefFor(previous)(oldRef)
+	require.ErrorIs(t, err, statestore.ErrNotFound)
+	restored, err := h.engine.loadCheckpoint(ctx, run)
+	require.NoError(t, err)
+	assert.Equal(t, state.LastSeq, restored.LastSeq)
+	data, err := h.engine.derefFor(run)(ref)
+	require.NoError(t, err)
+	assert.JSONEq(t, `"replacement"`, string(data))
 }
 
 func TestCleanupDuringConflictRead(t *testing.T) {

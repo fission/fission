@@ -36,11 +36,18 @@ func checkpointScope(namespace, runName string) statestore.Scope {
 	}
 }
 
+// Keep the name-based scope and opaque event references readable by older
+// clients. Separate generations inside the scope so a delayed finalizer
+// can remove only its own new-format keys.
+func runKeyPrefix(uid string) string {
+	return "uid/" + uid + "/"
+}
+
 // Workers spill before the log accepts one result. Key by content so a
 // losing worker or a later visit cannot change bytes referenced by history.
 // Run cleanup reclaims unreferenced writes along with accepted results.
-func spill(ctx context.Context, kv statestore.KVStore, namespace, runName string, doc jsontext.Value) (string, error) {
-	key := fmt.Sprintf("sha256/%x", sha256.Sum256(doc))
+func spill(ctx context.Context, kv statestore.KVStore, namespace, runName, uid string, doc jsontext.Value) (string, error) {
+	key := runKeyPrefix(uid) + fmt.Sprintf("sha256/%x", sha256.Sum256(doc))
 	if err := kv.Set(ctx, ioScope(namespace, runName), key, doc, statestore.SetOptions{}); err != nil {
 		return "", fmt.Errorf("spilling %s: %w", key, err)
 	}
@@ -69,9 +76,10 @@ type checkpointDoc struct {
 
 // loadCheckpoint restores the fold checkpoint; absence, a decode failure
 // (incompatible upgrade), or a UID mismatch (recreated run) all just mean
-// folding from the start.
+// folding from the start. Runs with only the old unprefixed checkpoint
+// rebuild it from the durable event log on upgrade.
 func (e *Engine) loadCheckpoint(ctx context.Context, run *fv1.WorkflowRun) (*RunState, error) {
-	v, err := e.kv.Get(ctx, checkpointScope(run.Namespace, run.Name), "state")
+	v, err := e.kv.Get(ctx, checkpointScope(run.Namespace, run.Name), runKeyPrefix(string(run.UID))+"state")
 	if err != nil {
 		if errors.Is(err, statestore.ErrNotFound) {
 			return newRunState(), nil
@@ -106,7 +114,7 @@ func (e *Engine) saveCheckpoint(ctx context.Context, run *fv1.WorkflowRun, s *Ru
 		e.logger.Error(err, "encoding checkpoint", "run", run.Name)
 		return
 	}
-	if err := e.kv.Set(ctx, checkpointScope(run.Namespace, run.Name), "state", data, statestore.SetOptions{}); err != nil {
+	if err := e.kv.Set(ctx, checkpointScope(run.Namespace, run.Name), runKeyPrefix(string(run.UID))+"state", data, statestore.SetOptions{}); err != nil {
 		e.logger.V(1).Info("checkpoint write failed (harmless)", "run", run.Name, "error", err)
 	}
 }

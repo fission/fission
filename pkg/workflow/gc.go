@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -46,7 +47,7 @@ func (e *Engine) CleanupRun(ctx context.Context, namespace, name string, uid typ
 		return fmt.Errorf("trimming stream: %w", err)
 	}
 	for _, scope := range []statestore.Scope{ioScope(namespace, name), checkpointScope(namespace, name)} {
-		if err := e.deleteKeyspace(ctx, scope); err != nil {
+		if err := e.deleteRunKeys(ctx, scope, uid); err != nil {
 			return err
 		}
 	}
@@ -78,7 +79,8 @@ func (e *Engine) closeForCleanup(ctx context.Context, stream string) (int64, err
 	})
 }
 
-func (e *Engine) deleteKeyspace(ctx context.Context, scope statestore.Scope) error {
+func (e *Engine) deleteRunKeys(ctx context.Context, scope statestore.Scope, uid types.UID) error {
+	prefix := runKeyPrefix(string(uid))
 	token := ""
 	for {
 		page, err := e.kv.List(ctx, scope, "", statestore.Page{Token: token})
@@ -86,6 +88,11 @@ func (e *Engine) deleteKeyspace(ctx context.Context, scope statestore.Scope) err
 			return fmt.Errorf("listing %s keyspace: %w", scope.Keyspace, err)
 		}
 		for _, key := range page.Keys {
+			// Older runs used unprefixed keys. Keep collecting those, but
+			// never delete another generation's checkpoint or output.
+			if strings.HasPrefix(key, "uid/") && !strings.HasPrefix(key, prefix) {
+				continue
+			}
 			if err := e.kv.Delete(ctx, scope, key, 0); err != nil {
 				return fmt.Errorf("deleting %s/%s: %w", scope.Keyspace, key, err)
 			}
@@ -98,9 +105,8 @@ func (e *Engine) deleteKeyspace(ctx context.Context, scope statestore.Scope) err
 }
 
 // RetentionSweeper deletes finished runs beyond their Workflow's
-// HistoryRetention (count and age). Runs carrying the finalizer clean up on
-// deletion; runs that predate it (upgrade edge) get best-effort direct
-// cleanup first.
+// HistoryRetention (count and age). Install the cleanup finalizer on older
+// runs before requesting deletion so a stale listing cannot trigger cleanup.
 type RetentionSweeper struct {
 	client client.Client
 	engine *Engine
@@ -147,7 +153,12 @@ func (rs *RetentionSweeper) sweep(ctx context.Context) {
 		}
 		// Newest first; retention keeps the head of the list.
 		slices.SortFunc(finished, func(a, b fv1.WorkflowRun) int {
-			return finishedAt(b).Compare(finishedAt(a))
+			if order := finishedAt(b).Compare(finishedAt(a)); order != 0 {
+				return order
+			}
+			// Replicas can list tied runs in different orders. They must
+			// agree on which ones fall outside MaxCount.
+			return strings.Compare(a.Name, b.Name)
 		})
 
 		ret := wf.Spec.HistoryRetention
@@ -157,18 +168,20 @@ func (rs *RetentionSweeper) sweep(ctx context.Context) {
 			if !expired && !overCount {
 				continue
 			}
-			if !controllerutil.ContainsFinalizer(&run, FinalizerName) {
-				// Pre-finalizer run (upgrade edge): reclaim directly, since
-				// deletion won't trigger cleanup.
-				if err := rs.engine.CleanupRun(ctx, run.Namespace, run.Name, run.UID); err != nil {
-					logger.Error(err, "direct cleanup before delete", "run", run.Name)
-					continue // retry next sweep rather than leak
+			if controllerutil.AddFinalizer(&run, FinalizerName) {
+				if err := rs.client.Update(ctx, &run); err != nil {
+					if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+						logger.Error(err, "adding retention finalizer", "run", run.Name)
+					}
+					continue
 				}
 			}
-			// The UID precondition stops a stale cached listing from deleting
-			// a RECREATED (possibly Running) run under the same name.
-			if err := rs.client.Delete(ctx, &run, client.Preconditions{UID: &run.UID}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-				logger.Error(err, "deleting expired run", "run", run.Name)
+			// Delete only the exact revision that qualified for retention.
+			pre := client.Preconditions{UID: &run.UID, ResourceVersion: &run.ResourceVersion}
+			if err := rs.client.Delete(ctx, &run, pre); err != nil {
+				if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+					logger.Error(err, "deleting expired run", "run", run.Name)
+				}
 				continue
 			}
 			logger.Info("retention deleted finished run", "workflow", wf.Name, "run", run.Name)

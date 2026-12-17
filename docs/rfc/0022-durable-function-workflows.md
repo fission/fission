@@ -249,8 +249,14 @@ The parallel-region protocol is modeled in [`specs/workflowbranch.tla`](specs/wo
 
 - `fission workflow runs cancel --name <run>` sets the metadata annotation `fission.io/cancel-requested` on the run → controller appends `RunCancelled`, stops scheduling, and lets in-flight invocations finish (no function kill signal exists; documented).
 - History GC: a retention sweeper trims streams for finished runs past `HistoryRetention` via `EventLog.Trim`, and a `WorkflowRun` TTL (like Job `ttlSecondsAfterFinished`) deletes old run CRs.
-- **A finalizer on `WorkflowRun` trims the run's stream and deletes its KV scopes (io, checkpoint) before the CR is deleted** — whether by TTL, `kubectl delete`, or namespace deletion.
-  This guarantees no orphaned run history by construction; RFC-0027 had to defer exactly this problem (a published-but-never-consumed topic has no CR to hang cleanup on, and `EventLog` has no stream listing) — workflows have the CR, so the hole never opens.
+- **A finalizer on `WorkflowRun` trims the stream and deletes the run's output and checkpoint keys before Kubernetes deletes the CR.**
+  New checkpoint and output keys start with `uid/<run-uid>/` so late cleanup can distinguish a replacement with the same name.
+  Older output references remain readable.
+  On upgrade, the engine replays history if only an old checkpoint is available.
+  Upgrade all cleanup workers before reusing run names because older workers delete the entire name-based scope.
+  The sweeper adds a missing finalizer before requesting deletion and uses the observed UID and resource version as preconditions.
+  Equal finish times are ordered by ascending run name so replicas retain the same runs.
+  A worker that writes after cleanup can leave an unreferenced key for the old UID.
   Precisely: `EventLog.Trim` reclaims every event payload, but the stream-head marker (one tiny row per deleted run) remains — an `EventLog.DeleteStream` capability is an RFC-0021 follow-up, not a growing leak.
 
 ### CLI

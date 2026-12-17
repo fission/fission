@@ -499,7 +499,7 @@ func TestW11ReplayWinningBytes(t *testing.T) {
 	require.NoError(t, err)
 	iv := invocation{
 		runKey:    types.NamespacedName{Namespace: h.run.Namespace, Name: h.run.Name},
-		namespace: h.run.Namespace, stream: stream, expectedSeq: head,
+		namespace: h.run.Namespace, runUID: string(h.run.UID), stream: stream, expectedSeq: head,
 		state: "a", stateSpec: h.spec.States["a"], attempt: 1,
 	}
 	large := func(s string) []byte { return []byte(`"` + strings.Repeat(s, spillThreshold+1) + `"`) }
