@@ -8,9 +8,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -96,7 +97,8 @@ func StartScalerManager(ctx context.Context, clientGen crd.ClientGeneratorInterf
 	}
 
 	r := newScalerReconciler(logger, crMgr.GetClient(), kedaClient, kubeClient, routerURL)
-	if err := controller.RegisterTenantScopedWithConcurrency(crMgr, &fv1.MessageQueueTrigger{}, r, "mqt-keda-scaler", scalerReconcileConcurrency); err != nil {
+	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.MessageQueueTrigger{}, r,
+		"mqt-keda-scaler", scalerReconcileConcurrency, controller.GenerationOrUIDChanged()); err != nil {
 		return fmt.Errorf("error registering mqt keda scaler reconciler: %w", err)
 	}
 	return crMgr.Start(ctx)
@@ -143,7 +145,8 @@ func getEnvVarlist(ctx context.Context, mqt *fv1.MessageQueueTrigger, routerURL 
 		},
 	}
 	// Metadata Fields
-	for key, value := range mqt.Spec.Metadata {
+	for _, key := range slices.Sorted(maps.Keys(mqt.Spec.Metadata)) {
+		value := mqt.Spec.Metadata[key]
 		envVars = append(envVars, apiv1.EnvVar{
 			Name:  toEnvVar(key),
 			Value: value,
@@ -165,7 +168,7 @@ func getEnvVarlist(ctx context.Context, mqt *fv1.MessageQueueTrigger, routerURL 
 		if err != nil {
 			return nil, err
 		}
-		for key := range secret.Data {
+		for _, key := range slices.Sorted(maps.Keys(secret.Data)) {
 			envVars = append(envVars, apiv1.EnvVar{
 				Name: toEnvVar(key),
 				ValueFrom: &apiv1.EnvVarSource{
@@ -180,156 +183,117 @@ func getEnvVarlist(ctx context.Context, mqt *fv1.MessageQueueTrigger, routerURL 
 	return envVars, nil
 }
 
-func checkAndUpdateTriggerFields(mqt, newMqt *fv1.MessageQueueTrigger) bool {
-	updated := false
-	if len(newMqt.Spec.Topic) > 0 && newMqt.Spec.Topic != mqt.Spec.Topic {
-		mqt.Spec.Topic = newMqt.Spec.Topic
-		updated = true
-	}
-	if len(newMqt.Spec.ResponseTopic) > 0 && newMqt.Spec.ResponseTopic != mqt.Spec.ResponseTopic {
-		mqt.Spec.ResponseTopic = newMqt.Spec.ResponseTopic
-		updated = true
-	}
-	if len(newMqt.Spec.ErrorTopic) > 0 && newMqt.Spec.ErrorTopic != mqt.Spec.ErrorTopic {
-		mqt.Spec.ErrorTopic = newMqt.Spec.ErrorTopic
-		updated = true
-	}
-	if newMqt.Spec.MaxRetries >= 0 && newMqt.Spec.MaxRetries != mqt.Spec.MaxRetries {
-		mqt.Spec.MaxRetries = newMqt.Spec.MaxRetries
-		updated = true
-	}
-	if len(newMqt.Spec.FunctionReference.Name) > 0 && newMqt.Spec.FunctionReference.Name != mqt.Spec.FunctionReference.Name {
-		mqt.Spec.FunctionReference.Name = newMqt.Spec.FunctionReference.Name
-		updated = true
-	}
-	if len(newMqt.Spec.ContentType) > 0 && newMqt.Spec.ContentType != mqt.Spec.ContentType {
-		mqt.Spec.ContentType = newMqt.Spec.ContentType
-		updated = true
-	}
-	if *newMqt.Spec.PollingInterval >= 0 && *newMqt.Spec.PollingInterval != *mqt.Spec.PollingInterval {
-		mqt.Spec.PollingInterval = newMqt.Spec.PollingInterval
-		updated = true
-	}
-	if *newMqt.Spec.CooldownPeriod >= 0 && *newMqt.Spec.CooldownPeriod != *mqt.Spec.CooldownPeriod {
-		mqt.Spec.CooldownPeriod = newMqt.Spec.CooldownPeriod
-		updated = true
-	}
-	if *newMqt.Spec.MinReplicaCount >= 0 && *newMqt.Spec.MinReplicaCount != *mqt.Spec.MinReplicaCount {
-		mqt.Spec.MinReplicaCount = newMqt.Spec.MinReplicaCount
-		updated = true
-	}
-	if *newMqt.Spec.MaxReplicaCount >= 0 && *newMqt.Spec.MaxReplicaCount != *mqt.Spec.MaxReplicaCount {
-		mqt.Spec.MaxReplicaCount = newMqt.Spec.MaxReplicaCount
-		updated = true
-	}
-	if len(newMqt.Spec.FunctionReference.Name) > 0 && newMqt.Spec.FunctionReference.Name != mqt.Spec.FunctionReference.Name {
-		mqt.Spec.FunctionReference.Name = newMqt.Spec.FunctionReference.Name
-		updated = true
-	}
-
-	if !reflect.DeepEqual(newMqt.Spec.PodSpec, mqt.Spec.PodSpec) {
-		mqt.Spec.PodSpec = newMqt.Spec.PodSpec
-		updated = true
-	}
-
-	for key, value := range newMqt.Spec.Metadata {
-		if val, ok := mqt.Spec.Metadata[key]; ok && val != value {
-			mqt.Spec.Metadata[key] = value
-			updated = true
-		}
-	}
-
-	if len(newMqt.Spec.Secret) > 0 && newMqt.Spec.Secret != mqt.Spec.Secret {
-		mqt.Spec.Secret = newMqt.Spec.Secret
-		updated = true
-	}
-
-	if newMqt.Spec.MqtKind != mqt.Spec.MqtKind {
-		mqt.Spec.MqtKind = newMqt.Spec.MqtKind
-		updated = true
-	}
-
-	return updated
+// scalerResource is the common subset of the generated Kubernetes and KEDA clients.
+type scalerResource[T metav1.Object] interface {
+	Get(context.Context, string, metav1.GetOptions) (T, error)
+	Create(context.Context, T, metav1.CreateOptions) (T, error)
+	Update(context.Context, T, metav1.UpdateOptions) (T, error)
+	Delete(context.Context, string, metav1.DeleteOptions) error
 }
 
-func createKedaObjects(ctx context.Context, logger logr.Logger, kedaClient kedaClient.Interface, kubeClient kubernetes.Interface, mqt *fv1.MessageQueueTrigger, routerURL string) error {
-	// An AlreadyExists Create means the object is already present, which is the
-	// desired end state of the create path. Tolerating it keeps the create
-	// idempotent: after a scaler-manager restart the reconciler's last-seen cache
-	// is empty, so every existing keda-kind MQT re-enters this path (old == nil) —
-	// exactly as the old informer's AddFunc re-fired on resync. The handler merely
-	// logged the AlreadyExists; here we must also avoid returning it, or the
-	// reconciler would requeue the same Create forever.
-	created := func(err error) bool { return err == nil || apierrors.IsAlreadyExists(err) }
+func ownedByTrigger(obj metav1.Object, tr *fv1.MessageQueueTrigger) bool {
+	refs := obj.GetOwnerReferences()
+	return tr.UID != "" && len(refs) == 1 && refs[0].UID == tr.UID && refs[0].Name == tr.Name &&
+		refs[0].Kind == MqtKind && refs[0].APIVersion == MqtAPIVersion
+}
 
-	// Roll back only what THIS call newly created (err == nil), never resources
-	// that already existed (AlreadyExists). Deleting a pre-existing Deployment on a
-	// later transient failure would tear down a live connector and cause downtime.
-	authNewlyCreated := false
-	deployNewlyCreated := false
-	rollback := func() {
-		if deployNewlyCreated {
-			if derr := deleteDeployment(ctx, mqt.Name, mqt.Namespace, kubeClient); derr != nil {
-				logger.Error(derr, "Failed to delete Deployment")
-			}
+// Read before writing. A previous trigger's objects can survive until GC
+// catches up. Never adopt them or count them as a successful reconcile.
+// Return a rollback action only for an object created by this attempt.
+func ensureResource[T metav1.Object](ctx context.Context, api scalerResource[T], tr *fv1.MessageQueueTrigger, want T, apply func(T, T)) (func() error, error) {
+	current, err := api.Get(ctx, want.GetName(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		created, err := api.Create(ctx, want, metav1.CreateOptions{})
+		if err != nil {
+			return nil, err
 		}
-		if authNewlyCreated {
-			if derr := deleteAuthTrigger(ctx, kedaClient, authTriggerName(mqt.Name), mqt.Namespace); derr != nil {
-				logger.Error(derr, "Failed to delete Authentication Trigger")
-			}
-		}
+		return func() error { return removeResource(ctx, api, created) }, nil
 	}
-
-	authenticationRef := ""
-	if len(mqt.Spec.Secret) > 0 {
-		authenticationRef = authTriggerName(mqt.Name)
-		err := createAuthTrigger(ctx, kedaClient, mqt, authenticationRef, kubeClient)
-		if !created(err) {
-			logger.Error(err, "Failed to create Authentication Trigger")
-			return err
-		}
-		authNewlyCreated = err == nil
+	if err != nil {
+		return nil, err
 	}
-
-	deployErr := createDeployment(ctx, logger, mqt, routerURL, kubeClient)
-	if !created(deployErr) {
-		logger.Error(deployErr, "Failed to create Deployment")
-		rollback()
-		return deployErr
+	if !ownedByTrigger(current, tr) || current.GetDeletionTimestamp() != nil {
+		return nil, fmt.Errorf("cannot reconcile %T %s/%s: different owner or deletion in progress", current, tr.Namespace, want.GetName())
 	}
-	deployNewlyCreated = deployErr == nil
+	// Keep live metadata, including resourceVersion, finalizers and labels.
+	apply(current, want)
+	_, err = api.Update(ctx, current, metav1.UpdateOptions{})
+	return nil, err
+}
 
-	if err := createScaledObject(ctx, kedaClient, mqt, authenticationRef); !created(err) {
-		logger.Error(err, "Failed to create ScaledObject")
-		rollback()
+func removeResource[T metav1.Object](ctx context.Context, api scalerResource[T], obj T) error {
+	uid, rv := obj.GetUID(), obj.GetResourceVersion()
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}}
+	if _, ok := any(obj).(*appsv1.Deployment); ok {
+		policy := metav1.DeletePropagationForeground
+		opts.PropagationPolicy = &policy
+	}
+	err := api.Delete(ctx, obj.GetName(), opts)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+func removeOwned[T metav1.Object](ctx context.Context, api scalerResource[T], tr *fv1.MessageQueueTrigger, name string) error {
+	current, err := api.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	return nil
+	if !ownedByTrigger(current, tr) || current.GetDeletionTimestamp() != nil {
+		return nil
+	}
+	return removeResource(ctx, api, current)
 }
 
-func cleanupKedaObjects(ctx context.Context, logger logr.Logger, kedaClient kedaClient.Interface, kubeClient kubernetes.Interface, mqt *fv1.MessageQueueTrigger) error {
-	var errs error
-	// A NotFound delete means the object is already gone, which is the desired end
-	// state of cleanup. Tolerating it keeps teardown idempotent: when the
-	// reconciler retries a keda->fission transition (or a deployment/scaledobject
-	// was already GC'd), a NotFound must not bubble up as an error and requeue
-	// forever. NotFound is also not logged — it is the expected outcome on a retry,
-	// so error-level logging it would be pure noise; only unexpected errors are
-	// logged and joined.
-	collect := func(msg string, err error) {
-		if err == nil || apierrors.IsNotFound(err) {
-			return
+func reconcileKedaObjects(ctx context.Context, logger logr.Logger, kc kedaClient.Interface, kube kubernetes.Interface, tr *fv1.MessageQueueTrigger, routerURL string) error {
+	auth := kc.KedaV1alpha1().TriggerAuthentications(tr.Namespace)
+	deployments := kube.AppsV1().Deployments(tr.Namespace)
+	scalers := kc.KedaV1alpha1().ScaledObjects(tr.Namespace)
+	authName := authTriggerName(tr.Name)
+	if tr.Spec.MqtKind != MqtKindKeda {
+		return errors.Join(removeOwned(ctx, scalers, tr, tr.Name), removeOwned(ctx, deployments, tr, tr.Name), removeOwned(ctx, auth, tr, authName))
+	}
+	dep, err := getDeploymentSpec(ctx, logger, tr, routerURL, kube)
+	if err != nil {
+		return err
+	}
+	var undoAuth func() error
+	ref := ""
+	if tr.Spec.Secret != "" {
+		ref = authName
+		desired, err := getAuthTriggerSpec(ctx, tr, ref, kube)
+		if err != nil {
+			return err
 		}
-		logger.Error(err, msg)
-		errs = errors.Join(errs, err)
+		undoAuth, err = ensureResource(ctx, auth, tr, desired, func(cur, want *kedav1alpha1.TriggerAuthentication) { cur.Spec = want.Spec })
+		if err != nil {
+			return err
+		}
 	}
-
-	if len(mqt.Spec.Secret) > 0 {
-		collect("Failed to delete Authentication Trigger", deleteAuthTrigger(ctx, kedaClient, authTriggerName(mqt.Name), mqt.Namespace))
+	undoDep, err := ensureResource(ctx, deployments, tr, dep, func(cur, want *appsv1.Deployment) {
+		// KEDA controls replicas. Keep the selector and rollout settings.
+		cur.Spec.Template = want.Spec.Template
+	})
+	if err == nil {
+		_, err = ensureResource(ctx, scalers, tr, getScaledObject(tr, ref), func(cur, want *kedav1alpha1.ScaledObject) { cur.Spec = want.Spec })
 	}
-	collect("Failed to delete Deployment", deleteDeployment(ctx, mqt.Name, mqt.Namespace, kubeClient))
-	collect("Failed to delete ScaledObject", deleteScaledObject(ctx, kedaClient, mqt.Name, mqt.Namespace))
-	return errs
+	if err != nil {
+		if undoDep != nil {
+			err = errors.Join(err, undoDep())
+		}
+		if undoAuth != nil {
+			err = errors.Join(err, undoAuth())
+		}
+		return err
+	}
+	if ref == "" {
+		return removeOwned(ctx, auth, tr, authName)
+	}
+	return nil
 }
 
 func getAuthTriggerSpec(ctx context.Context, mqt *fv1.MessageQueueTrigger, authenticationRef string, kubeClient kubernetes.Interface) (*kedav1alpha1.TriggerAuthentication, error) {
@@ -338,7 +302,7 @@ func getAuthTriggerSpec(ctx context.Context, mqt *fv1.MessageQueueTrigger, authe
 		return nil, err
 	}
 	var secretTargetRefFields []kedav1alpha1.AuthSecretTargetRef
-	for secretField := range secret.Data {
+	for _, secretField := range slices.Sorted(maps.Keys(secret.Data)) {
 		secretTargetRefFields = append(secretTargetRefFields, kedav1alpha1.AuthSecretTargetRef{
 			Name:      mqt.Spec.Secret,
 			Parameter: secretField,
@@ -357,37 +321,6 @@ func getAuthTriggerSpec(ctx context.Context, mqt *fv1.MessageQueueTrigger, authe
 		},
 	}
 	return authTriggerObj, nil
-}
-
-func createAuthTrigger(ctx context.Context, client kedaClient.Interface, mqt *fv1.MessageQueueTrigger, authenticationRef string, kubeClient kubernetes.Interface) error {
-	authTriggerObj, err := getAuthTriggerSpec(ctx, mqt, authenticationRef, kubeClient)
-	if err != nil {
-		return err
-	}
-
-	_, err = client.KedaV1alpha1().TriggerAuthentications(authTriggerObj.Namespace).Create(ctx, authTriggerObj, metav1.CreateOptions{})
-	return err
-}
-
-func updateAuthTrigger(ctx context.Context, client kedaClient.Interface, mqt *fv1.MessageQueueTrigger, authenticationRef string, kubeClient kubernetes.Interface) error {
-	oldAuthTriggerObj, err := client.KedaV1alpha1().TriggerAuthentications(mqt.Namespace).Get(ctx, authenticationRef, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	resourceVersion := oldAuthTriggerObj.GetResourceVersion()
-
-	authTriggerObj, err := getAuthTriggerSpec(ctx, mqt, authenticationRef, kubeClient)
-	if err != nil {
-		return err
-	}
-	authTriggerObj.SetResourceVersion(resourceVersion)
-	_, err = client.KedaV1alpha1().TriggerAuthentications(authTriggerObj.Namespace).Update(ctx, authTriggerObj, metav1.UpdateOptions{})
-	return err
-}
-
-func deleteAuthTrigger(ctx context.Context, client kedaClient.Interface, name, namespace string) error {
-	err := client.KedaV1alpha1().TriggerAuthentications(namespace).Delete(ctx, name, metav1.DeleteOptions{})
-	return err
 }
 
 func getDeploymentSpec(ctx context.Context, logger logr.Logger, mqt *fv1.MessageQueueTrigger, routerURL string, kubeClient kubernetes.Interface) (*appsv1.Deployment, error) {
@@ -447,31 +380,6 @@ func getDeploymentSpec(ctx context.Context, logger logr.Logger, mqt *fv1.Message
 	}, nil
 }
 
-func createDeployment(ctx context.Context, logger logr.Logger, mqt *fv1.MessageQueueTrigger, routerURL string, kubeClient kubernetes.Interface) error {
-	deployment, err := getDeploymentSpec(ctx, logger, mqt, routerURL, kubeClient)
-	if err != nil {
-		return err
-	}
-	_, err = kubeClient.AppsV1().Deployments(mqt.ObjectMeta.Namespace).Create(ctx, deployment, metav1.CreateOptions{})
-	return err
-}
-
-func updateDeployment(ctx context.Context, logger logr.Logger, mqt *fv1.MessageQueueTrigger, routerURL string, kubeClient kubernetes.Interface) error {
-	deployment, err := getDeploymentSpec(ctx, logger, mqt, routerURL, kubeClient)
-	if err != nil {
-		return err
-	}
-	_, err = kubeClient.AppsV1().Deployments(mqt.ObjectMeta.Namespace).Update(ctx, deployment, metav1.UpdateOptions{})
-	return err
-}
-
-func deleteDeployment(ctx context.Context, name string, namespace string, kubeClient kubernetes.Interface) error {
-	deletePolicy := metav1.DeletePropagationForeground
-	return kubeClient.AppsV1().Deployments(namespace).Delete(ctx, name, metav1.DeleteOptions{
-		PropagationPolicy: &deletePolicy,
-	})
-}
-
 func getScaledObject(mqt *fv1.MessageQueueTrigger, authenticationRef string) *kedav1alpha1.ScaledObject {
 	trigger := kedav1alpha1.ScaleTriggers{
 		Type:     string(mqt.Spec.MessageQueueType),
@@ -501,28 +409,4 @@ func getScaledObject(mqt *fv1.MessageQueueTrigger, authenticationRef string) *ke
 			Triggers: []kedav1alpha1.ScaleTriggers{trigger},
 		},
 	}
-}
-
-func createScaledObject(ctx context.Context, client kedaClient.Interface, mqt *fv1.MessageQueueTrigger, authenticationRef string) error {
-	scaledObject := getScaledObject(mqt, authenticationRef)
-	_, err := client.KedaV1alpha1().ScaledObjects(scaledObject.Namespace).Create(ctx, scaledObject, metav1.CreateOptions{})
-	return err
-}
-
-func updateScaledObject(ctx context.Context, client kedaClient.Interface, mqt *fv1.MessageQueueTrigger, authenticationRef string) error {
-	oldScaledObject, err := client.KedaV1alpha1().ScaledObjects(mqt.ObjectMeta.Namespace).Get(ctx, mqt.Name, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	resourceVersion := oldScaledObject.GetResourceVersion()
-
-	scaledObject := getScaledObject(mqt, authenticationRef)
-	scaledObject.SetResourceVersion(resourceVersion)
-
-	_, err = client.KedaV1alpha1().ScaledObjects(mqt.ObjectMeta.Namespace).Update(ctx, scaledObject, metav1.UpdateOptions{})
-	return err
-}
-
-func deleteScaledObject(ctx context.Context, client kedaClient.Interface, name, namespace string) error {
-	return client.KedaV1alpha1().ScaledObjects(namespace).Delete(ctx, name, metav1.DeleteOptions{})
 }

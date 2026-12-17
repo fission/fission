@@ -19,6 +19,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
 | `kafkaready.tla` | Kafka partition offsets at startup | MQ trigger |
 | `mqshutdown.tla` | MQ consumer startup and shutdown during leadership loss | MQ trigger |
+| `kedachild.tla` | KEDA resource ownership during trigger replacement and cleanup | MQ trigger |
 | `mqconsumer.tla` | Consumer identity across retries and trigger replacement | MQ trigger |
 | `mqstatus.tla` | Subscription status during provider handoff | MQ trigger |
 | `cursoridentity.tla` | Topic cursor ownership during an upgrade | MQ trigger |
@@ -495,6 +496,18 @@ It excludes delivery failures, rebalances and offset commits.
 
 To test startup, group changes and cancellation, set `FISSION_KAFKA_TEST_BROKER` to a disposable broker that allows topic creation and deletion.
 Run `go test -race -tags=integration -count=1 -run TestKafkaLiveLifecycle ./pkg/mqtrigger/messageQueue/kafka`.
+
+## KEDA child resources
+
+`kedachild` models one Deployment, ScaledObject or TriggerAuthentication name.
+A prior trigger can still own the resource while garbage collection is pending.
+`CurrentOwner` rules out accepting that resource as a successful reconcile.
+`SafeDelete` checks that cleanup preserves a foreign child even if ownership changes after the read.
+The `exists`, `owner` and `revision` cases omit the create collision check, owner check and delete preconditions respectively.
+
+The model treats a create conflict as a retry and combines UID and resource version into one identity.
+It checks one child at a time.
+It does not assume that all three resources change atomically or that garbage collection will finish.
 
 ## MQ consumer identity
 
