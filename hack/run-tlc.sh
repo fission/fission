@@ -124,6 +124,11 @@ negative_controls=(
   "workflowwait-restore:W34IndependentWait" \
   "workflowwait-head:W35StableWait" \
   "workflowwait-legacy:W36NoEarlyWake" \
+  "purgemark-blind:KeepNewWrite" \
+  "purgemark-version:KeepNewWrite" \
+  "purgemark-overwrite:KeepNewWrite" \
+  "purgemark-replace:KeepNewWrite" \
+  "purgemark-any:KeepNewWrite" \
   "statecleanup-owner:CurrentOwnerOnly" \
   "statecleanup-index:CurrentOwnerOnly" \
   "statecleanup-once:CurrentOwnerOnly" \
