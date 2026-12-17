@@ -444,7 +444,7 @@ func (h *handler) kvMarkForPurge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, KVMarkResp{Mark: mark})
+	writeJSON(w, http.StatusOK, KVMarkResp{Mark: &mark})
 }
 
 func (h *handler) kvDeleteMarked(w http.ResponseWriter, r *http.Request) {

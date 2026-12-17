@@ -7,12 +7,16 @@ package statesvc
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -22,6 +26,8 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 	"github.com/fission/fission/pkg/statestore"
+	storeclient "github.com/fission/fission/pkg/statestore/client"
+	"github.com/fission/fission/pkg/statestore/httpapi"
 	"github.com/fission/fission/pkg/statestore/memory"
 )
 
@@ -320,6 +326,69 @@ func TestPurgePreservesWriteAfterOwnershipSnapshot(t *testing.T) {
 			got, err := kv.Get(ctx, scope, "order")
 			require.NoError(t, err)
 			assert.Equal(t, []byte("new"), got.Data)
+		})
+	}
+}
+
+func TestPurgeRequiresExplicitEmptyPage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		afterPage bool
+	}{
+		{"oldStore", http.StatusNotFound, "404 page not found", false},
+		{"missing", http.StatusOK, "{}", false},
+		{"null", http.StatusOK, "null", false},
+		{"nullMark", http.StatusOK, `{"mark":null}`, false},
+		{"truncated", http.StatusOK, `{"mark":`, false},
+		{"missingAfterPage", http.StatusOK, "{}", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			fn := stateFn("owner", "ns", &fv1.StateConfig{})
+			fn.Finalizers = []string{stateFinalizer}
+			r, c, kv := newTestReconciler(t, fn)
+			seedKeys(t, kv, "ns", "owner", "order")
+			if tc.afterPage {
+				for i := range statestore.PurgePageSize {
+					seedKeys(t, kv, "ns", "owner", strconv.Itoa(i))
+				}
+			}
+			require.NoError(t, c.Delete(ctx, fn))
+			caps, ok := kv.(statestore.Capabilities)
+			require.True(t, ok)
+			handler := httpapi.NewHandler(caps)
+			var requests atomic.Int32
+			failAt := int32(1)
+			if tc.afterPage {
+				failAt = 2
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != httpapi.PathKVMarkForPurge || requests.Add(1) != failAt {
+					handler.ServeHTTP(w, req)
+					return
+				}
+
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			remote := storeclient.New(srv.URL, srv.Client())
+			t.Cleanup(func() { _ = remote.Close() })
+			r.kv = remote
+			_, err := r.Reconcile(ctx, ctrl.Request{Name: fn.Name, Namespace: fn.Namespace})
+			require.Error(t, err, "an incomplete page must keep the finalizer")
+			var got fv1.Function
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(fn), &got))
+			assert.Contains(t, got.Finalizers, stateFinalizer)
+			require.Equal(t, 1, keyCount(t, kv, "ns", "owner"))
+
+			reconcile(t, r, fn.Name, fn.Namespace)
+			assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(fn), &got)))
+			assert.Zero(t, keyCount(t, kv, "ns", "owner"))
 		})
 	}
 }

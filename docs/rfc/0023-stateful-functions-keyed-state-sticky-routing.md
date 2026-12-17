@@ -193,6 +193,8 @@ For a handoff, set retention before deleting the old Function.
 Upgrade the state store before the state service.
 The internal HTTP API adds `POST /v1/kv/mark-for-purge` and `POST /v1/kv/delete-marked`.
 A store without these operations can delay Function deletion.
+Only an explicit empty string in `mark` confirms that no live keys remain.
+If the field is missing or null, the controller keeps the finalizer and retries.
 SQL migration 3 adds a nullable mark and a trigger that clears it even for earlier writers.
 Older cleanup workers can still delete unconditionally.
 Wait for all state service replicas to finish the upgrade before relying on this protection.

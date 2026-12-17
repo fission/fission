@@ -152,7 +152,9 @@ type KVMarkReq struct {
 	Scope statestore.Scope `json:"scope"`
 }
 type KVMarkResp struct {
-	Mark string `json:"mark"`
+	// Only an explicit empty string confirms that the keyspace is empty.
+	// A nil mark indicates an incomplete response.
+	Mark *string `json:"mark"`
 }
 type KVDeleteMarkedReq struct {
 	Scope statestore.Scope `json:"scope"`

@@ -218,8 +218,13 @@ func (c *Client) List(ctx context.Context, s statestore.Scope, prefix string, pa
 
 func (c *Client) MarkForPurge(ctx context.Context, s statestore.Scope) (string, error) {
 	var resp httpapi.KVMarkResp
-	err := postJSON(c, ctx, httpapi.PathKVMarkForPurge, httpapi.KVMarkReq{Scope: s}, &resp)
-	return resp.Mark, err
+	if err := postJSON(c, ctx, httpapi.PathKVMarkForPurge, httpapi.KVMarkReq{Scope: s}, &resp); err != nil {
+		return "", err
+	}
+	if resp.Mark == nil {
+		return "", errors.New("statestore/client: missing purge mark in response")
+	}
+	return *resp.Mark, nil
 }
 
 func (c *Client) DeleteMarked(ctx context.Context, s statestore.Scope, mark string) error {
