@@ -124,6 +124,17 @@ negative_controls=(
   "workflowwait-restore:W34IndependentWait" \
   "workflowwait-head:W35StableWait" \
   "workflowwait-legacy:W36NoEarlyWake" \
+  "statecleanup-owner:CurrentOwnerOnly" \
+  "statecleanup-index:CurrentOwnerOnly" \
+  "statecleanup-once:CurrentOwnerOnly" \
+  "statecleanup-release:KeepReplacementFinalizer" \
+  "watchreplace-run:ObserveCreation" \
+  "watchreplace-build:ObserveCreation" \
+  "watchreplace-publish:ObserveCreation" \
+  "watchreplace-version:ObserveCreation" \
+  "watchreplace-finalizer:ObserveDeletion" \
+  "watchreplace-tenant:Scoped" \
+  "watchreplace-all:Quiet" \
   "workflowpublish-early:W40ReadableEvent" \
   "workflowpublish-legacy:W41AccessibleOutput" \
   "workflowpublish-split:W42AtomicAcceptance" \

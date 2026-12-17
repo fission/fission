@@ -32,6 +32,8 @@ The specs are the design source of truth for these protocols: change the protoco
 | `cursoridentity.tla` | Topic cursor ownership during an upgrade | MQ trigger |
 | `cursorretry.tla` | Topic cursor recovery after the last delivery | MQ trigger |
 | `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
+| `statecleanup.tla` | State ownership checks before each purge page and finalizer release | RFC-0023 State service |
+| `watchreplace.tla` | Replacement events during an informer relist | Controller, builder, workflow and versioning watches |
 | `quota.tla` | Keyspace quota under concurrent writers: check-then-act vs atomic reserve+commit against a `MaxKeys` budget | RFC-0023 `statesvc` scoped KV quota (invariant S3) |
 | `aliasgc.tla` | Retention-GC vs alias-create race: two-phase sweep, delete-time alias re-check | RFC-0025 versions/aliases GC (invariants V2/V3) |
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
@@ -322,6 +324,18 @@ The model ends at queue insertion and excludes later resource processing and re-
 `TestTenantReplayRemovalBeforeRetry` and `TestTenantRemovalDuringList` cover the two removal windows.
 
 ## Tenant membership under delayed callbacks
+
+`watchreplace` models an update with unchanged generation and content.
+A replacement UID must trigger the same work as a create, subject to tenant membership and package readiness.
+A workflow deletion request must wake the finalizer even when the generation stays the same.
+The model checks filter decisions and excludes queue delivery.
+
+`statecleanup` follows a delayed cleanup worker across two pages of keys.
+A new claimant or a replacement can appear between checks.
+The worker checks the namespace and the deleting UID before each page, then verifies the UID again before removing the finalizer.
+The model checks authorization at each snapshot.
+It does not assume atomicity between Kubernetes and the key store.
+See `TestPurgeBeforeClaimantIsIndexed`, `TestLatePurgePreservesReplacement` and `TestPurgeRechecksClaimantsPerPage`.
 
 `tenantrefresh` follows one dynamic namespace through deletion or termination with a pending finalizer.
 A delayed onboarding callback and two full refreshes can overlap.
@@ -1981,6 +1995,17 @@ are **expected to fail** — each documents why a guard exists:
 - `tenantreplay-drop.cfg` consumes the only notification on error and violates `NoLoss`.
 - `tenantreplay-lookup.cfg` retries a removed tenant without checking the cache and violates `NoStale`.
 - `tenantreplay-list.cfg` enqueues resources after removal during the list and violates `NoStale`.
+- `watchreplace-run.cfg` misses a replacement WorkflowRun and violates `ObserveCreation`.
+- `watchreplace-build.cfg` misses a replacement Package with unchanged content and violates `ObserveCreation`.
+- `watchreplace-publish.cfg` misses a ready replacement and violates `ObserveCreation`.
+- `watchreplace-version.cfg` skips a replacement FunctionVersion and violates `ObserveCreation`.
+- `watchreplace-finalizer.cfg` ignores deletion without a generation change and violates `ObserveDeletion`.
+- `watchreplace-tenant.cfg` admits updates outside the tenant set and violates `Scoped`.
+- `watchreplace-all.cfg` admits routine status writes and violates `Quiet`.
+- `statecleanup-owner.cfg` ignores a replacement UID and violates `CurrentOwnerOnly`.
+- `statecleanup-index.cfg` trusts an incomplete local index and violates `CurrentOwnerOnly`.
+- `statecleanup-once.cfg` reuses the first page decision after ownership changes and violates `CurrentOwnerOnly`.
+- `statecleanup-release.cfg` removes the replacement finalizer and violates `KeepReplacementFinalizer`.
 - `tenantrefresh-order.cfg` publishes an older cache read last and violates `Converged`.
 - `tenantrefresh-callback.cfg` trusts an old onboarding notification and violates `Converged`.
 - `tenantrefresh-termination.cfg` counts a terminating tenant and violates `Converged`.
