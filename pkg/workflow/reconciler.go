@@ -93,13 +93,24 @@ func (r *WorkflowRunReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// invoker and timers are done, and terminal runs fast-exit), so it
 		// must requeue — otherwise the run displays Running forever.
 		r.logger.Error(err, "run status update failed", "run", run.Name, "terminal", s.Terminal != "")
-		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		return r.nextCheck(s, 5*time.Second), nil
 	}
 
 	if s.Terminal != "" {
 		return ctrl.Result{}, nil
 	}
-	return ctrl.Result{RequeueAfter: runResyncInterval}, nil
+	return r.nextCheck(s, runResyncInterval), nil
+}
+
+// A quiet run can have a deadline before the next resync or status
+// retry. If the deadline passed during the write, request an immediate
+// check with a positive duration. A zero duration disables the requeue.
+func (r *WorkflowRunReconciler) nextCheck(s *RunState, interval time.Duration) ctrl.Result {
+	if s.Terminal == "" && s.Spec != nil {
+		remaining := s.deadline().Sub(r.engine.clock())
+		interval = min(interval, max(time.Nanosecond, remaining))
+	}
+	return ctrl.Result{RequeueAfter: interval}
 }
 
 // writeStatus mirrors the fold into the run's status subresource. The log is

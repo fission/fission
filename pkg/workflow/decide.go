@@ -94,11 +94,7 @@ func decide(s *RunState, cancelRequested bool, now time.Time, rand func() float6
 		return one(action{kind: actFailRun})
 	}
 
-	timeout := fv1.DefaultWorkflowTimeout
-	if s.Spec.Timeout != nil {
-		timeout = s.Spec.Timeout.Duration
-	}
-	if now.After(s.StartedAt.Add(timeout)) {
+	if !now.Before(s.deadline()) {
 		return one(action{kind: actTimeoutRun})
 	}
 
@@ -110,6 +106,15 @@ func decide(s *RunState, cancelRequested bool, now time.Time, rand func() float6
 		return decideRegion(s, rand)
 	}
 	return one(decideStep(s, "", s.Current, rand))
+}
+
+// deadline is fixed by RunStarted, including the original spec snapshot.
+func (s *RunState) deadline() time.Time {
+	timeout := fv1.DefaultWorkflowTimeout
+	if s.Spec.Timeout != nil {
+		timeout = s.Spec.Timeout.Duration
+	}
+	return s.StartedAt.Add(timeout)
 }
 
 // decideStep computes the next step-level action for one machine (the main

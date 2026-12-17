@@ -237,6 +237,12 @@ Large step outputs (> 64KiB) are stored as a KV entry (`Scope{Namespace: ns, Own
 
 ### Timers, waits, and backoff
 
+The run deadline uses the timestamp and timeout snapshot from the start event.
+An unfinished run requests its next check by that deadline, even during a long wait or a status retry.
+If the deadline passes during a status write, the controller requests an immediate check.
+The engine treats the deadline as expired at equality and preserves outcomes already reached by the fold.
+Queue delays and storage outages can delay the actual check.
+
 Wait states and retry backoffs must not hold goroutines or in-memory timers (they would die with the pod).
 Both enqueue a delayed message on statestore Queue `wf-timers` (`EnqueueOptions.Delay`); the controller runs a small lease loop that turns fired messages into `TimerFired` events (CAS-appended), which the fold consumes.
 Each machine records the event sequence of its most recent completed wait.
