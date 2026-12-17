@@ -891,7 +891,10 @@ This change leaves archive fetch and upload retries intact.
 
 `fetchrecovery` models a fetcher restart while the pod volume survives.
 The fetcher takes a nonblocking exclusive lock before it writes the directory name into a marker.
-A process exit releases the lock.
+After cleanup, the fetcher explicitly unlocks the marker before closing it.
+A forked child can otherwise retain the lock until it executes a new program.
+After a crash, recovery assumes all descriptors sharing the lock have closed.
+`TestFetchRecoveryInheritedMarker` holds a duplicate descriptor across the explicit unlock.
 Startup skips live requests and directories without a matching marker.
 It checks that the marker in the directory still identifies the locked file before removing payloads.
 `Protected` checks that cleanup leaves active, unrelated and replaced payloads alone.
@@ -2018,6 +2021,7 @@ are **expected to fail** — each documents why a guard exists:
 - `specializeretry-ambiguous.cfg` retries an uncertain response and violates `SingleLoad`.
 - `specializeretry-redirect.cfg` forwards a second load and violates `SingleLoad`.
 - `specializeretry-prepare.cfg` disables a safe preparation retry and violates `PreparationRetry`.
+- `fetchrecovery-inherited.cfg` lets a duplicate descriptor retain the lock and violates `Reclaimed`.
 - `fetchrecovery-active.cfg` ignores the lock and violates `Protected`.
 - `fetchrecovery-foreign.cfg` accepts a missing marker and violates `Protected`.
 - `fetchrecovery-swap.cfg` skips the marker identity check and violates `Protected`.

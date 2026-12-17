@@ -399,7 +399,11 @@ func (fetcher *Fetcher) Fetch(ctx context.Context, pkg *fv1.Package, req Functio
 	}
 	marker, markErr := markStage(stage)
 	if marker != nil {
-		defer marker.Close()
+		defer func() {
+			if err := releaseStage(marker); err != nil {
+				logger.Error(err, "releasing fetch directory lock")
+			}
+		}()
 	}
 	defer func() {
 		root, err := os.OpenRoot(fetcher.sharedVolumePath)

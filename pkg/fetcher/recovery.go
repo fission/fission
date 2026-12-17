@@ -31,8 +31,7 @@ func markStage(stage string) (*os.File, error) {
 		return nil, err
 	}
 	if _, err := marker.WriteString(filepath.Base(stage)); err != nil {
-		marker.Close()
-		return nil, err
+		return nil, errors.Join(err, releaseStage(marker))
 	}
 	return marker, nil
 }
@@ -67,7 +66,7 @@ func recoverStages(volume string) error {
 	return failures
 }
 
-func recoverStage(root *os.Root, name string) error {
+func recoverStage(root *os.Root, name string) (result error) {
 	path := filepath.Join(name, stageMarker)
 	info, err := root.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(name)) {
@@ -77,11 +76,11 @@ func recoverStage(root *os.Root, name string) error {
 	if err != nil {
 		return err
 	}
-	defer marker.Close()
 	locked, err := tryStageLock(marker)
 	if err != nil || !locked {
-		return err
+		return errors.Join(err, marker.Close())
 	}
+	defer func() { result = errors.Join(result, releaseStage(marker)) }()
 	buf := make([]byte, len(name))
 	if _, err := io.ReadFull(marker, buf); err != nil || string(buf) != name {
 		return err

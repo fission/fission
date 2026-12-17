@@ -10,3 +10,5 @@ import "os"
 
 // Leave unmarked stages alone when the platform has no supported lock.
 func tryStageLock(*os.File) (bool, error) { return false, nil }
+
+func releaseStage(marker *os.File) error { return marker.Close() }

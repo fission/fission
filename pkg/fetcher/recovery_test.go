@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -115,7 +116,7 @@ func TestFetchRecoveryOwnership(t *testing.T) {
 	require.NoError(t, os.Symlink(outside, filepath.Join(volume, linkName)))
 	require.NoError(t, recoverStages(volume))
 	require.FileExists(t, payload)
-	require.NoError(t, marker.Close())
+	require.NoError(t, releaseStage(marker))
 	for range 2 {
 		require.NoError(t, recoverStages(volume))
 	}
@@ -154,7 +155,7 @@ func TestFetchRecoveryAfterPartialCleanup(t *testing.T) {
 			require.NoError(t, os.Mkdir(filepath.Join(stage, "unpacked"), 0o700))
 			// Snapshot the volume at the boundary between removing the two payloads.
 			require.NoError(t, os.Remove(filepath.Join(stage, removed)))
-			require.NoError(t, marker.Close())
+			require.NoError(t, releaseStage(marker))
 			require.NoError(t, recoverStages(volume))
 			assert.NoDirExists(t, stage)
 		})
@@ -169,7 +170,7 @@ func TestFetchRecoveryReplacedDirectory(t *testing.T) {
 	marker, err := markStage(stage)
 	require.NoError(t, err)
 	require.NotNil(t, marker)
-	defer marker.Close()
+	defer func() { assert.NoError(t, releaseStage(marker)) }()
 	require.NoError(t, os.Rename(stage, filepath.Join(volume, "moved")))
 	require.NoError(t, os.Mkdir(stage, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(stage, stageMarker), []byte(filepath.Base(stage)), 0o600))
@@ -180,4 +181,24 @@ func TestFetchRecoveryReplacedDirectory(t *testing.T) {
 	defer root.Close()
 	require.NoError(t, cleanStage(root, filepath.Base(stage), marker))
 	assert.FileExists(t, replacement)
+}
+
+func TestFetchRecoveryInheritedMarker(t *testing.T) {
+	t.Parallel()
+	volume := t.TempDir()
+	stage, err := os.MkdirTemp(volume, stagePrefix)
+	require.NoError(t, err)
+	marker, err := markStage(stage)
+	require.NoError(t, err)
+	require.NotNil(t, marker)
+	t.Cleanup(func() { _ = marker.Close() })
+	// A fork can retain this file description until the child execs.
+	duplicate, err := syscall.Dup(int(marker.Fd()))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, syscall.Close(duplicate)) })
+	require.NoError(t, recoverStages(volume))
+	require.DirExists(t, stage)
+	require.NoError(t, releaseStage(marker))
+	require.NoError(t, recoverStages(volume))
+	assert.NoDirExists(t, stage)
 }

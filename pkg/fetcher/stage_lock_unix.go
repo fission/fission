@@ -19,3 +19,9 @@ func tryStageLock(marker *os.File) (bool, error) {
 	}
 	return err == nil, err
 }
+
+// A forked child can retain the open file description until exec.
+// Closing just our descriptor would leave the stage locked in that window.
+func releaseStage(marker *os.File) error {
+	return errors.Join(syscall.Flock(int(marker.Fd()), syscall.LOCK_UN), marker.Close())
+}

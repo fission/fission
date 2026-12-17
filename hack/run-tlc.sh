@@ -360,6 +360,7 @@ for pair in \
   "fetchrecovery-foreign:Protected" \
   "fetchrecovery-swap:Protected" \
   "fetchrecovery-early:Reclaimed" \
+  "fetchrecovery-inherited:Reclaimed" \
   "fetchstage-shared:StableBytes" \
   "fetchstage-race:FirstWins" \
   "fetchstage-blind:FirstWins" \
