@@ -94,3 +94,18 @@ func TestTenantScopedPredicates(t *testing.T) {
 	t.Setenv("FISSION_TENANCY_MODE", "cluster")
 	assert.Len(t, tenantScopedPredicates(base), 2, "cluster: membership predicate appended")
 }
+
+func TestGenerationOrUIDChanged(t *testing.T) {
+	t.Parallel()
+	old := &fv1.Function{UID: "old", Generation: 1}
+	next := old.DeepCopy()
+	p := GenerationOrUIDChanged()
+	update := event.UpdateEvent{ObjectOld: old, ObjectNew: next}
+	next.ResourceVersion = "2"
+	assert.False(t, p.Update(update))
+	next.Generation = 2
+	assert.True(t, p.Update(update))
+	next.Generation = 1
+	next.UID = "new"
+	assert.True(t, p.Update(update))
+}
