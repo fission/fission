@@ -374,6 +374,10 @@ for pair in \
   "localreload-reuse:Isolated" \
   "localreload-lostCleanup:NoOrphans" \
   "localreload-early:Recoverable" \
+  "localwatch-late:Pending" \
+  "localwatch-overflow:Pending" \
+  "localwatch-drain:Coverage" \
+  "localwatch-noise:QuietDeadline" \
   "localreload-keep:ExitOwnership" \
   "localreload-cancel:NoAbandonedCreate" \
   "localreload-bindings:BindingLifetime" \

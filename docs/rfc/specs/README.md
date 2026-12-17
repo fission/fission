@@ -89,6 +89,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `buildfiles.tla` | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pluginorder.tla` | Plugin discovery and alias precedence | CLI |
+| `localwatch.tla` | Source notifications during startup and bursts | CLI, RFC-0018 |
 | `localreload.tla` | Local reload staging, rollback and cleanup | CLI, RFC-0018 |
 | `localbuilder.tla` | Local wrapper approval and image tag changes | CLI |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
@@ -952,6 +953,15 @@ All four advertise one shared alias.
 The `shadow`, `last` and `early` controls probe a hidden copy, overwrite a matching name and select an alias too early.
 The model assumes stable files and successful metadata requests.
 The Go tests also cover repeated directories and canceled discovery.
+
+## Local source watches
+
+`localwatch` checks that the last edit reaches the runtime after changes stop.
+It models three edits, two new directories and a debounce interval of two ticks.
+A pending notification during startup represents an event queued before the CLI starts consuming events.
+The model assumes startup finishes, timer ticks progress, file registration succeeds and reloads succeed.
+The four faults subscribe late, discard a directory event during debounce, ignore queue overflow or let unrelated files delay a reload.
+`localreload` covers failed reloads separately.
 
 ## Local function reloads
 
