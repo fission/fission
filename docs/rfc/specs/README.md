@@ -19,6 +19,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
 | `kafkaready.tla` | Kafka partition offsets at startup | MQ trigger |
 | `mqshutdown.tla` | MQ consumer startup and shutdown during leadership loss | MQ trigger |
+| `kedarepair.tla` | Missing KEDA resources and tenant removal | MQ trigger |
 | `kedachild.tla` | KEDA resource ownership during trigger replacement and cleanup | MQ trigger |
 | `mqconsumer.tla` | Consumer identity across retries and trigger replacement | MQ trigger |
 | `mqstatus.tla` | Subscription status during provider handoff | MQ trigger |
@@ -496,6 +497,22 @@ It excludes delivery failures, rebalances and offset commits.
 
 To test startup, group changes and cancellation, set `FISSION_KAFKA_TEST_BROKER` to a disposable broker that allows topic creation and deletion.
 Run `go test -race -tags=integration -count=1 -run TestKafkaLiveLifecycle ./pkg/mqtrigger/messageQueue/kafka`.
+
+## KEDA recovery
+
+`kedarepair` starts after a successful reconcile of a trigger with authentication.
+One child can disappear without a trigger edit.
+The controller requests a check after five minutes and uses the workqueue retry path on API errors.
+Healthy checks verify ownership and deletion state without reading Secret data.
+They do not compare resource contents or repair arbitrary changes to the child spec.
+
+The model allows one transient failure and assumes weak fairness for scheduled checks.
+`Recovery` requires eventual repair or tenant removal.
+`Quiescence` requires scheduled work to stop after tenant removal.
+`InScope` checks membership at request start.
+Removal during an in-flight API call is outside the model.
+The `watch`, `retry` and `scope` cases omit scheduling, error retries and membership checks respectively.
+Set `Fault` to `"cache"` in a copy of the positive configuration to reproduce the temporal failure when checks trust the cached trigger alone.
 
 ## KEDA child resources
 

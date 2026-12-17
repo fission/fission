@@ -8,16 +8,19 @@ import (
 	"context"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	kedaClient "github.com/kedacore/keda/v2/pkg/generated/clientset/versioned"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/utils"
 )
 
 // scalerReconciler keeps the KEDA objects (ScaledObject, Deployment,
@@ -70,7 +73,42 @@ func (r *scalerReconciler) forgetLastSeen(key types.NamespacedName) {
 	delete(r.lastSeen, key)
 }
 
+// Only the trigger has a watch. Check its children periodically without
+// adding cluster-wide watches for Deployments and KEDA objects.
+const scalerCheckInterval = 5 * time.Minute
+
+func checkScalerChild[T metav1.Object](ctx context.Context, api scalerResource[T], tr *fv1.MessageQueueTrigger, name string) (bool, error) {
+	obj, err := api.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return ownedByTrigger(obj, tr) && obj.GetDeletionTimestamp() == nil, nil
+}
+
+// Avoid fetching secret data or writing resources on a healthy check.
+func (r *scalerReconciler) childrenPresent(ctx context.Context, tr *fv1.MessageQueueTrigger) (bool, error) {
+	if ok, err := checkScalerChild(ctx, r.kubeClient.AppsV1().Deployments(tr.Namespace), tr, tr.Name); err != nil || !ok {
+		return ok, err
+	}
+	api := r.kedaClient.KedaV1alpha1()
+	if ok, err := checkScalerChild(ctx, api.ScaledObjects(tr.Namespace), tr, tr.Name); err != nil || !ok {
+		return ok, err
+	}
+	if tr.Spec.Secret != "" {
+		return checkScalerChild(ctx, api.TriggerAuthentications(tr.Namespace), tr, authTriggerName(tr.Name))
+	}
+	return true, nil
+}
+
 func (r *scalerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// A scheduled check bypasses the watch predicate. Stop after offboarding.
+	if utils.CrdWatchClusterWide() && !utils.DefaultNSResolver().IsTenant(req.Namespace) {
+		r.forgetLastSeen(req.NamespacedName)
+		return ctrl.Result{}, nil
+	}
 	mqt := &fv1.MessageQueueTrigger{}
 	if err := r.client.Get(ctx, req.NamespacedName, mqt); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -89,8 +127,21 @@ func (r *scalerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		r.forgetLastSeen(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
+	var next ctrl.Result
+	if mqt.Spec.MqtKind == MqtKindKeda {
+		next.RequeueAfter = scalerCheckInterval
+	}
 	if old != nil && old.UID == mqt.UID && reflect.DeepEqual(old.Spec, mqt.Spec) {
-		return ctrl.Result{}, nil
+		if mqt.Spec.MqtKind != MqtKindKeda {
+			return ctrl.Result{}, nil
+		}
+		ok, err := r.childrenPresent(ctx, mqt)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if ok {
+			return next, nil
+		}
 	}
 	if err := reconcileKedaObjects(ctx, r.logger, r.kedaClient, r.kubeClient, mqt, r.routerURL); err != nil {
 		// A partial write must be repaired even if the spec reverts before retry.
@@ -98,5 +149,5 @@ func (r *scalerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 	r.setLastSeen(req.NamespacedName, mqt.DeepCopy())
-	return ctrl.Result{}, nil
+	return next, nil
 }

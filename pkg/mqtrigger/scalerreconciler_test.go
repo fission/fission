@@ -25,6 +25,7 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
+	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/loggerfactory"
 )
 
@@ -123,7 +124,9 @@ func TestScalerReconciler(t *testing.T) {
 		_, err = r.Reconcile(t.Context(), req)
 		require.NoError(t, err)
 
-		assert.Empty(t, kc.Actions())
+		for _, a := range kc.Actions() {
+			assert.Equal(t, "get", a.GetVerb())
+		}
 		exists, err := getScaledObject(t, kc)
 		require.NoError(t, err)
 		assert.True(t, exists)
@@ -384,4 +387,89 @@ func TestScalerCleanupOwnership(t *testing.T) {
 		}
 	}
 	t.Fatal("missing guarded deletion")
+}
+
+func TestScalerRepairsMissingResources(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tr := mqtForKind("orders", MqtKindKeda)
+	tr.Spec.Secret = "source"
+	r, kc := newTestScalerReconciler(t, tr)
+	_, err := r.kubeClient.CoreV1().Secrets(tr.Namespace).Create(ctx, &corev1.Secret{
+		Name: tr.Spec.Secret, Namespace: tr.Namespace, Data: map[string][]byte{"clientID": nil},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tr)}
+	check := func() {
+		t.Helper()
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Positive(t, res.RequeueAfter, "the next check must not depend on a trigger edit")
+	}
+	check()
+	kube := r.kubeClient.(*k8sfake.Clientset)
+	kube.ClearActions()
+	kc.ClearActions()
+	check()
+	for _, a := range append(kube.Actions(), kc.Actions()...) {
+		require.Equal(t, "get", a.GetVerb())
+		assert.NotEqual(t, "secrets", a.GetResource().Resource)
+	}
+	dep := r.kubeClient.AppsV1().Deployments(tr.Namespace)
+	scaler := kc.KedaV1alpha1().ScaledObjects(tr.Namespace)
+	auth := kc.KedaV1alpha1().TriggerAuthentications(tr.Namespace)
+	require.NoError(t, dep.Delete(ctx, tr.Name, metav1.DeleteOptions{}))
+	// The workqueue needs the error to retry a failed check.
+	transient := errors.New("temporary API failure")
+	fail := true
+	kube.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if fail {
+			fail = false
+			return true, nil, transient
+		}
+		return false, nil, nil
+	})
+	_, err = r.Reconcile(ctx, req)
+	require.ErrorIs(t, err, transient)
+	check()
+	_, err = dep.Get(ctx, tr.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NoError(t, scaler.Delete(ctx, tr.Name, metav1.DeleteOptions{}))
+	check()
+	_, err = scaler.Get(ctx, tr.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NoError(t, auth.Delete(ctx, authTriggerName(tr.Name), metav1.DeleteOptions{}))
+	check()
+	_, err = auth.Get(ctx, authTriggerName(tr.Name), metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NoError(t, r.client.Delete(ctx, tr))
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Zero(t, res.RequeueAfter)
+}
+
+func TestScalerStopsChecksAfterOffboarding(t *testing.T) {
+	t.Setenv("FISSION_TENANCY_MODE", "dynamic")
+	tr := mqtForKind("orders", MqtKindKeda)
+	tr.Namespace = "scaler-offboarding"
+	resolver := utils.DefaultNSResolver()
+	require.False(t, resolver.IsTenant(tr.Namespace))
+	resolver.AddTenant(tr.Namespace)
+	t.Cleanup(func() { resolver.RemoveTenant(tr.Namespace) })
+	r, kc := newTestScalerReconciler(t, tr)
+	key := client.ObjectKeyFromObject(tr)
+	req := ctrl.Request{NamespacedName: key}
+	res, err := r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Positive(t, res.RequeueAfter)
+	resolver.RemoveTenant(tr.Namespace)
+	kc.ClearActions()
+	kube := r.kubeClient.(*k8sfake.Clientset)
+	kube.ClearActions()
+	res, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	assert.Zero(t, res.RequeueAfter)
+	assert.Nil(t, r.getLastSeen(key))
+	assert.Empty(t, kube.Actions())
+	assert.Empty(t, kc.Actions())
 }
