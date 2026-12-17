@@ -130,6 +130,7 @@ negative_controls=(
   "purgemark-overwrite:KeepNewWrite" \
   "purgemark-replace:KeepNewWrite" \
   "purgemark-any:KeepNewWrite" \
+  "statecleanup-missing:NoPrematureRelease" \
   "statecleanup-owner:CurrentOwnerOnly" \
   "statecleanup-index:CurrentOwnerOnly" \
   "statecleanup-once:CurrentOwnerOnly" \

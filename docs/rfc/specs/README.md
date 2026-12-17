@@ -350,6 +350,9 @@ Each worker then replaces the other worker’s token before that worker can dele
 
 `statecleanup` follows a delayed cleanup worker across two pages of keys.
 A new claimant or a replacement can appear between checks.
+An incomplete store reply must lead to a retry.
+`NoPrematureRelease` prevents the worker from releasing the finalizer on such a reply.
+See `TestPurgeRequiresExplicitEmptyPage` for the HTTP cases.
 The worker checks the namespace and the deleting UID before each page, then verifies the UID again before removing the finalizer.
 The model checks authorization at each snapshot.
 It does not assume atomicity between Kubernetes and the key store.
@@ -2026,6 +2029,7 @@ are **expected to fail** — each documents why a guard exists:
 - `purgemark-overwrite.cfg` keeps the mark on overwrite and violates `KeepNewWrite`.
 - `purgemark-replace.cfg` copies the mark to a replacement and violates `KeepNewWrite`.
 - `purgemark-any.cfg` accepts a later batch’s mark and violates `KeepNewWrite`.
+- `statecleanup-missing.cfg` treats a missing mark as an empty page and violates `NoPrematureRelease`.
 - `statecleanup-owner.cfg` ignores a replacement UID and violates `CurrentOwnerOnly`.
 - `statecleanup-index.cfg` trusts an incomplete local index and violates `CurrentOwnerOnly`.
 - `statecleanup-once.cfg` reuses the first page decision after ownership changes and violates `CurrentOwnerOnly`.
