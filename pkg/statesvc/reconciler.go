@@ -149,16 +149,21 @@ func (r *functionStateReconciler) canPurge(ctx context.Context, observed *fv1.Fu
 
 func (r *functionStateReconciler) purgeKeyspace(ctx context.Context, fn *fv1.Function) error {
 	scope := statestore.Scope{Namespace: fn.Namespace, Owner: StateOwner, Keyspace: fn.Spec.State.EffectiveKeyspace(fn.Name)}
+	purge, ok := r.kv.(statestore.PurgeKV)
+	if !ok {
+		return statestore.ErrCapabilityUnavailable
+	}
 	for {
-		kp, err := r.kv.List(ctx, scope, "", statestore.Page{Limit: 500})
+		mark, err := purge.MarkForPurge(ctx, scope)
 		if err != nil {
 			return err
 		}
-		if len(kp.Keys) == 0 {
+		if mark == "" {
 			return nil
 		}
-		// Recheck after listing each page. Another replica may have
-		// finished deletion while this worker was waiting on storage.
+		// Mark before taking the ownership snapshot. A new claimant is
+		// either visible in the snapshot or its writes clear the mark.
+		// Never retry a deletion with a mark from a previous page.
 		ok, err := r.canPurge(ctx, fn, scope.Keyspace)
 		if err != nil {
 			return err
@@ -167,10 +172,8 @@ func (r *functionStateReconciler) purgeKeyspace(ctx context.Context, fn *fv1.Fun
 			r.logger.Info("skipping state purge after ownership check", "function", fn.Name, "namespace", fn.Namespace, "keyspace", scope.Keyspace)
 			return nil
 		}
-		for _, key := range kp.Keys {
-			if err := r.kv.Delete(ctx, scope, key, 0); err != nil {
-				return err
-			}
+		if err := purge.DeleteMarked(ctx, scope, mark); err != nil {
+			return err
 		}
 	}
 }

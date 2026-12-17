@@ -7,6 +7,7 @@ package statesvc
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -150,15 +151,16 @@ func TestReconcilerSharedKeyspaceSkipsPurge(t *testing.T) {
 	assert.True(t, r.index.Known("ns", "shared"))
 }
 
-// erroringKV wraps a KVStore and fails List, to exercise the purge-failure
+// erroringKV wraps a KVStore and fails deletion, to exercise the purge-failure
 // path that must KEEP the finalizer (never silently orphan keyspace data).
 type erroringKV struct {
 	statestore.KVStore
-	listErr error
+	statestore.PurgeKV
+	deleteErr error
 }
 
-func (e erroringKV) List(ctx context.Context, s statestore.Scope, prefix string, page statestore.Page) (statestore.KeyPage, error) {
-	return statestore.KeyPage{}, e.listErr
+func (e erroringKV) DeleteMarked(context.Context, statestore.Scope, string) error {
+	return e.deleteErr
 }
 
 func TestReconcilerPurgeFailureKeepsFinalizer(t *testing.T) {
@@ -168,7 +170,9 @@ func TestReconcilerPurgeFailureKeepsFinalizer(t *testing.T) {
 	r, c, kv := newTestReconciler(t, fn)
 	reconcile(t, r, "f1", "ns")
 	seedKeys(t, kv, "ns", "carts", "a")
-	r.kv = erroringKV{KVStore: kv, listErr: errors.New("statestore unavailable")}
+	purge, ok := kv.(statestore.PurgeKV)
+	require.True(t, ok)
+	r.kv = erroringKV{KVStore: kv, PurgeKV: purge, deleteErr: errors.New("statestore unavailable")}
 
 	require.NoError(t, c.Delete(t.Context(), fn))
 	_, err := r.Reconcile(t.Context(), ctrl.Request{Name: "f1", Namespace: "ns"})
@@ -177,6 +181,10 @@ func TestReconcilerPurgeFailureKeepsFinalizer(t *testing.T) {
 	got := &fv1.Function{}
 	require.NoError(t, c.Get(t.Context(), types.NamespacedName{Name: "f1", Namespace: "ns"}, got))
 	assert.Contains(t, got.Finalizers, stateFinalizer, "finalizer retained so data is never silently orphaned")
+	assert.Equal(t, 1, keyCount(t, kv, "ns", "carts"))
+	r.kv = kv
+	reconcile(t, r, fn.Name, fn.Namespace)
+	assert.Zero(t, keyCount(t, kv, "ns", "carts"))
 }
 
 func TestReconcilerNotFoundDropsIndexEntry(t *testing.T) {
@@ -219,19 +227,19 @@ func TestLatePurgePreservesReplacement(t *testing.T) {
 }
 
 type claimOnNextPage struct {
+	statestore.PurgeKV
 	statestore.KVStore
 	client client.Client
 	pages  int
 }
 
-func (q *claimOnNextPage) List(ctx context.Context, scope statestore.Scope, prefix string, page statestore.Page) (statestore.KeyPage, error) {
+func (q *claimOnNextPage) MarkForPurge(ctx context.Context, scope statestore.Scope) (string, error) {
 	q.pages++
-	page.Limit = 1
-	keys, err := q.KVStore.List(ctx, scope, prefix, page)
+	mark, err := q.PurgeKV.MarkForPurge(ctx, scope)
 	if q.pages == 2 && err == nil {
 		err = q.client.Create(ctx, stateFn("next", scope.Namespace, &fv1.StateConfig{Keyspace: scope.Keyspace}))
 	}
-	return keys, err
+	return mark, err
 }
 
 func TestPurgeRechecksClaimantsPerPage(t *testing.T) {
@@ -239,8 +247,12 @@ func TestPurgeRechecksClaimantsPerPage(t *testing.T) {
 	fn := stateFn("owner", "ns", &fv1.StateConfig{})
 	fn.Finalizers = []string{stateFinalizer}
 	r, c, kv := newTestReconciler(t, fn)
-	seedKeys(t, kv, "ns", "owner", "a", "b")
-	paged := &claimOnNextPage{KVStore: kv, client: c}
+	for i := range statestore.PurgePageSize + 1 {
+		seedKeys(t, kv, "ns", "owner", strconv.Itoa(i))
+	}
+	purge, ok := kv.(statestore.PurgeKV)
+	require.True(t, ok)
+	paged := &claimOnNextPage{KVStore: kv, PurgeKV: purge, client: c}
 	r.kv = paged
 	require.NoError(t, c.Delete(t.Context(), fn))
 	reconcile(t, r, fn.Name, fn.Namespace)
@@ -269,4 +281,45 @@ func TestOwnershipLookupFailureKeepsFinalizer(t *testing.T) {
 	var got fv1.Function
 	require.NoError(t, c.Get(t.Context(), key, &got))
 	assert.Contains(t, got.Finalizers, stateFinalizer)
+}
+
+type afterOwnershipSnapshot struct {
+	client.Reader
+	after func()
+}
+
+func (r *afterOwnershipSnapshot) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	err := r.Reader.List(ctx, list, opts...)
+	if err == nil && r.after != nil {
+		r.after()
+		r.after = nil
+	}
+	return err
+}
+
+func TestPurgePreservesWriteAfterOwnershipSnapshot(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"overwrite", "recreate"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			fn := stateFn("owner", "ns", &fv1.StateConfig{})
+			fn.Finalizers = []string{stateFinalizer}
+			r, c, kv := newTestReconciler(t, fn)
+			scope := statestore.Scope{Namespace: "ns", Owner: StateOwner, Keyspace: "owner"}
+			seedKeys(t, kv, "ns", "owner", "order")
+			require.NoError(t, c.Delete(ctx, fn))
+			r.apiReader = &afterOwnershipSnapshot{Reader: c, after: func() {
+				require.NoError(t, c.Create(ctx, stateFn("next", "ns", &fv1.StateConfig{Keyspace: "owner"})))
+				if mode == "recreate" {
+					require.NoError(t, kv.Delete(ctx, scope, "order", 0))
+				}
+				require.NoError(t, kv.Set(ctx, scope, "order", []byte("new"), statestore.SetOptions{}))
+			}}
+			reconcile(t, r, fn.Name, fn.Namespace)
+			got, err := kv.Get(ctx, scope, "order")
+			require.NoError(t, err)
+			assert.Equal(t, []byte("new"), got.Data)
+		})
+	}
 }

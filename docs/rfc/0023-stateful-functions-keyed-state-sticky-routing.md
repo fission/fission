@@ -177,12 +177,23 @@ Sticky routing changes endpoint *selection order* only for opted-in functions on
 
 The state service normally purges the keyspace before releasing the Function finalizer.
 Set `fission.io/state-retain: "true"` before deletion to keep the data.
-Before deleting each page of keys, the worker lists Functions directly from Kubernetes in the same namespace.
+The worker marks up to 500 live keys with a fresh token.
+It then lists Functions directly from Kubernetes in the same namespace.
 It checks the deleting UID, generation, keyspace, finalizer and retention annotation, and skips deletion if another live Function claims the keyspace.
-An ownership lookup failure keeps the finalizer for retry.
+The store deletes only keys that still have this token.
+Each write clears the token, including a write that reuses version one after deletion or expiry.
+A retry replaces any abandoned mark.
+An ownership lookup or store failure keeps the finalizer for retry.
 Kubernetes and the key store do not share a transaction.
-A claim made after the page check cannot protect that page.
+A new claim after the ownership check protects new writes but can still lose unchanged keys on that page.
 For a handoff, set retention before deleting the old Function.
+
+Upgrade the state store before the state service.
+The internal HTTP API adds `POST /v1/kv/mark-for-purge` and `POST /v1/kv/delete-marked`.
+A store without these operations can delay Function deletion.
+SQL migration 3 adds a nullable mark and a trigger that clears it even for earlier writers.
+Older cleanup workers can still delete unconditionally.
+Wait for all state service replicas to finish the upgrade before relying on this protection.
 
 ## Open questions
 
