@@ -6,6 +6,8 @@ package statesvc
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -16,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/statestore"
@@ -53,6 +56,35 @@ type functionStateReconciler struct {
 	apiReader client.Reader // uncached ownership and finalizer checks
 	index     *FunctionIndex
 	kv        statestore.KVStore // scoped store; purge respects no quota (deletes only)
+}
+
+// withInitialIndex serializes the initial snapshot with normal reconciles.
+// A failed cache read leaves readiness false and the queue retries the key.
+func (r *functionStateReconciler) withInitialIndex(cache client.Reader, isTenant func(string) bool, ready *atomic.Bool) ctrlreconcile.Func {
+	var mu sync.Mutex
+	initialize := func(ctx context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if ready.Load() {
+			return nil
+		}
+		if err := r.index.seed(ctx, cache, isTenant); err != nil {
+			return err
+		}
+		ready.Store(true)
+		return nil
+	}
+	return func(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+		if !ready.Load() {
+			if err := initialize(ctx); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if req == (ctrl.Request{}) {
+			return ctrl.Result{}, nil
+		}
+		return r.Reconcile(ctx, req)
+	}
 }
 
 func (r *functionStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

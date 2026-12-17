@@ -5,10 +5,12 @@
 package statesvc
 
 import (
+	"context"
 	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/statestore"
@@ -46,6 +48,22 @@ func NewFunctionIndex() *FunctionIndex {
 		byFn:  make(map[types.NamespacedName]fnState),
 		byRef: make(map[keyspaceRef]map[types.NamespacedName]struct{}),
 	}
+}
+
+// seed reads the manager cache once at startup. In dynamic mode the
+// cache also contains Functions outside the tenant set.
+func (ix *FunctionIndex) seed(ctx context.Context, cache client.Reader, isTenant func(string) bool) error {
+	var functions fv1.FunctionList
+	if err := cache.List(ctx, &functions); err != nil {
+		return err
+	}
+	for i := range functions.Items {
+		fn := &functions.Items[i]
+		if fn.Spec.State != nil && fn.DeletionTimestamp.IsZero() && isTenant(fn.Namespace) {
+			ix.Upsert(client.ObjectKeyFromObject(fn), fn.Spec.State)
+		}
+	}
+	return nil
 }
 
 // Upsert records fn's StateConfig (which must be non-nil).

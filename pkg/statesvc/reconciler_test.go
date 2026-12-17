@@ -392,3 +392,60 @@ func TestPurgeRequiresExplicitEmptyPage(t *testing.T) {
 		})
 	}
 }
+
+func TestInitialStateIndex(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	deleting := stateFn("gone", "ns", &fv1.StateConfig{})
+	deleting.Finalizers = []string{stateFinalizer}
+	r, c, _ := newTestReconciler(t, deleting,
+		stateFn("loose", "ns", &fv1.StateConfig{Keyspace: "shared", MaxKeys: 100}),
+		stateFn("strict", "ns", &fv1.StateConfig{Keyspace: "shared", MaxKeys: 4}),
+		stateFn("opted-out", "ns", nil),
+		stateFn("outside", "other", &fv1.StateConfig{}))
+	require.NoError(t, c.Delete(ctx, deleting))
+	var ready atomic.Bool
+	worker := r.withInitialIndex(c, func(ns string) bool { return ns == "ns" }, &ready)
+	_, err := worker.Reconcile(ctx, ctrl.Request{})
+	require.NoError(t, err)
+	require.True(t, ready.Load())
+	assert.True(t, r.index.Known("ns", "shared"))
+	assert.Equal(t, int64(4), r.index.Resolve(statestore.Scope{Namespace: "ns", Keyspace: "shared"}).MaxKeys)
+	assert.False(t, r.index.Known("ns", "gone"))
+	assert.False(t, r.index.Known("ns", "opted-out"))
+	assert.False(t, r.index.Known("other", "outside"))
+}
+
+type failFirstSnapshot struct {
+	client.Reader
+	calls atomic.Int32
+}
+
+func (f *failFirstSnapshot) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if f.calls.Add(1) == 1 {
+		return assert.AnError
+	}
+	return f.Reader.List(ctx, list, opts...)
+}
+
+func TestInitialStateIndexRetryAndReplay(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	r, _, _ := newTestReconciler(t, stateFn("fn", "ns", &fv1.StateConfig{Keyspace: "new"}))
+	_, cache, _ := newTestReconciler(t, stateFn("fn", "ns", &fv1.StateConfig{Keyspace: "old"}))
+	var ready atomic.Bool
+	reads := &failFirstSnapshot{Reader: cache}
+	worker := r.withInitialIndex(reads, func(string) bool { return true }, &ready)
+	_, err := worker.Reconcile(ctx, ctrl.Request{})
+	require.ErrorIs(t, err, assert.AnError)
+	require.False(t, ready.Load())
+	// A normal request can win the retry before the empty request.
+	_, err = worker.Reconcile(ctx, ctrl.Request{Name: "fn", Namespace: "ns"})
+	require.NoError(t, err)
+	require.True(t, ready.Load())
+	_, err = worker.Reconcile(ctx, ctrl.Request{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), reads.calls.Load())
+	assert.True(t, r.index.Known("ns", "new"))
+	assert.False(t, r.index.Known("ns", "old"))
+}

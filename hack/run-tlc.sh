@@ -130,6 +130,10 @@ negative_controls=(
   "purgemark-overwrite:KeepNewWrite" \
   "purgemark-replace:KeepNewWrite" \
   "purgemark-any:KeepNewWrite" \
+  "stateindex-manager:ReadyHasClaim" \
+  "stateindex-failed:ReadyHasClaim" \
+  "stateindex-early:KeepNewerClaim" \
+  "stateindex-parallel:KeepNewerClaim" \
   "statecleanup-missing:NoPrematureRelease" \
   "statecleanup-owner:CurrentOwnerOnly" \
   "statecleanup-index:CurrentOwnerOnly" \

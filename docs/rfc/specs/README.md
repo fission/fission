@@ -34,6 +34,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
 | `purgeprogress.tla` | Concurrent cleanup of the last key after a worker stops | RFC-0023 State service |
 | `purgemark.tla` | State cleanup racing with writes and a second worker | RFC-0023 State service |
+| `stateindex.tla` | State API readiness and initial Function index | RFC-0023 State service |
 | `statecleanup.tla` | State ownership checks before each purge page and finalizer release | RFC-0023 State service |
 | `watchreplace.tla` | Replacement events during an informer relist | Controller, builder, workflow and versioning watches |
 | `quota.tla` | Keyspace quota under concurrent writers: check-then-act vs atomic reserve+commit against a `MaxKeys` budget | RFC-0023 `statesvc` scoped KV quota (invariant S3) |
@@ -347,6 +348,12 @@ Weak fairness requires each surviving worker to keep taking enabled steps.
 `Finish` requires eventual removal.
 To reproduce the old cycle locally, set `Steal = TRUE` and omit `INVARIANT NoMiss` in a copy of the positive configuration.
 Each worker then replaces the other worker’s token before that worker can delete the key.
+
+`stateindex` models two workers and a cached Function whose keyspace changes.
+The first successful snapshot publishes readiness.
+A failed list permits a retry, and ordinary reconciliation waits for initialization.
+The model checks that late startup work cannot replace an applied update.
+It assumes that the Function watch already queues changes.
 
 `statecleanup` follows a delayed cleanup worker across two pages of keys.
 A new claimant or a replacement can appear between checks.
@@ -2029,6 +2036,10 @@ are **expected to fail** — each documents why a guard exists:
 - `purgemark-overwrite.cfg` keeps the mark on overwrite and violates `KeepNewWrite`.
 - `purgemark-replace.cfg` copies the mark to a replacement and violates `KeepNewWrite`.
 - `purgemark-any.cfg` accepts a later batch’s mark and violates `KeepNewWrite`.
+- `stateindex-manager.cfg` publishes readiness when the manager starts and violates `ReadyHasClaim`.
+- `stateindex-failed.cfg` publishes readiness after a failed list and violates `ReadyHasClaim`.
+- `stateindex-early.cfg` allows a reconcile before initialization and violates `KeepNewerClaim`.
+- `stateindex-parallel.cfg` allows a second snapshot to overwrite a newer claim and violates `KeepNewerClaim`.
 - `statecleanup-missing.cfg` treats a missing mark as an empty page and violates `NoPrematureRelease`.
 - `statecleanup-owner.cfg` ignores a replacement UID and violates `CurrentOwnerOnly`.
 - `statecleanup-index.cfg` trusts an incomplete local index and violates `CurrentOwnerOnly`.

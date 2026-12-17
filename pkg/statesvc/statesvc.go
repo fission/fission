@@ -22,10 +22,11 @@ import (
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	hmacauth "github.com/fission/fission/pkg/auth/hmac"
@@ -34,6 +35,7 @@ import (
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 	"github.com/fission/fission/pkg/statestore"
 	"github.com/fission/fission/pkg/statesvc/stateapi"
+	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/crmanager"
 	"github.com/fission/fission/pkg/utils/httpserver"
 	"github.com/fission/fission/pkg/utils/metrics"
@@ -62,7 +64,7 @@ type Options struct {
 
 // Start runs the statesvc head: a non-leader-elected Function-informed
 // manager (every replica needs its own FunctionIndex, like mcp) plus the
-// authenticated state API. /readyz gates on the Function cache sync AND a
+// authenticated state API. /readyz gates on the initial Function index and a
 // store ping, so a warming replica is never added to the Service.
 func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger logr.Logger,
 	mgr *errgroup.Group, opts Options) error {
@@ -150,21 +152,19 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// falling behind under load lets a fast create→delete race the finalizer in
 	// before it lands, orphaning the keyspace. Concurrency keeps the add ahead
 	// of realistic deletes; reconciles are still serialized per Function key.
-	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.Function{}, r, "statesvc-function", stateReconcileConcurrency,
+	// Workers start after the Function watch is attached. Enqueue an empty
+	// request so a replica with no Functions also initializes its index.
+	var indexReady atomic.Bool
+	worker := r.withInitialIndex(crMgr.GetCache(), utils.DefaultNSResolver().IsTenant, &indexReady)
+	sources := []source.TypedSource[ctrl.Request]{
+		source.Func(func(_ context.Context, q workqueue.TypedRateLimitingInterface[ctrl.Request]) error {
+			q.Add(ctrl.Request{})
+			return nil
+		}),
+	}
+	if err := controller.RegisterTenantScopedWithRawSources(crMgr, &fv1.Function{}, worker, "statesvc-function", stateReconcileConcurrency, sources,
 		predicate.Or(controller.GenerationOrUIDChanged(), deletionTimestampPredicate)); err != nil {
 		return fmt.Errorf("error registering statesvc function reconciler: %w", err)
-	}
-
-	// cacheSynced flips once the manager starts runnables (after cache sync):
-	// serving before the index is populated would 403 every known keyspace.
-	var cacheSynced atomic.Bool
-	if err := crMgr.Add(manager.RunnableFunc(func(rctx context.Context) error {
-		cacheSynced.Store(true)
-		logger.Info("statesvc function cache synced; serving state API")
-		<-rctx.Done()
-		return nil
-	})); err != nil {
-		return fmt.Errorf("adding statesvc readiness runnable: %w", err)
 	}
 	// readyz pings the backing store, but with a hard bound: the kubelet probe
 	// times out at 1s and fires every 5s, so an unbounded Ping against a slow
@@ -173,7 +173,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// pressure, liveness). The bound keeps a transient statestore hiccup from
 	// taking statesvc down with it.
 	ready := func() bool {
-		if !cacheSynced.Load() {
+		if !indexReady.Load() {
 			return false
 		}
 		pingCtx, cancel := context.WithTimeout(ctx, pingTimeout)
