@@ -11,6 +11,9 @@ The specs are the design source of truth for these protocols: change the protoco
 | `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
 | `quota.tla` | Keyspace quota under concurrent writers: check-then-act vs atomic reserve+commit against a `MaxKeys` budget | RFC-0023 `statesvc` scoped KV quota (invariant S3) |
 | `aliasgc.tla` | Retention-GC vs alias-create race: two-phase sweep, delete-time alias re-check | RFC-0025 versions/aliases GC (invariants V2/V3) |
+| `routeowner.tla` | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
+| `aliasowner.tla` | Alias resolution across Function replacement | RFC-0025 |
+| `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
 
 ## RFC-0024 async dispatcher
 
@@ -64,3 +67,55 @@ are **expected to fail** — each documents why a guard exists:
 ## CI
 
 Phase-1 PRs of RFC-0021/0022 add a `tlc` job (pinned tla2tools version, both green configs plus an assertion that the unguarded config fails) so the specs cannot rot silently.
+
+## Route ownership after Function replacement
+
+`routeowner` starts with live and pinned routes.
+The Function disappears or a replacement takes its name at the same generation.
+An event or a resync must refresh both live handlers and remove the old version and alias routes.
+A suffix already registered for the new UID must survive the old owner's cleanup.
+
+The model assumes a settled informer snapshot for each pass.
+It excludes concurrent writes during the pass and the time before the mux swap.
+`TestRouteFunctionRecreation` covers deletion, combined events and resync.
+`TestReplaceSameGenerationHandlers` checks handler swaps.
+`TestOwnedFunctionKeepsNewSuffix` checks the ordering of route registration and cleanup.
+
+- `routeowner-public.cfg` keeps the old trigger handler and violates `PublicCurrent`.
+- `routeowner-internal.cfg` keeps the old internal handler and violates `InternalCurrent`.
+- `routeowner-pin.cfg` projects an old snapshot onto the replacement and violates `DropPin`.
+- `routeowner-suffix.cfg` leaves an old internal route and violates `DropSuffix`.
+- `routeowner-fresh.cfg` removes a replacement's route and violates `KeepFresh`.
+
+## Version ownership during alias resolution
+
+`aliasowner` starts with a name or digest pin to version 9 of Function A.
+Function B reuses the name and has version 1 with the same digest.
+The model also checks deletion without replacement.
+A positive resolution must belong to the live Function.
+A digest pin must find B's version even when A's sequence number is higher.
+A failed lookup retains the previous version name with a false condition.
+The model assumes a successful reconciliation after each delivered event.
+It excludes secondary traffic weights and garbage collection.
+`TestAliasResolutionAfterFunctionReplacement` covers both pin types.
+`TestAliasOwnerAppears` checks the Function watch mapping.
+`TestRouteFunctionRecreation` checks a retained snapshot on a cluster.
+
+- `aliasowner-name.cfg` accepts a stale name pin and violates `Owned`.
+- `aliasowner-digest.cfg` selects a higher sequence from the old Function and violates `Owned`.
+- `aliasowner-watch.cfg` misses the owner change and violates `Owned`.
+
+## Refreshing alias handlers
+
+`aliasrefresh` keeps both version snapshots fixed.
+It varies the live Function's sticky key and the UID of an alias whose replacement changes the traffic split.
+Both listeners must use the current settings after event processing or a full resync.
+The model assumes successful cache reads and one settled change.
+It excludes overlapping reconciles, hash collisions, and request scheduling.
+`TestAliasHandlerRefresh` exercises both update paths.
+`TestAliasStickyStability` switches the live query parameter on a cluster with two keys that select different versions.
+
+- `aliasrefresh-cascade.cfg` omits the internal alias update on a Function event and violates `StickyCurrent`.
+- `aliasrefresh-sticky.cfg` ignores the live generation and violates `StickyCurrent`.
+- `aliasrefresh-internal.cfg` ignores alias replacement on the internal listener and violates `SplitCurrent`.
+- `aliasrefresh-public.cfg` ignores alias replacement on the public listener and violates `PublicCurrent`.

@@ -8,6 +8,14 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
 
+// OwnedBy reports whether a snapshot belongs to this incarnation of a
+// Function. Older generations remain valid pins, but a name can be reused
+// before garbage collection has removed the previous owner's versions.
+func OwnedBy(v *fv1.FunctionVersion, fn *fv1.Function) bool {
+	return fn.UID != "" && v.Namespace == fn.Namespace &&
+		v.Spec.FunctionName == fn.Name && v.Spec.FunctionUID == fn.UID
+}
+
 // VersionedFunction projects live onto one of its immutable FunctionVersion
 // snapshots: an in-memory Function reflecting v's spec, generation, and
 // identity label, for callers (executor, router) that need to address a

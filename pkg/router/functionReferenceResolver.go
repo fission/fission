@@ -64,6 +64,8 @@ type (
 		// split) bumps only alias.Generation, and must land as a
 		// HandlerSwapped on every consuming trigger, never a NoChange.
 		AliasGens map[string]int64
+		// A replacement alias may restart at the same generation with a different split.
+		AliasUID types.UID
 		// stickySource is the Function whose Spec.State.Sticky config governs
 		// RFC-0023 sticky routing for this result (RFC-0025 Task 5).
 		//
@@ -221,9 +223,9 @@ func (frr *functionReferenceResolver) resolveVersionWithLive(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	if v.Spec.FunctionName != name {
-		return nil, fmt.Errorf("function version %s/%s belongs to function %q, not %q: %w",
-			namespace, version, v.Spec.FunctionName, name, errFunctionNotFound)
+	if !versioning.OwnedBy(v, live) {
+		return nil, fmt.Errorf("function version %s/%s does not belong to the current function %q: %w",
+			namespace, version, name, errFunctionNotFound)
 	}
 
 	return versioning.VersionedFunction(live, v), nil
@@ -303,6 +305,7 @@ func (frr *functionReferenceResolver) resolveByAlias(ctx context.Context, namesp
 
 	if alias.Spec.Weight == nil {
 		rr := singleFunctionResult(primaryKey, primary)
+		rr.AliasUID = alias.UID
 		rr.AliasGens = map[string]int64{ref.Alias: alias.Generation}
 		rr.stickySource = live
 		return rr, nil
@@ -333,6 +336,7 @@ func (frr *functionReferenceResolver) resolveByAlias(ctx context.Context, namesp
 			{name: primaryKey, weight: weight, sumPrefix: weight},
 			{name: secondaryKey, weight: 100 - weight, sumPrefix: 100},
 		},
+		AliasUID:     alias.UID,
 		AliasGens:    map[string]int64{ref.Alias: alias.Generation},
 		stickySource: live,
 	}
