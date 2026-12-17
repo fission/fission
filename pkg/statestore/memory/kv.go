@@ -188,6 +188,13 @@ func (s *Store) MarkForPurge(_ context.Context, scope statestore.Scope) (string,
 		if k.ns != scope.Namespace || k.owner != scope.Owner || k.keyspace != scope.Keyspace || e.expired(now) {
 			continue
 		}
+		if e.purgeMark != "" {
+			// Resume an existing batch or leave it for the next call.
+			if mark == "" {
+				return e.purgeMark, nil
+			}
+			continue
+		}
 		if mark == "" {
 			mark = rand.Text()
 		}

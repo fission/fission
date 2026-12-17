@@ -177,12 +177,14 @@ Sticky routing changes endpoint *selection order* only for opted-in functions on
 
 The state service normally purges the keyspace before releasing the Function finalizer.
 Set `fission.io/state-retain: "true"` before deletion to keep the data.
-The worker marks up to 500 live keys with a fresh token.
+The worker resumes a marked batch or marks up to 500 live keys with a fresh token.
+Workers can share a batch so that they do not invalidate each other’s work.
+The store never adds keys to an existing batch.
 It then lists Functions directly from Kubernetes in the same namespace.
 It checks the deleting UID, generation, keyspace, finalizer and retention annotation, and skips deletion if another live Function claims the keyspace.
 The store deletes only keys that still have this token.
 Each write clears the token, including a write that reuses version one after deletion or expiry.
-A retry replaces any abandoned mark.
+A retry can finish an abandoned batch after a new ownership check.
 An ownership lookup or store failure keeps the finalizer for retry.
 Kubernetes and the key store do not share a transaction.
 A new claim after the ownership check protects new writes but can still lose unchanged keys on that page.

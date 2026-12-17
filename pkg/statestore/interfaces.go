@@ -26,8 +26,9 @@ type KVStore interface {
 const PurgePageSize = 500
 
 // PurgeKV guards cleanup across an external ownership check. MarkForPurge
-// marks up to PurgePageSize live entries with a fresh token, returning "" if empty.
-// A write or a new mark invalidates the old token for that entry. Public
+// returns a token for up to PurgePageSize live entries, or "" if empty.
+// Workers may share an existing batch. Never replace a live mark or add
+// entries to a previously issued token. Each write clears the mark. Public
 // versions alone cannot do this because recreation starts at version one.
 // DeleteMarked is idempotent and never deletes an unmarked entry.
 type PurgeKV interface {

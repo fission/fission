@@ -39,6 +39,58 @@ var confScope = statestore.Scope{Namespace: "ns", Owner: "function/conf", Keyspa
 // in-process drivers.
 func RunConformance(t *testing.T, newCaps Factory) {
 	t.Helper()
+	t.Run("PurgeProgress", func(t *testing.T) {
+		ctx := t.Context()
+		kv := kvOrSkip(t, newCaps)
+		p, ok := kv.(statestore.PurgeKV)
+		require.True(t, ok)
+		require.NoError(t, kv.Set(ctx, confScope, "last", []byte("v"), statestore.SetOptions{}))
+		// Both replicas observe the same unclaimed keyspace. Interleave
+		// A.mark, B.mark, A.delete, A.mark, B.delete, B.mark, ...
+		pending, err := p.MarkForPurge(ctx, confScope)
+		require.NoError(t, err)
+		require.NotEmpty(t, pending)
+		for range 4 {
+			next, err := p.MarkForPurge(ctx, confScope)
+			require.NoError(t, err)
+			require.NoError(t, p.DeleteMarked(ctx, confScope, pending))
+			if next == "" {
+				break
+			}
+			pending = next
+		}
+		_, err = kv.Get(ctx, confScope, "last")
+		require.ErrorIs(t, err, statestore.ErrNotFound, "alternating cleanup workers never removed the last key")
+	})
+	t.Run("ConcurrentPurge", func(t *testing.T) {
+		ctx := t.Context()
+		kv := kvOrSkip(t, newCaps)
+		p, ok := kv.(statestore.PurgeKV)
+		require.True(t, ok)
+		require.NoError(t, kv.Set(ctx, confScope, "last", []byte("v"), statestore.SetOptions{}))
+		// All workers must observe the same batch even if they race to create it.
+		var workers sync.WaitGroup
+		var marks [4]string
+		var errs [4]error
+		start := make(chan struct{})
+		for i := range marks {
+			workers.Go(func() {
+				<-start
+				marks[i], errs[i] = p.MarkForPurge(ctx, confScope)
+			})
+		}
+		close(start)
+		workers.Wait()
+		for i, mark := range marks {
+			require.NoError(t, errs[i])
+			require.NotEmpty(t, mark)
+			assert.Equal(t, marks[0], mark)
+		}
+		// Any surviving worker can finish the page without the creator.
+		require.NoError(t, p.DeleteMarked(ctx, confScope, marks[1]))
+		_, err := kv.Get(ctx, confScope, "last")
+		require.ErrorIs(t, err, statestore.ErrNotFound)
+	})
 	t.Run("PurgeKV", func(t *testing.T) { runPurge(t, newCaps) })
 	t.Run("KV", func(t *testing.T) { runKV(t, newCaps) })
 	t.Run("EventLog", func(t *testing.T) { runEventLog(t, newCaps) })
@@ -130,8 +182,7 @@ func runPurge(t *testing.T, newCaps Factory) {
 	mark, err := p.MarkForPurge(ctx, s)
 	require.NoError(t, err)
 	require.NotEmpty(t, mark)
-	require.NotEqual(t, old, mark)
-	require.NoError(t, p.DeleteMarked(ctx, s, old))
+	require.Equal(t, old, mark, "another replica must not invalidate the outstanding batch")
 	require.NoError(t, p.DeleteMarked(ctx, other, mark))
 	require.ErrorIs(t, p.DeleteMarked(ctx, s, ""), statestore.ErrVersionConflict)
 	_, err = kv.Get(ctx, s, "unchanged")
@@ -140,6 +191,9 @@ func runPurge(t *testing.T, newCaps Factory) {
 	require.NoError(t, kv.Delete(ctx, s, "replace", 0))
 	set(s, "replace")
 	set(s, "new")
+	// A later mark must never extend an existing token to new writes.
+	_, err = p.MarkForPurge(ctx, s)
+	require.NoError(t, err)
 	for range 2 {
 		require.NoError(t, p.DeleteMarked(ctx, s, mark))
 	}
@@ -150,6 +204,13 @@ func runPurge(t *testing.T, newCaps Factory) {
 		require.NoError(t, err, key)
 		assert.Equal(t, []byte("same"), v.Data)
 	}
+	next, err := p.MarkForPurge(ctx, s)
+	require.NoError(t, err)
+	require.NotEmpty(t, next)
+	require.NotEqual(t, mark, next)
+	require.NoError(t, p.DeleteMarked(ctx, s, old))
+	_, err = kv.Get(ctx, s, "new")
+	require.NoError(t, err)
 	_, err = kv.Get(ctx, other, "unchanged")
 	assert.NoError(t, err)
 }
