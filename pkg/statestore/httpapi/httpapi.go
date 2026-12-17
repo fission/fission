@@ -35,6 +35,8 @@ const (
 	PathKVGet           = "/v1/kv/get"
 	PathKVSet           = "/v1/kv/set"
 	PathKVDelete        = "/v1/kv/delete"
+	PathKVMarkForPurge  = "/v1/kv/mark-for-purge"
+	PathKVDeleteMarked  = "/v1/kv/delete-marked"
 	PathKVList          = "/v1/kv/list"
 	PathEventAppend     = "/v1/eventlog/append"
 	PathEventRead       = "/v1/eventlog/read"
@@ -145,6 +147,16 @@ type KVDeleteReq struct {
 	Scope     statestore.Scope `json:"scope"`
 	Key       string           `json:"key"`
 	IfVersion int64            `json:"ifVersion"`
+}
+type KVMarkReq struct {
+	Scope statestore.Scope `json:"scope"`
+}
+type KVMarkResp struct {
+	Mark string `json:"mark"`
+}
+type KVDeleteMarkedReq struct {
+	Scope statestore.Scope `json:"scope"`
+	Mark  string           `json:"mark"`
 }
 type KVListReq struct {
 	Scope  statestore.Scope `json:"scope"`

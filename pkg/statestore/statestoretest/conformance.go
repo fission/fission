@@ -39,6 +39,7 @@ var confScope = statestore.Scope{Namespace: "ns", Owner: "function/conf", Keyspa
 // in-process drivers.
 func RunConformance(t *testing.T, newCaps Factory) {
 	t.Helper()
+	t.Run("PurgeKV", func(t *testing.T) { runPurge(t, newCaps) })
 	t.Run("KV", func(t *testing.T) { runKV(t, newCaps) })
 	t.Run("EventLog", func(t *testing.T) { runEventLog(t, newCaps) })
 	t.Run("Queue", func(t *testing.T) { runQueue(t, newCaps) })
@@ -53,6 +54,27 @@ func RunConformance(t *testing.T, newCaps Factory) {
 // test of their own.
 func RunTimingConformance(t *testing.T, newCaps Factory) {
 	t.Helper()
+	t.Run("KV/PurgeExpiry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			kv := kvOrSkip(t, newCaps)
+			p, ok := kv.(statestore.PurgeKV)
+			require.True(t, ok)
+			require.NoError(t, kv.Set(ctx, confScope, "ttl", []byte("same"), statestore.SetOptions{TTL: time.Hour}))
+			mark, err := p.MarkForPurge(ctx, confScope)
+			require.NoError(t, err)
+			require.NotEmpty(t, mark)
+			time.Sleep(time.Hour)
+			empty, err := p.MarkForPurge(ctx, confScope)
+			require.NoError(t, err)
+			require.Empty(t, empty)
+			require.NoError(t, kv.Set(ctx, confScope, "ttl", []byte("same"), statestore.SetOptions{}))
+			require.NoError(t, p.DeleteMarked(ctx, confScope, mark))
+			v, err := kv.Get(ctx, confScope, "ttl")
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), v.Version)
+		})
+	})
 	t.Run("KV/TTLExactOnRead", func(t *testing.T) { runTTLExactOnRead(t, newCaps) })
 	t.Run("Queue/Q2_EpochGuard", func(t *testing.T) { runQ2EpochGuard(t, newCaps) })
 	t.Run("Queue/ExhaustedByExpiryDeadLettered", func(t *testing.T) { runExhaustedByExpiry(t, newCaps) })
@@ -84,6 +106,52 @@ func queueOrSkip(t *testing.T, newCaps Factory) statestore.Queue {
 		t.Skipf("Queue capability unavailable: %v", err)
 	}
 	return q
+}
+
+func runPurge(t *testing.T, newCaps Factory) {
+	ctx := t.Context()
+	kv := kvOrSkip(t, newCaps)
+	p, ok := kv.(statestore.PurgeKV)
+	require.True(t, ok)
+	s := confScope
+	other := s
+	other.Namespace = "other"
+	set := func(scope statestore.Scope, key string) {
+		t.Helper()
+		require.NoError(t, kv.Set(ctx, scope, key, []byte("same"), statestore.SetOptions{}))
+	}
+	for _, key := range []string{"unchanged", "overwrite", "replace"} {
+		set(s, key)
+	}
+	set(other, "unchanged")
+	old, err := p.MarkForPurge(ctx, s)
+	require.NoError(t, err)
+	require.NotEmpty(t, old)
+	mark, err := p.MarkForPurge(ctx, s)
+	require.NoError(t, err)
+	require.NotEmpty(t, mark)
+	require.NotEqual(t, old, mark)
+	require.NoError(t, p.DeleteMarked(ctx, s, old))
+	require.NoError(t, p.DeleteMarked(ctx, other, mark))
+	require.ErrorIs(t, p.DeleteMarked(ctx, s, ""), statestore.ErrVersionConflict)
+	_, err = kv.Get(ctx, s, "unchanged")
+	require.NoError(t, err)
+	set(s, "overwrite")
+	require.NoError(t, kv.Delete(ctx, s, "replace", 0))
+	set(s, "replace")
+	set(s, "new")
+	for range 2 {
+		require.NoError(t, p.DeleteMarked(ctx, s, mark))
+	}
+	_, err = kv.Get(ctx, s, "unchanged")
+	assert.ErrorIs(t, err, statestore.ErrNotFound)
+	for _, key := range []string{"overwrite", "replace", "new"} {
+		v, err := kv.Get(ctx, s, key)
+		require.NoError(t, err, key)
+		assert.Equal(t, []byte("same"), v.Data)
+	}
+	_, err = kv.Get(ctx, other, "unchanged")
+	assert.NoError(t, err)
 }
 
 func runKV(t *testing.T, newCaps Factory) {

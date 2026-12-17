@@ -6,6 +6,7 @@ package sqlstore
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 
@@ -343,4 +344,29 @@ func (k *kvStore) List(ctx context.Context, sc statestore.Scope, prefix string, 
 		return statestore.KeyPage{Keys: keys[:page.Limit], Next: keys[page.Limit-1]}, nil
 	}
 	return statestore.KeyPage{Keys: keys}, nil
+}
+
+func (k *kvStore) MarkForPurge(ctx context.Context, sc statestore.Scope) (string, error) {
+	mark := rand.Text()
+	result, err := k.s.exec(ctx, `UPDATE state_kv SET purge_mark = ?
+ WHERE namespace = ? AND owner = ? AND keyspace = ? AND key IN (
+ SELECT key FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ?
+ AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT ?)`,
+		mark, sc.Namespace, sc.Owner, sc.Keyspace, sc.Namespace, sc.Owner, sc.Keyspace, nowNanos(), statestore.PurgePageSize)
+	if err != nil {
+		return "", err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return "", err
+	}
+	return mark, nil
+}
+
+func (k *kvStore) DeleteMarked(ctx context.Context, sc statestore.Scope, mark string) error {
+	if mark == "" {
+		return statestore.ErrVersionConflict
+	}
+	_, err := k.s.exec(ctx, `DELETE FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ? AND purge_mark = ?`, sc.Namespace, sc.Owner, sc.Keyspace, mark)
+	return err
 }

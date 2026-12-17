@@ -23,6 +23,18 @@ type KVStore interface {
 	List(ctx context.Context, s Scope, prefix string, page Page) (KeyPage, error)
 }
 
+const PurgePageSize = 500
+
+// PurgeKV guards cleanup across an external ownership check. MarkForPurge
+// marks up to PurgePageSize live entries with a fresh token, returning "" if empty.
+// A write or a new mark invalidates the old token for that entry. Public
+// versions alone cannot do this because recreation starts at version one.
+// DeleteMarked is idempotent and never deletes an unmarked entry.
+type PurgeKV interface {
+	MarkForPurge(ctx context.Context, scope Scope) (string, error)
+	DeleteMarked(ctx context.Context, scope Scope, mark string) error
+}
+
 // CountedKV is an optional KVStore capability: a "set with live-key budget"
 // where the budget check and the write are ONE atomic step inside the driver
 // (RFC-0023 S3 / quota.tla — never read-check-then-write, whose overshoot the

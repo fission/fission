@@ -6,6 +6,7 @@ package memory
 
 import (
 	"context"
+	"crypto/rand"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ type kvKey struct {
 
 // kvEntry is a stored value. A zero expiresAt means no expiry.
 type kvEntry struct {
+	purgeMark string
 	data      []byte
 	version   int64
 	expiresAt time.Time
@@ -171,4 +173,47 @@ func (s *Store) List(_ context.Context, scope statestore.Scope, prefix string, p
 		return statestore.KeyPage{Keys: keys}, nil
 	}
 	return statestore.KeyPage{Keys: keys[:limit], Next: keys[limit-1]}, nil
+}
+
+func (s *Store) MarkForPurge(_ context.Context, scope statestore.Scope) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return "", statestore.ErrClosed
+	}
+	now := time.Now()
+	limit := statestore.PurgePageSize
+	var mark string
+	for k, e := range s.kv {
+		if k.ns != scope.Namespace || k.owner != scope.Owner || k.keyspace != scope.Keyspace || e.expired(now) {
+			continue
+		}
+		if mark == "" {
+			mark = rand.Text()
+		}
+		e.purgeMark = mark
+		s.kv[k] = e
+		limit--
+		if limit <= 0 {
+			break
+		}
+	}
+	return mark, nil
+}
+
+func (s *Store) DeleteMarked(_ context.Context, scope statestore.Scope, mark string) error {
+	if mark == "" {
+		return statestore.ErrVersionConflict
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return statestore.ErrClosed
+	}
+	for k, e := range s.kv {
+		if k.ns == scope.Namespace && k.owner == scope.Owner && k.keyspace == scope.Keyspace && e.purgeMark == mark {
+			delete(s.kv, k)
+		}
+	}
+	return nil
 }
