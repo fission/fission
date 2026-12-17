@@ -120,6 +120,9 @@ negative_controls=(
   "webhookcert-names:CorrectHost" \
   "webhookcert-force:RotationHonored" \
   "webhookcert-split:EventualMatch" \
+  "workflowdispatch-head:W31FreshAuthorization" \
+  "workflowdispatch-fold:W32ContiguousReplay" \
+  "workflowdispatch-retry:W33NoRetryAcrossGap" \
   "workflowlate-skip:W29Reclaimed" \
   "workflowlate-order:W29Reclaimed" \
   "workflowlate-error:W30KeepLive" \

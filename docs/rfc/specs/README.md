@@ -13,6 +13,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowresponse.tla` | Shutdown and timeout during HTTP response reads | RFC-0022 workflow engine |
 | `workflowdelivery.tla` | Function delivery identity across replay and retry | RFC-0022 workflow engine |
 | `workflowadvance.tla` | Choice and Catch cycles during replay | RFC-0022 workflow engine |
+| `workflowdispatch.tla` | Dispatch after cancellation and missing history during replay or retry | RFC-0022 workflow engine |
 | `workflowstart.tla` | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
@@ -1747,6 +1748,11 @@ A losing write can consume storage until run cleanup.
 It models a conflicting append and the subsequent history check as one step.
 The Go tests also cover cleanup between pages of history.
 Older queued messages have no sequence and can only check for termination across the full history.
+`workflowdispatch` starts with an empty tail after a scheduled task.
+A second controller can cancel the run and trim some or all of the log.
+A legacy timer can survive a partial trim that hides the cancellation.
+The model checks the head at dispatch authorization, contiguous replay and guarded append retries.
+It permits cancellation after authorization and does not model HTTP delivery.
 `workflowstart` checks two controllers that observed an empty stream.
 It treats deletion as one step and flags the first retry without progress.
 Cleanup retains a head marker even if deletion wins before the first event.
@@ -2292,6 +2298,9 @@ are **expected to fail** — each documents why a guard exists:
 - `workflowadvance-choice.cfg` allows the same Choice to repeat and violates `W18NoRepeatedTransition`.
 - `workflowadvance-catch.cfg` allows an entry failure to loop through Catch and violates `W18NoRepeatedTransition`.
 - `workflowadvance-state.cfg` rejects a valid second visit with new input and violates `W19AllowChangedInput`.
+- `workflowdispatch-head.cfg` skips the head check and violates `W31FreshAuthorization`.
+- `workflowdispatch-fold.cfg` accepts a gap during replay and violates `W32ContiguousReplay`.
+- `workflowdispatch-retry.cfg` retries past a hidden cancellation and violates `W33NoRetryAcrossGap`.
 - `workflowstart-stale.cfg` applies an old lookup failure to a started run and violates `W15OneDecision`.
 - `workflowstart-open.cfg` leaves an empty stream open after deletion and violates `W16NoRestart`.
 - `workflowstart-spin.cfg` retries a conflicting append without reading the missing events and violates `W17NoSpin`.
