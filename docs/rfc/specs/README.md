@@ -484,6 +484,11 @@ The `setup` and `first` cases show how signaling in `Setup` or on the first clai
 
 The handler counts assigned partitions in `Setup` and signals when all have entered `ConsumeClaim`.
 An idle member is ready immediately.
+If a partition stays unreadable, the caller can cancel startup after one group rebalance timeout.
+`CanAbort` checks that cancellation is available after expiry even if no further claim opens.
+The `unbounded` case omits that option.
+The model assumes that cancellation and client cleanup finish.
+It does not bound broker calls or the time to close clients.
 This model covers the initial assignment of one member.
 It excludes delivery failures, rebalances and offset commits.
 

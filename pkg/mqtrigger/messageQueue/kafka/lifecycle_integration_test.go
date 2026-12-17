@@ -123,7 +123,7 @@ func TestKafkaLiveLifecycle(t *testing.T) {
 		assert.NoError(t, group.Close())
 		t.Fatal(err)
 	}
-	sub, err := k.startSubscription(startup, tr, cancelOnSetupGroup{group, stop}, startupProducer)
+	sub, err := k.startSubscription(startup, tr, cancelOnSetupGroup{group, stop}, startupProducer, consumerCfg.Consumer.Group.Rebalance.Timeout)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, sub)
 }

@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/go-logr/logr"
@@ -232,10 +233,10 @@ func (kafka Kafka) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTrigg
 		"function namespace", trigger.Namespace,
 		"function name", trigger.Spec.FunctionReference.Name)
 
-	return kafka.startSubscription(ctx, trigger, consumer, producer)
+	return kafka.startSubscription(ctx, trigger, consumer, producer, consumerConfig.Consumer.Group.Rebalance.Timeout)
 }
 
-func (kafka Kafka) startSubscription(ctx context.Context, trigger *fv1.MessageQueueTrigger, consumer sarama.ConsumerGroup, producer sarama.SyncProducer) (messageQueue.Subscription, error) {
+func (kafka Kafka) startSubscription(ctx context.Context, trigger *fv1.MessageQueueTrigger, consumer sarama.ConsumerGroup, producer sarama.SyncProducer, startupTimeout time.Duration) (messageQueue.Subscription, error) {
 	subCtx, cancel := context.WithCancel(ctx)
 	sub := &KafkaSubscription{cancel: cancel, done: make(chan struct{})}
 	ch := NewMqtConsumerGroupHandler(kafka.version, kafka.logger, trigger, producer, kafka.routerUrl)
@@ -277,7 +278,14 @@ func (kafka Kafka) startSubscription(ctx context.Context, trigger *fv1.MessageQu
 		}
 	}()
 
+	// Sarama can wait indefinitely for a partition to become readable.
+	// Limit the initial wait to one rebalance window. The subscription
+	// itself must survive this timer once all claims have opened.
+	timer := time.NewTimer(startupTimeout)
+	defer timer.Stop()
 	select {
+	case <-timer.C:
+		return nil, errors.Join(fmt.Errorf("Kafka subscription startup: %w", context.DeadlineExceeded), ctx.Err(), sub.Stop())
 	case <-ch.ready:
 		if ctx.Err() == nil {
 			return sub, nil

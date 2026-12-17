@@ -163,6 +163,7 @@ for pair in \
   "mqstatus-uid:Current" \
   "kafkaready-setup:NoSkip" \
   "kafkaready-first:NoSkip" \
+  "kafkaready-unbounded:CanAbort" \
   "mqshutdown-reply:NoStrandedReply" \
   "mqshutdown-wait:NoLostWakeup" \
   "mqshutdown-producer:Released" \

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -243,7 +244,7 @@ func TestKafkaSubscription(t *testing.T) {
 				return ctx.Err()
 			}
 			k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
-			sub, err := k.startSubscription(ctx, nameRefTrigger(), group, producer)
+			sub, err := k.startSubscription(ctx, nameRefTrigger(), group, producer, time.Minute)
 			switch scenario {
 			case "startup cancellation":
 				require.ErrorIs(t, err, context.Canceled)
@@ -315,4 +316,54 @@ func TestKafkaReadyAfterAllClaims(t *testing.T) {
 	default:
 		t.Fatal("subscription still waiting after both claims opened")
 	}
+}
+
+func TestKafkaSubscriptionUnreadablePartition(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// The manager remains active even if one partition never becomes readable.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		defer cancel()
+		producer := &lifecycleProducer{}
+		group := &lifecycleGroup{}
+		group.consume = func(ctx context.Context, handler sarama.ConsumerGroupHandler) error {
+			session := assignedSession{ctx: ctx}
+			if err := handler.Setup(session); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return handler.Cleanup(session)
+		}
+		k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
+		start := time.Now()
+		sub, err := k.startSubscription(ctx, nameRefTrigger(), group, producer, time.Minute)
+		assert.Equal(t, time.Minute, time.Since(start))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, sub)
+		assert.NoError(t, ctx.Err(), "startup must fail before manager shutdown")
+		assert.Equal(t, int32(1), group.closed.Load())
+		assert.Equal(t, int32(1), producer.closed.Load())
+	})
+}
+
+func TestKafkaSubscriptionOutlivesStartupTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		group := &lifecycleGroup{}
+		group.consume = func(ctx context.Context, handler sarama.ConsumerGroupHandler) error {
+			session := lifecycleSession{}
+			if err := handler.Setup(session); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return handler.Cleanup(session)
+		}
+		k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
+		sub, err := k.startSubscription(t.Context(), nameRefTrigger(), group, &lifecycleProducer{}, time.Minute)
+		require.NoError(t, err)
+		<-time.After(2 * time.Minute)
+		synctest.Wait()
+		assert.Zero(t, group.closed.Load())
+		require.NoError(t, sub.Stop())
+	})
 }
