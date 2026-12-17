@@ -97,22 +97,17 @@ func (opts *RunSubCommand) do(input cli.Input) error {
 	if err != nil {
 		return err
 	}
-	// Own the materialized Secret/ConfigMap dirs' lifetime from here, so they are
-	// reclaimed on every exit path (including a failed Docker connect) rather than
-	// leaking decrypted Secret material in /tmp.
-	for _, m := range cfg.extraMounts {
-		if cfg.keep {
-			note(os.Stderr, "Keeping mount dir %s", m.HostDir)
-		} else {
-			defer os.RemoveAll(m.HostDir)
-		}
-	}
-
 	rt, err := newDockerRuntime(logr.Logger{})
 	if err != nil {
 		return err
 	}
 	defer rt.Close()
+
+	// Create bindings only after Docker client setup. runLocal takes ownership.
+	cfg.extraMounts, err = opts.materializeBindings(input, cfg.functionMeta.Namespace)
+	if err != nil {
+		return err
+	}
 	return runLocal(input.Context(), rt, cfg, os.Stdout, os.Stderr)
 }
 
@@ -176,12 +171,6 @@ func (opts *RunSubCommand) resolveRunConfig(input cli.Input) (runConfig, error) 
 
 	if cfg.watch && !cfg.specialize {
 		return runConfig{}, fmt.Errorf("--%v is only supported for env executors (poolmgr/newdeploy), not container", flagkey.FnRunWatch)
-	}
-
-	// Materialize cluster Secrets/ConfigMaps last, so no validation above can fail
-	// after their temp dirs are created (do() owns the cleanup once we return).
-	if cfg.extraMounts, err = opts.materializeBindings(input, namespace); err != nil {
-		return runConfig{}, err
 	}
 
 	return cfg, nil
@@ -436,21 +425,33 @@ func writeBindingDir(prefix string, data map[string][]byte) (_ string, err error
 func runLocal(ctx context.Context, rt localRuntime, cfg runConfig, stdout, stderr io.Writer) error {
 	var source localSource
 	var id string
+	// Source and binding directories belong to the final container. A failed
+	// start or failed recovery leaves no container to keep.
+	defer func() {
+		if cfg.keep && id != "" {
+			note(stderr, "Keeping container %s (remove it with: docker rm -f %s)", shortID(id), shortID(id))
+			if source.temporary {
+				note(stderr, "Keeping mount dir %s", source.mount.HostDir)
+			}
+			for _, m := range cfg.extraMounts {
+				note(stderr, "Keeping mount dir %s", m.HostDir)
+			}
+			return
+		}
+		if id != "" {
+			stopQuietly(ctx, rt, id)
+		}
+		source.cleanup()
+		for _, m := range cfg.extraMounts {
+			_ = os.RemoveAll(m.HostDir)
+		}
+	}()
 	if cfg.specialize {
 		initial, err := prepareEnvSource(ctx, rt, cfg, stderr)
 		if err != nil {
 			return err
 		}
 		source = initial
-		defer func() {
-			if cfg.keep && id != "" {
-				if source.temporary {
-					note(stderr, "Keeping mount dir %s", source.mount.HostDir)
-				}
-				return
-			}
-			source.cleanup()
-		}()
 	}
 
 	hostPort, err := utils.FindFreePort()
@@ -500,21 +501,6 @@ func runLocal(ctx context.Context, rt localRuntime, cfg runConfig, stdout, stder
 	if err != nil {
 		return err
 	}
-	if cfg.keep {
-		defer func() {
-			if id != "" {
-				note(stderr, "Keeping container %s (remove it with: docker rm -f %s)", shortID(id), shortID(id))
-			}
-		}()
-	} else {
-		// Tear down the current container; --watch replaces id below.
-		defer func() {
-			if id != "" {
-				stopQuietly(ctx, rt, id)
-			}
-		}()
-	}
-
 	if cfg.watch {
 		// Env runtimes reject a second /v2/specialize on an already-specialized
 		// ("not a generic") container, so a reload replaces the container: it

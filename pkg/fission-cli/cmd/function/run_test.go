@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -296,6 +298,53 @@ func TestRunLocalV1UsesTextSpecialize(t *testing.T) {
 	assert.Empty(t, f.specializeBody, "v1 specialize body is empty")
 }
 
+func TestRunLocalCancelledStart(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	removed := make(chan string, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1.52/containers/create", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"Id":"created"}`)
+	})
+	mux.HandleFunc("POST /v1.52/containers/created/start", func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("DELETE /v1.52/containers/created", func(w http.ResponseWriter, r *http.Request) {
+		removed <- r.URL.Query().Get("force")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	cli, err := client.New(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithAPIVersion("1.52"))
+	require.NoError(t, err)
+	rt := &dockerRuntime{cli: cli}
+	t.Cleanup(func() { _ = rt.Close() })
+	binding := t.TempDir()
+	var stderr bytes.Buffer
+	// Call the real Docker start path without pulling an image.
+	f := &cancelStartRuntime{dockerRuntime: rt}
+	cfg := runConfig{image: "test", containerPort: 8888, keep: true,
+		extraMounts: []bindMount{{HostDir: binding, ContainerDir: "/configs/default/settings"}}}
+	err = runLocal(ctx, f, cfg, io.Discard, &stderr)
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case force := <-removed:
+		assert.Equal(t, "1", force)
+	default:
+		t.Error("created container was not removed")
+	}
+	assert.NoDirExists(t, binding)
+	assert.NotContains(t, stderr.String(), "Keeping")
+}
+
+type cancelStartRuntime struct{ *dockerRuntime }
+
+func (*cancelStartRuntime) PullImage(context.Context, string) error { return nil }
+
 func TestRunLocalKeepLeavesContainer(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	f := &fakeRuntime{echo: "ok"}
@@ -303,7 +352,9 @@ func TestRunLocalKeepLeavesContainer(t *testing.T) {
 	// it after the test regardless of assertion outcome.
 	t.Cleanup(func() { _ = f.Stop(context.Background(), "") })
 
+	binding := t.TempDir()
 	cfg := runConfig{
+		extraMounts:   []bindMount{{HostDir: binding, ContainerDir: "/configs/default/one"}},
 		image:         "img:test",
 		containerPort: envContainerPort,
 		specialize:    true,
@@ -320,6 +371,8 @@ func TestRunLocalKeepLeavesContainer(t *testing.T) {
 	require.NotEmpty(t, f.lastSpec.Mounts)
 	dir := f.lastSpec.Mounts[0].HostDir
 	assert.DirExists(t, dir)
+	assert.DirExists(t, binding)
+	assert.Contains(t, stderr.String(), binding)
 	assert.False(t, f.stopped, "container should be left running with --keep")
 	assert.Contains(t, stderr.String(), "Keeping container")
 }
@@ -345,6 +398,27 @@ func TestRunPreparationFailureCleanup(t *testing.T) {
 			mounts, err := (&RunSubCommand{}).materializeBindings(dummy.TestFlagSetWith(tc.flags...), "default")
 			require.Error(t, err)
 			assert.Nil(t, mounts)
+		})
+	}
+	for _, keep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure after binding setup keep=%t", keep), func(t *testing.T) {
+			input := dummy.TestFlagSetWith(
+				dummy.String(flagkey.Namespace, "default"),
+				dummy.String(flagkey.FnExecutorType, string(fv1.ExecutorTypePoolmgr)),
+				dummy.String(flagkey.FnImageName, "test"),
+				dummy.String(flagkey.PkgCode, filepath.Join(t.TempDir(), "missing")),
+				dummy.StringSlice(flagkey.FnSecret, []string{"one"}),
+				dummy.StringSlice(flagkey.FnCfgMap, []string{"one"}),
+			)
+			input.SetBool(flagkey.FnRunKeep, keep)
+			t.Setenv("DOCKER_HOST", "tcp://127.0.0.1:1")
+			t.Setenv("DOCKER_CERT_PATH", "")
+			t.Setenv("DOCKER_TLS_VERIFY", "")
+			t.Setenv("DOCKER_API_VERSION", "")
+			checkRunTempDir(t)
+			kc.ClearActions()
+			require.ErrorContains(t, Run(input), "reading source")
+			require.Len(t, kc.Actions(), 2)
 		})
 	}
 	t.Run("binding write failure", func(t *testing.T) {
@@ -543,8 +617,9 @@ func TestLocalZipRebuild(t *testing.T) {
 
 type failReplacementRuntime struct {
 	fakeRuntime
-	attempts []string
-	contents []string
+	attempts        []string
+	contents        []string
+	cancelOnRestore context.CancelFunc
 }
 
 func (f *failReplacementRuntime) StartContainer(ctx context.Context, spec containerSpec) (string, error) {
@@ -557,6 +632,10 @@ func (f *failReplacementRuntime) StartContainer(ctx context.Context, spec contai
 	f.contents = append(f.contents, string(data))
 	if len(f.attempts) == 2 {
 		return "", fmt.Errorf("replacement failed")
+	}
+	if len(f.attempts) == 3 && f.cancelOnRestore != nil {
+		f.cancelOnRestore()
+		return "", fmt.Errorf("restore failed")
 	}
 	return f.fakeRuntime.StartContainer(ctx, spec)
 }
@@ -577,6 +656,37 @@ func TestRunWatchRestoresStagedSource(t *testing.T) {
 	assert.Equal(t, []string{"v1", "v2", "v1"}, f.contents[:3])
 	assert.NotEqual(t, f.attempts[0], f.attempts[1])
 	assert.Equal(t, f.attempts[0], f.attempts[2])
+	for _, dir := range f.attempts {
+		assert.NoDirExists(t, dir)
+	}
+}
+
+func TestRunWatchKeepAfterFailedRestore(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := &failReplacementRuntime{cancelOnRestore: cancel}
+	binding := t.TempDir()
+	cfg := runConfig{
+		image: "img:test", codePath: writeTempCode(t, "v1"), specialize: true, envVersion: 2,
+		watch: true, keep: true, containerPort: envContainerPort,
+		extraMounts: []bindMount{{HostDir: binding, ContainerDir: "/secrets/default/one"}},
+	}
+	var stderr bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- runLocal(ctx, f, cfg, io.Discard, &stderr) }()
+	require.Eventually(t, func() bool { return f.getSpecializePath() == "/v2/specialize" }, 3*time.Second, 10*time.Millisecond)
+	// Repeat the edit until the watcher observes it and recovery cancels ctx.
+	require.Eventually(t, func() bool {
+		if ctx.Err() != nil {
+			return true
+		}
+		_ = os.WriteFile(cfg.codePath, []byte("v2"), 0o644)
+		return false
+	}, 12*time.Second, 500*time.Millisecond)
+	require.NoError(t, <-done)
+	assert.Contains(t, stderr.String(), "restore failed")
+	assert.NotContains(t, stderr.String(), "Keeping")
+	assert.NoDirExists(t, binding)
 	for _, dir := range f.attempts {
 		assert.NoDirExists(t, dir)
 	}
