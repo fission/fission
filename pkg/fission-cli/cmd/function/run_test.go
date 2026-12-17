@@ -297,6 +297,7 @@ func TestRunLocalV1UsesTextSpecialize(t *testing.T) {
 }
 
 func TestRunLocalKeepLeavesContainer(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
 	f := &fakeRuntime{echo: "ok"}
 	// The --keep path intentionally leaves the fake's HTTP server running; reclaim
 	// it after the test regardless of assertion outcome.
@@ -316,6 +317,9 @@ func TestRunLocalKeepLeavesContainer(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	require.NoError(t, runLocal(t.Context(), f, cfg, &stdout, &stderr))
 
+	require.NotEmpty(t, f.lastSpec.Mounts)
+	dir := f.lastSpec.Mounts[0].HostDir
+	assert.DirExists(t, dir)
 	assert.False(t, f.stopped, "container should be left running with --keep")
 	assert.Contains(t, stderr.String(), "Keeping container")
 }
@@ -352,7 +356,7 @@ func TestRunPreparationFailureCleanup(t *testing.T) {
 		cfg := runConfig{builderImage: "builder:test", codePath: filepath.Join(t.TempDir(), "missing")}
 		checkRunTempDir(t)
 		require.NotPanics(t, func() {
-			_, _, _, err := prepareEnvSource(t.Context(), &fakeRuntime{}, cfg, io.Discard)
+			_, err := prepareEnvSource(t.Context(), &fakeRuntime{}, cfg, io.Discard)
 			assert.ErrorContains(t, err, "staging source")
 		})
 	})
@@ -509,6 +513,73 @@ func requireReSpecialize(t *testing.T, f *fakeRuntime, path, content, msg string
 		_ = os.WriteFile(path, []byte(content), 0o644)
 		return false
 	}, 12*time.Second, 500*time.Millisecond, msg)
+}
+
+func TestLocalZipRebuild(t *testing.T) {
+	t.Parallel()
+	cfg := runConfig{codePath: filepath.Join(t.TempDir(), "code.zip"), envVersion: 2}
+	stage := func(name string) localSource {
+		t.Helper()
+		file, err := os.Create(cfg.codePath)
+		require.NoError(t, err)
+		zw := zip.NewWriter(file)
+		w, err := zw.Create(name)
+		require.NoError(t, err)
+		_, err = w.Write([]byte(name))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+		require.NoError(t, file.Close())
+		src, err := prepareEnvSource(t.Context(), &fakeRuntime{}, cfg, io.Discard)
+		require.NoError(t, err)
+		t.Cleanup(src.cleanup)
+		return src
+	}
+	old := stage("old.py")
+	next := stage("new.py")
+	assert.FileExists(t, filepath.Join(old.mount.HostDir, "old.py"))
+	assert.NoFileExists(t, filepath.Join(next.mount.HostDir, "old.py"))
+	assert.FileExists(t, filepath.Join(next.mount.HostDir, "new.py"))
+}
+
+type failReplacementRuntime struct {
+	fakeRuntime
+	attempts []string
+	contents []string
+}
+
+func (f *failReplacementRuntime) StartContainer(ctx context.Context, spec containerSpec) (string, error) {
+	dir := spec.Mounts[0].HostDir
+	data, err := os.ReadFile(filepath.Join(dir, targetFilename(2)))
+	if err != nil {
+		return "", err
+	}
+	f.attempts = append(f.attempts, dir)
+	f.contents = append(f.contents, string(data))
+	if len(f.attempts) == 2 {
+		return "", fmt.Errorf("replacement failed")
+	}
+	return f.fakeRuntime.StartContainer(ctx, spec)
+}
+
+func TestRunWatchRestoresStagedSource(t *testing.T) {
+	f := &failReplacementRuntime{}
+	cfg := runConfig{image: "img:test", codePath: writeTempCode(t, "v1"), specialize: true, envVersion: 2, watch: true, containerPort: envContainerPort}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runLocal(ctx, f, cfg, io.Discard, io.Discard) }()
+	require.Eventually(t, func() bool { return f.getSpecializePath() == "/v2/specialize" }, 3*time.Second, 10*time.Millisecond)
+	f.setSpecializePath("")
+	requireReSpecialize(t, &f.fakeRuntime, cfg.codePath, "v2", "failed launch must restore the previous version")
+	cancel()
+	require.NoError(t, <-done)
+	require.GreaterOrEqual(t, len(f.attempts), 3)
+	assert.Equal(t, []string{"v1", "v2", "v1"}, f.contents[:3])
+	assert.NotEqual(t, f.attempts[0], f.attempts[1])
+	assert.Equal(t, f.attempts[0], f.attempts[2])
+	for _, dir := range f.attempts {
+		assert.NoDirExists(t, dir)
+	}
 }
 
 func TestRunLocalWatchReloadsOnChange(t *testing.T) {
