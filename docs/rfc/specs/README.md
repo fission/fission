@@ -959,7 +959,9 @@ The Go tests also cover repeated directories and canceled discovery.
 A failed build discards the candidate while the previous runtime continues to serve.
 A failed launch allows restoration to succeed or fail before the next edit.
 Only a retained running container needs a staging directory on exit.
-The four fault cases reuse a live directory, lose cleanup on error, remove the previous version too early or retain files after recovery fails.
+The `cancel` fault leaves a created container after cancellation during the initial start.
+The `bindings` fault keeps Secret and ConfigMap directories on failure when `--keep` is set.
+The other four fault cases reuse a live directory, lose cleanup on error, remove the previous version too early or retain files after recovery fails.
 The model assumes successful container stop and file removal.
 It excludes user-owned directories mounted directly.
 

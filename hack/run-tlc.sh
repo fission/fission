@@ -375,6 +375,8 @@ for pair in \
   "localreload-lostCleanup:NoOrphans" \
   "localreload-early:Recoverable" \
   "localreload-keep:ExitOwnership" \
+  "localreload-cancel:NoAbandonedCreate" \
+  "localreload-bindings:BindingLifetime" \
   "localbuilder-host:ImageApproval" \
   "localbuilder-tag:ImageApproval" \
   "pkgcommand-owner:CurrentTarget" \
