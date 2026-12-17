@@ -371,6 +371,10 @@ for pair in \
   "pluginorder-shadow:Once" \
   "pluginorder-last:Direct" \
   "pluginorder-early:Alias" \
+  "localreload-reuse:Isolated" \
+  "localreload-lostCleanup:NoOrphans" \
+  "localreload-early:Recoverable" \
+  "localreload-keep:ExitOwnership" \
   "localbuilder-host:ImageApproval" \
   "localbuilder-tag:ImageApproval" \
   "pkgcommand-owner:CurrentTarget" \

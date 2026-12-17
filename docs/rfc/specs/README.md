@@ -89,6 +89,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `buildfiles.tla` | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pluginorder.tla` | Plugin discovery and alias precedence | CLI |
+| `localreload.tla` | Local reload staging, rollback and cleanup | CLI, RFC-0018 |
 | `localbuilder.tla` | Local wrapper approval and image tag changes | CLI |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
@@ -951,6 +952,16 @@ All four advertise one shared alias.
 The `shadow`, `last` and `early` controls probe a hidden copy, overwrite a matching name and select an alias too early.
 The model assumes stable files and successful metadata requests.
 The Go tests also cover repeated directories and canceled discovery.
+
+## Local function reloads
+
+`localreload` models repeated builds with two temporary directories.
+A failed build discards the candidate while the previous runtime continues to serve.
+A failed launch allows restoration to succeed or fail before the next edit.
+Only a retained running container needs a staging directory on exit.
+The four fault cases reuse a live directory, lose cleanup on error, remove the previous version too early or retain files after recovery fails.
+The model assumes successful container stop and file removal.
+It excludes user-owned directories mounted directly.
 
 ## Local builder approval
 
