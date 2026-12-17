@@ -16,15 +16,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Reuse the test executable as a plugin. Exercise real PATH lookup and
+// the metadata argument without running a freshly written shell script.
+func TestMain(m *testing.M) {
+	if os.Getenv("FISSION_TEST_PLUGIN_CHILD") == "1" {
+		if len(os.Args) != 2 || (os.Args[1] != "--plugin" && os.Args[1] != "run") {
+			os.Exit(2)
+		}
+		if os.Args[1] == "--plugin" {
+			fmt.Println(`{"name":"foo","version":"1.0.1","aliases":["bar"],"usage":"Usage help"}`)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
 func testPlugin(t *testing.T) *Metadata {
 	t.Helper()
 	dir := t.TempDir()
-	md := &Metadata{Name: "foo", Version: "1.0.1", Usage: "Usage help", Aliases: []string{"bar"}}
-	data, err := json.Marshal(md)
+	md := &Metadata{Name: "foo", Version: "1.0.1", Usage: "Usage help", Aliases: []string{"bar"}, Path: filepath.Join(dir, Prefix+"foo")}
+	exe, err := os.Executable()
 	require.NoError(t, err)
-	md.Path = filepath.Join(dir, Prefix+md.Name)
-	require.NoError(t, os.WriteFile(md.Path, fmt.Appendf(nil, "#!/bin/sh\necho '%s'\n", data), 0o700))
+	require.NoError(t, os.Symlink(exe, md.Path))
 	t.Setenv("PATH", dir)
+	t.Setenv("FISSION_TEST_PLUGIN_CHILD", "1")
 	return md
 }
 
@@ -36,7 +51,7 @@ func TestFind(t *testing.T) {
 }
 
 func TestExec(t *testing.T) {
-	require.NoError(t, Exec(testPlugin(t), nil))
+	require.NoError(t, Exec(testPlugin(t), []string{"run"}))
 }
 
 // TestMetadataDecodeLeniency pins the v1-equivalent leniency contract for
