@@ -371,6 +371,8 @@ for pair in \
   "pluginorder-shadow:Once" \
   "pluginorder-last:Direct" \
   "pluginorder-early:Alias" \
+  "localbuilder-host:ImageApproval" \
+  "localbuilder-tag:ImageApproval" \
   "pkgcommand-owner:CurrentTarget" \
   "pkgcommand-generation:CurrentTarget" \
   "pkgcommand-failed:CurrentTarget" \

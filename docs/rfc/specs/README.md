@@ -89,6 +89,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `buildfiles.tla` | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
 | `pluginorder.tla` | Plugin discovery and alias precedence | CLI |
+| `localbuilder.tla` | Local wrapper approval and image tag changes | CLI |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
 | `envroll.tla` | Partial image rollouts, retries and rollback | Newdeploy |
@@ -950,6 +951,16 @@ All four advertise one shared alias.
 The `shadow`, `last` and `early` controls probe a hidden copy, overwrite a matching name and select an alias too early.
 The model assumes stable files and successful metadata requests.
 The Go tests also cover repeated directories and canceled discovery.
+
+## Local builder approval
+
+`localbuilder` models two images and a tag that can change between validation and launch.
+Only one image approves the custom wrapper.
+The `host` fault accepts approval from the host.
+The `tag` fault starts the current tag after checking a different image.
+Both violate `ImageApproval`.
+The model assumes immutable image IDs and groups the standard commands into one case.
+Go tests cover the individual command strings.
 
 ## CLI package updates
 
