@@ -139,10 +139,11 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	}
 
 	r := &functionStateReconciler{
-		logger: logger.WithName("function_state_reconciler"),
-		client: crMgr.GetClient(),
-		index:  index,
-		kv:     kv,
+		logger:    logger.WithName("function_state_reconciler"),
+		client:    crMgr.GetClient(),
+		apiReader: crMgr.GetAPIReader(),
+		index:     index,
+		kv:        kv,
 	}
 	// Several workers, matching the executor's funcreconciler: the finalizer is
 	// controller-added (the standard Fission pattern), so a single worker

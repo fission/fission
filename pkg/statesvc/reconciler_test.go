@@ -12,6 +12,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,10 +41,11 @@ func newTestReconciler(t *testing.T, objs ...client.Object) (*functionStateRecon
 
 	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objs...).Build()
 	r := &functionStateReconciler{
-		logger: logr.Discard(),
-		client: c,
-		index:  NewFunctionIndex(),
-		kv:     kv,
+		logger:    logr.Discard(),
+		client:    c,
+		apiReader: c,
+		index:     NewFunctionIndex(),
+		kv:        kv,
 	}
 	return r, c, kv
 }
@@ -183,4 +185,88 @@ func TestReconcilerNotFoundDropsIndexEntry(t *testing.T) {
 	r.index.Upsert(types.NamespacedName{Name: "gone", Namespace: "ns"}, &fv1.StateConfig{})
 	reconcile(t, r, "gone", "ns")
 	assert.False(t, r.index.Known("ns", "gone"))
+}
+
+func TestPurgeBeforeClaimantIsIndexed(t *testing.T) {
+	t.Parallel()
+	owner := stateFn("owner", "ns", &fv1.StateConfig{Keyspace: "shared"})
+	owner.Finalizers = []string{stateFinalizer}
+	other := stateFn("shared", "ns", &fv1.StateConfig{})
+	r, c, kv := newTestReconciler(t, owner, other)
+	seedKeys(t, kv, "ns", "shared", "order")
+	require.NoError(t, c.Delete(t.Context(), owner))
+	// Startup order is arbitrary. The other Function has not reconciled.
+	reconcile(t, r, owner.Name, owner.Namespace)
+	assert.Equal(t, 1, keyCount(t, kv, "ns", "shared"))
+}
+
+func TestLatePurgePreservesReplacement(t *testing.T) {
+	t.Parallel()
+	current := stateFn("owner", "ns", &fv1.StateConfig{})
+	current.UID = "new"
+	current.Finalizers = []string{stateFinalizer}
+	r, c, kv := newTestReconciler(t, current)
+	seedKeys(t, kv, "ns", "owner", "new-data")
+	old := current.DeepCopy()
+	old.UID = "old"
+	old.DeletionTimestamp = new(metav1.Now())
+	_, err := r.reconcileDeletion(t.Context(), old)
+	require.NoError(t, err)
+	assert.Equal(t, 1, keyCount(t, kv, "ns", "owner"))
+	var got fv1.Function
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(current), &got))
+	assert.Contains(t, got.Finalizers, stateFinalizer)
+}
+
+type claimOnNextPage struct {
+	statestore.KVStore
+	client client.Client
+	pages  int
+}
+
+func (q *claimOnNextPage) List(ctx context.Context, scope statestore.Scope, prefix string, page statestore.Page) (statestore.KeyPage, error) {
+	q.pages++
+	page.Limit = 1
+	keys, err := q.KVStore.List(ctx, scope, prefix, page)
+	if q.pages == 2 && err == nil {
+		err = q.client.Create(ctx, stateFn("next", scope.Namespace, &fv1.StateConfig{Keyspace: scope.Keyspace}))
+	}
+	return keys, err
+}
+
+func TestPurgeRechecksClaimantsPerPage(t *testing.T) {
+	t.Parallel()
+	fn := stateFn("owner", "ns", &fv1.StateConfig{})
+	fn.Finalizers = []string{stateFinalizer}
+	r, c, kv := newTestReconciler(t, fn)
+	seedKeys(t, kv, "ns", "owner", "a", "b")
+	paged := &claimOnNextPage{KVStore: kv, client: c}
+	r.kv = paged
+	require.NoError(t, c.Delete(t.Context(), fn))
+	reconcile(t, r, fn.Name, fn.Namespace)
+	assert.Equal(t, 2, paged.pages)
+	assert.Equal(t, 1, keyCount(t, kv, "ns", "owner"))
+}
+
+type failedOwnershipReader struct{ client.Reader }
+
+func (failedOwnershipReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return assert.AnError
+}
+
+func TestOwnershipLookupFailureKeepsFinalizer(t *testing.T) {
+	t.Parallel()
+	fn := stateFn("owner", "ns", &fv1.StateConfig{})
+	fn.Finalizers = []string{stateFinalizer}
+	r, c, kv := newTestReconciler(t, fn)
+	seedKeys(t, kv, "ns", "owner", "data")
+	require.NoError(t, c.Delete(t.Context(), fn))
+	r.apiReader = failedOwnershipReader{c}
+	key := client.ObjectKeyFromObject(fn)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.ErrorIs(t, err, assert.AnError)
+	assert.Equal(t, 1, keyCount(t, kv, "ns", "owner"))
+	var got fv1.Function
+	require.NoError(t, c.Get(t.Context(), key, &got))
+	assert.Contains(t, got.Finalizers, stateFinalizer)
 }

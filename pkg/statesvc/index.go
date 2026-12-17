@@ -106,8 +106,8 @@ func (ix *FunctionIndex) Known(namespace, keyspace string) bool {
 	return len(ix.byRef[keyspaceRef{namespace: namespace, keyspace: keyspace}]) > 0
 }
 
-// ClaimedByOther reports whether a Function other than fn claims (ns, keyspace)
-// — the finalizer's "shared keyspace" purge guard.
+// ClaimedByOther reports claims visible in this replica's index. Cleanup
+// uses an API snapshot because the index may still be warming up.
 func (ix *FunctionIndex) ClaimedByOther(fn types.NamespacedName, namespace, keyspace string) bool {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()

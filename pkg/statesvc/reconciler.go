@@ -48,15 +48,16 @@ var deletionTimestampPredicate = predicate.Funcs{
 // finalizer work is idempotent (purging an empty keyspace is a no-op and
 // finalizer updates retry on conflict), so concurrent replicas are safe.
 type functionStateReconciler struct {
-	logger logr.Logger
-	client client.Client
-	index  *FunctionIndex
-	kv     statestore.KVStore // scoped store; purge respects no quota (deletes only)
+	logger    logr.Logger
+	client    client.Client
+	apiReader client.Reader // uncached ownership and finalizer checks
+	index     *FunctionIndex
+	kv        statestore.KVStore // scoped store; purge respects no quota (deletes only)
 }
 
 func (r *functionStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	fn := &fv1.Function{}
-	if err := r.client.Get(ctx, req.NamespacedName, fn); err != nil {
+	if err := r.apiReader.Get(ctx, req.NamespacedName, fn); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.index.Delete(req.NamespacedName)
 			return ctrl.Result{}, nil
@@ -78,7 +79,7 @@ func (r *functionStateReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// still opted in.
 		r.index.Delete(req.NamespacedName)
 		if controllerutil.ContainsFinalizer(fn, stateFinalizer) {
-			if _, err := r.updateFinalizerWithRetry(ctx, req.NamespacedName, func(f *fv1.Function) bool {
+			if _, err := r.updateFinalizerWithRetry(ctx, fn, func(f *fv1.Function) bool {
 				return controllerutil.RemoveFinalizer(f, stateFinalizer)
 			}); err != nil {
 				return ctrl.Result{}, err
@@ -89,15 +90,7 @@ func (r *functionStateReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	r.index.Upsert(req.NamespacedName, fn.Spec.State)
 	if !controllerutil.ContainsFinalizer(fn, stateFinalizer) {
-		if _, err := r.updateFinalizerWithRetry(ctx, req.NamespacedName, func(f *fv1.Function) bool {
-			// A delete may have raced in between the cached read above and this
-			// fresh Get: the API server forbids adding a finalizer to an object
-			// under deletion, so skip (the deletion reconcile, fired by the
-			// deletionTimestamp predicate, handles it). Prevents an error-requeue
-			// storm on the create→delete race.
-			if !f.DeletionTimestamp.IsZero() {
-				return false
-			}
+		if _, err := r.updateFinalizerWithRetry(ctx, fn, func(f *fv1.Function) bool {
 			return controllerutil.AddFinalizer(f, stateFinalizer)
 		}); err != nil {
 			return ctrl.Result{}, err
@@ -111,27 +104,18 @@ func (r *functionStateReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // finalizer so the delete retries rather than silently orphaning data.
 func (r *functionStateReconciler) reconcileDeletion(ctx context.Context, fn *fv1.Function) (ctrl.Result, error) {
 	nn := types.NamespacedName{Namespace: fn.Namespace, Name: fn.Name}
-	// Drop from the index FIRST so ClaimedByOther sees only live claimants,
-	// and tokens for this function stop verifying against the index guard.
+	// Stop authorizing new requests through this replica.
 	r.index.Delete(nn)
-
-	if controllerutil.ContainsFinalizer(fn, stateFinalizer) && fn.Spec.State != nil {
-		keyspace := fn.Spec.State.EffectiveKeyspace(fn.Name)
-		switch {
-		case fn.Annotations[AnnotationStateRetain] == "true":
-			r.logger.Info("retaining keyspace on function delete", "function", nn, "keyspace", keyspace)
-		case r.index.ClaimedByOther(nn, fn.Namespace, keyspace):
-			r.logger.Info("keyspace still claimed by another function; not purging", "function", nn, "keyspace", keyspace)
-		default:
-			if err := r.purgeKeyspace(ctx, fn.Namespace, keyspace); err != nil {
-				r.logger.Error(err, "purging keyspace; will retry", "function", nn, "keyspace", keyspace)
-				return ctrl.Result{}, err
-			}
-			r.logger.Info("purged keyspace on function delete", "function", nn, "keyspace", keyspace)
+	if !controllerutil.ContainsFinalizer(fn, stateFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	if fn.Spec.State != nil && fn.Annotations[AnnotationStateRetain] != "true" {
+		if err := r.purgeKeyspace(ctx, fn); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 
-	if _, err := r.updateFinalizerWithRetry(ctx, nn, func(f *fv1.Function) bool {
+	if _, err := r.updateFinalizerWithRetry(ctx, fn, func(f *fv1.Function) bool {
 		return controllerutil.RemoveFinalizer(f, stateFinalizer)
 	}); err != nil {
 		return ctrl.Result{}, err
@@ -139,15 +123,48 @@ func (r *functionStateReconciler) reconcileDeletion(ctx context.Context, fn *fv1
 	return ctrl.Result{}, nil
 }
 
-// purgeKeyspace deletes every key in the scope, paging until empty.
-func (r *functionStateReconciler) purgeKeyspace(ctx context.Context, namespace, keyspace string) error {
-	scope := statestore.Scope{Namespace: namespace, Owner: StateOwner, Keyspace: keyspace}
+// The local index can be incomplete during startup or a relist. Use one
+// API snapshot for both the deleting owner and every possible claimant.
+func (r *functionStateReconciler) canPurge(ctx context.Context, observed *fv1.Function, keyspace string) (bool, error) {
+	var list fv1.FunctionList
+	if err := r.apiReader.List(ctx, &list, client.InNamespace(observed.Namespace)); err != nil {
+		return false, err
+	}
+	owner := false
+	for i := range list.Items {
+		fn := &list.Items[i]
+		if fn.Spec.State == nil || fn.Spec.State.EffectiveKeyspace(fn.Name) != keyspace {
+			continue
+		}
+		if fn.Name == observed.Name {
+			owner = fn.UID == observed.UID && fn.Generation == observed.Generation &&
+				!fn.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(fn, stateFinalizer) &&
+				fn.Annotations[AnnotationStateRetain] != "true"
+		} else if fn.DeletionTimestamp.IsZero() || fn.Annotations[AnnotationStateRetain] == "true" {
+			return false, nil
+		}
+	}
+	return owner, nil
+}
+
+func (r *functionStateReconciler) purgeKeyspace(ctx context.Context, fn *fv1.Function) error {
+	scope := statestore.Scope{Namespace: fn.Namespace, Owner: StateOwner, Keyspace: fn.Spec.State.EffectiveKeyspace(fn.Name)}
 	for {
 		kp, err := r.kv.List(ctx, scope, "", statestore.Page{Limit: 500})
 		if err != nil {
 			return err
 		}
 		if len(kp.Keys) == 0 {
+			return nil
+		}
+		// Recheck after listing each page. Another replica may have
+		// finished deletion while this worker was waiting on storage.
+		ok, err := r.canPurge(ctx, fn, scope.Keyspace)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			r.logger.Info("skipping state purge after ownership check", "function", fn.Name, "namespace", fn.Namespace, "keyspace", scope.Keyspace)
 			return nil
 		}
 		for _, key := range kp.Keys {
@@ -161,11 +178,15 @@ func (r *functionStateReconciler) purgeKeyspace(ctx context.Context, namespace, 
 // updateFinalizerWithRetry re-reads and re-applies mutate under
 // RetryOnConflict (the funcreconciler idiom): benign write races retry
 // against fresh state, and a vanished Function counts as done.
-func (r *functionStateReconciler) updateFinalizerWithRetry(ctx context.Context, key types.NamespacedName, mutate func(*fv1.Function) bool) (gone bool, err error) {
+func (r *functionStateReconciler) updateFinalizerWithRetry(ctx context.Context, observed *fv1.Function, mutate func(*fv1.Function) bool) (gone bool, err error) {
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fn := &fv1.Function{}
-		if err := r.client.Get(ctx, key, fn); err != nil {
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(observed), fn); err != nil {
 			return err
+		}
+		if fn.UID != observed.UID || fn.Generation != observed.Generation ||
+			fn.DeletionTimestamp.IsZero() != observed.DeletionTimestamp.IsZero() {
+			return nil // the newer observation owns this decision
 		}
 		if !mutate(fn) {
 			return nil

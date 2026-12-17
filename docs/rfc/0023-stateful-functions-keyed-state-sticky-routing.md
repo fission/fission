@@ -173,9 +173,19 @@ Sticky routing changes endpoint *selection order* only for opted-in functions on
 - Sticky phase: distribution test (N keys over M pods, HRW balance within tolerance), pod-kill reshuffle affects only the killed pod's keys, `-race` on the resolver path under churn (the gorilla-Methods-style build-vs-serve races live here).
 - RFC-0020 bench: state-API latency scenario (target p99 < 5ms in-cluster, measured in both embedded mode and against an external Postgres) and sticky cache-hit-rate scenario.
 
+## Keyspace lifecycle on function delete
+
+The state service normally purges the keyspace before releasing the Function finalizer.
+Set `fission.io/state-retain: "true"` before deletion to keep the data.
+Before deleting each page of keys, the worker lists Functions directly from Kubernetes in the same namespace.
+It checks the deleting UID, generation, keyspace, finalizer and retention annotation, and skips deletion if another live Function claims the keyspace.
+An ownership lookup failure keeps the finalizer for retry.
+Kubernetes and the key store do not share a transaction.
+A claim made after the page check cannot protect that page.
+For a handoff, set retention before deleting the old Function.
+
 ## Open questions
 
-- **Keyspace lifecycle on function delete.** A keyspace outlives nothing automatically today — deleting a stateful `Function` leaves its keys in the store. The keyspace defaults to the function name but is explicit precisely so a rename does not orphan data, which means delete cannot blindly purge. Leaning: a Function finalizer that, on delete, either purges the keyspace (default) or leaves it for an explicit `--keep-state` / operator retention policy; either way the decision must be a deliberate design element in phase 1, not an afterthought (an unbounded orphaned keyspace is a namespace-budget leak). Prefix-delete needs the same `List`+`Delete` primitives the abuse-prone `List` endpoint exposes, so the two questions are linked.
 - Admin/global access model for `fission fn state` when authentication is disabled (leaning: require the internal auth secret path, refuse otherwise — fail closed like MCP).
 - Whether `Backend: redis` selection is per-function (as drafted) or per-namespace policy (operator-controlled); per-function is more flexible, per-namespace easier to reason about for capacity.
 - Key listing pagination limits and whether `List` is even exposed to functions in v1 (needed for cleanup patterns, but it is the most abusable endpoint).
