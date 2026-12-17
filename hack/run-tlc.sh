@@ -124,6 +124,7 @@ negative_controls=(
   "workflowwait-restore:W34IndependentWait" \
   "workflowwait-head:W35StableWait" \
   "workflowwait-legacy:W36NoEarlyWake" \
+  "purgeprogress-steal:NoMiss" \
   "purgemark-blind:KeepNewWrite" \
   "purgemark-version:KeepNewWrite" \
   "purgemark-overwrite:KeepNewWrite" \

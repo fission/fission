@@ -32,6 +32,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `cursoridentity.tla` | Topic cursor ownership during an upgrade | MQ trigger |
 | `cursorretry.tla` | Topic cursor recovery after the last delivery | MQ trigger |
 | `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
+| `purgeprogress.tla` | Concurrent cleanup of the last key after a worker stops | RFC-0023 State service |
 | `purgemark.tla` | State cleanup racing with writes and a second worker | RFC-0023 State service |
 | `statecleanup.tla` | State ownership checks before each purge page and finalizer release | RFC-0023 State service |
 | `watchreplace.tla` | Replacement events during an informer relist | Controller, builder, workflow and versioning watches |
@@ -332,11 +333,20 @@ A workflow deletion request must wake the finalizer even when the generation sta
 The model checks filter decisions and excludes queue delivery.
 
 `purgemark` checks one key with two cleanup workers and one new claimant.
-Each worker marks the key before it reads the current owners.
+Each worker obtains the current mark before it reads the owners.
 A write clears the mark even if the key version starts again at one.
-A worker may delete only its own mark.
-The model assumes distinct tokens and one write after the claim.
+Workers may share a mark, but a worker may delete only entries that still carry the token it obtained.
+The model assumes distinct tokens for new batches and one write after the claim.
 It does not protect unchanged data if a claim arrives after the ownership check.
+
+`purgeprogress` checks the last live key with two workers.
+The owners stay unchanged, both workers can purge, and writes have stopped.
+One worker may stop permanently, including after marking the key.
+Weak fairness requires each surviving worker to keep taking enabled steps.
+`NoMiss` requires a delete of this unchanged key to succeed while it is live.
+`Finish` requires eventual removal.
+To reproduce the old cycle locally, set `Steal = TRUE` and omit `INVARIANT NoMiss` in a copy of the positive configuration.
+Each worker then replaces the other worker’s token before that worker can delete the key.
 
 `statecleanup` follows a delayed cleanup worker across two pages of keys.
 A new claimant or a replacement can appear between checks.
@@ -2010,11 +2020,12 @@ are **expected to fail** — each documents why a guard exists:
 - `watchreplace-finalizer.cfg` ignores deletion without a generation change and violates `ObserveDeletion`.
 - `watchreplace-tenant.cfg` admits updates outside the tenant set and violates `Scoped`.
 - `watchreplace-all.cfg` admits routine status writes and violates `Quiet`.
+- `purgeprogress-steal.cfg` replaces an outstanding mark and violates `NoMiss`.
 - `purgemark-blind.cfg` deletes unconditionally and violates `KeepNewWrite`.
 - `purgemark-version.cfg` trusts a reused version and violates `KeepNewWrite`.
 - `purgemark-overwrite.cfg` keeps the mark on overwrite and violates `KeepNewWrite`.
 - `purgemark-replace.cfg` copies the mark to a replacement and violates `KeepNewWrite`.
-- `purgemark-any.cfg` accepts another worker’s mark and violates `KeepNewWrite`.
+- `purgemark-any.cfg` accepts a later batch’s mark and violates `KeepNewWrite`.
 - `statecleanup-owner.cfg` ignores a replacement UID and violates `CurrentOwnerOnly`.
 - `statecleanup-index.cfg` trusts an incomplete local index and violates `CurrentOwnerOnly`.
 - `statecleanup-once.cfg` reuses the first page decision after ownership changes and violates `CurrentOwnerOnly`.
