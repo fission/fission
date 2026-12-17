@@ -16,6 +16,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowstart.tla` | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
+| `workflowlate.tla` | Concurrent output and checkpoint writes during cleanup | RFC-0022 workflow engine |
 | `workflowretention.tla` | Retention ties, stale listings and late finalizer cleanup | RFC-0022 workflow engine |
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
 | `kafkaready.tla` | Kafka partition offsets at startup | MQ trigger |
@@ -1728,6 +1729,10 @@ Run `go test -race -run 'TestP[123]' ./pkg/executor/fscache` to check these case
 
 ## Workflow replay and cleanup
 
+`workflowlate` models two writers that share a key and a finalizer that trims the log before listing keys.
+It checks that successful cleanup and completed writes leave no key when storage calls succeed.
+A failed read must preserve a live key even if the writer cannot verify the log.
+The model excludes worker crashes and assumes each storage operation is atomic.
 `workflowretention` uses two replicas, two runs with the same finish time and a retention count of one.
 It checks that both replicas select the same survivor and that delayed cleanup preserves data for a replacement run.
 The model assumes the replacement writes UID-prefixed keys and all cleanup workers understand those keys.
@@ -2270,6 +2275,9 @@ are **expected to fail** — each documents why a guard exists:
 - `workflowfold-overlap.cfg` schedules a retry without a prior failure and violates `RetryAfterFail`.
 - `workflowfold-zero.cfg` reports an outcome for attempt zero and violates `ResultHasSched`.
 - `workflowbranch-early.cfg` joins when only one branch succeeded and violates `JoinAfterAllBranches`.
+- `workflowlate-skip.cfg` omits the post-write check and violates `W29Reclaimed`.
+- `workflowlate-order.cfg` lists keys before trimming the log and violates `W29Reclaimed`.
+- `workflowlate-error.cfg` treats a read error as an empty stream and violates `W30KeepLive`.
 - `workflowretention-tie.cfg` lets replicas disagree on tied runs and violates `W27SameSurvivor`.
 - `workflowretention-direct.cfg` deletes data from a stale listing and violates `W28PreserveReplacement`.
 - `workflowretention-scope.cfg` deletes the entire name-based scope and violates `W28PreserveReplacement`.
