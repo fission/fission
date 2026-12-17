@@ -18,6 +18,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCollectArtifact(t *testing.T) {
+	t.Parallel()
+	shared := t.TempDir()
+	outside := t.TempDir()
+	for _, dir := range []string{shared, outside} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app"), []byte("compiled"), 0o644))
+	}
+	require.NoError(t, os.Symlink(outside, filepath.Join(shared, "other")))
+	require.NoError(t, os.Symlink(filepath.Join(outside, "app"), filepath.Join(shared, "file")))
+	require.NoError(t, os.Symlink("app", filepath.Join(shared, "alias")))
+	for _, name := range []string{".", "other", "other/app", "file", "../app", filepath.Join(outside, "app")} {
+		dst := filepath.Join(t.TempDir(), "deploy")
+		require.Error(t, collectArtifact(shared, name, dst), name)
+		assert.NoFileExists(t, dst)
+		assert.NoDirExists(t, dst)
+	}
+	for _, name := range []string{"app", "alias"} {
+		dst := filepath.Join(t.TempDir(), "deploy")
+		require.NoError(t, collectArtifact(shared, name, dst))
+		data, err := os.ReadFile(dst)
+		require.NoError(t, err)
+		assert.Equal(t, "compiled", string(data))
+	}
+}
+
 func TestCopyTree(t *testing.T) {
 	t.Run("single file", func(t *testing.T) {
 		dir := t.TempDir()
