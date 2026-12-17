@@ -326,7 +326,7 @@ func parseMountFlags(values []string, flagName string) (map[string]string, error
 	return out, nil
 }
 
-func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string) (mounts []bindMount, err error) {
+func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string) (_ []bindMount, err error) {
 	secrets := input.StringSlice(flagkey.FnSecret)
 	cfgMaps := input.StringSlice(flagkey.FnCfgMap)
 
@@ -359,7 +359,8 @@ func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string
 	if !opts.ClusterAvailable() {
 		return nil, fmt.Errorf("--%v/--%v need a Kubernetes cluster to read the referenced objects; omit them to run cluster-less", flagkey.FnSecret, flagkey.FnCfgMap)
 	}
-	// Don't leave decrypted Secret material on disk if a later read fails.
+	// Keep the partial list separate from the nil result returned on failure.
+	var mounts []bindMount
 	defer func() {
 		if err != nil {
 			for _, m := range mounts {
@@ -373,13 +374,13 @@ func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string
 		if err != nil {
 			return nil, fmt.Errorf("read secret %q: %w", name, err)
 		}
-		dir, err := writeBindingDir("fission-run-secret-", s.Data)
-		if err != nil {
-			return nil, err
-		}
 		sub, err := fv1.ObjectSubPath(secretMounts[name], namespace, name)
 		if err != nil {
 			return nil, fmt.Errorf("--%v %v: %w", flagkey.FnSecretMount, name, err)
+		}
+		dir, err := writeBindingDir("fission-run-secret-", s.Data)
+		if err != nil {
+			return nil, err
 		}
 		mounts = append(mounts, bindMount{HostDir: dir, ContainerDir: filepath.Join(secretsMountPath, sub)})
 	}
@@ -393,21 +394,21 @@ func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string
 			data[k] = []byte(v)
 		}
 		maps.Copy(data, c.BinaryData)
-		dir, err := writeBindingDir("fission-run-cfgmap-", data)
-		if err != nil {
-			return nil, err
-		}
 		sub, err := fv1.ObjectSubPath(cfgMapMounts[name], namespace, name)
 		if err != nil {
 			return nil, fmt.Errorf("--%v %v: %w", flagkey.FnCfgMapMount, name, err)
+		}
+		dir, err := writeBindingDir("fission-run-cfgmap-", data)
+		if err != nil {
+			return nil, err
 		}
 		mounts = append(mounts, bindMount{HostDir: dir, ContainerDir: filepath.Join(configsMountPath, sub)})
 	}
 	return mounts, nil
 }
 
-func writeBindingDir(prefix string, data map[string][]byte) (dir string, err error) {
-	dir, err = os.MkdirTemp("", prefix)
+func writeBindingDir(prefix string, data map[string][]byte) (_ string, err error) {
+	dir, err := os.MkdirTemp("", prefix)
 	if err != nil {
 		return "", err
 	}
@@ -718,12 +719,12 @@ func invokeLocal(ctx context.Context, cfg runConfig, hostPort int, stdout, stder
 // into a temp userfunc dir. It returns the bind mounts to prepend, a prepare
 // closure rerun on every --watch reload (a no-op for a direct directory mount),
 // and a cleanup for any temp dir it created.
-func prepareEnvSource(ctx context.Context, rt localRuntime, cfg runConfig, stderr io.Writer) (mounts []bindMount, prepare func() error, cleanup func(), err error) {
+func prepareEnvSource(ctx context.Context, rt localRuntime, cfg runConfig, stderr io.Writer) (mounts []bindMount, prepare func() error, _ func(), err error) {
 	// Accumulate temp-dir cleanups; unwind them on an error return, hand them to
 	// the caller on success. mkTemp registers each dir so no error path has to
 	// remember to clean up by hand.
 	var cleanups []func()
-	cleanup = func() {
+	cleanup := func() {
 		for _, fn := range slices.Backward(cleanups) {
 			fn()
 		}

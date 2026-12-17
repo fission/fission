@@ -24,10 +24,16 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/fetcher"
+	"github.com/fission/fission/pkg/fission-cli/cliwrapper/driver/dummy"
+	"github.com/fission/fission/pkg/fission-cli/cmd"
+	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
+	fissionfake "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 	"github.com/fission/fission/pkg/utils/correlation"
 )
 
@@ -312,6 +318,57 @@ func TestRunLocalKeepLeavesContainer(t *testing.T) {
 
 	assert.False(t, f.stopped, "container should be left running with --keep")
 	assert.Contains(t, stderr.String(), "Keeping container")
+}
+
+func TestRunPreparationFailureCleanup(t *testing.T) {
+	meta := metav1.ObjectMeta{Name: "one", Namespace: "default"}
+	kc := k8sfake.NewClientset(&corev1.Secret{ObjectMeta: meta, Data: map[string][]byte{"key": []byte("value")}},
+		&corev1.ConfigMap{ObjectMeta: meta, Data: map[string]string{"key": "value"}})
+	cmd.ResetClientsetForTest()
+	cmd.SetClientset(cmd.Client{KubernetesClient: kc, FissionClientSet: &fissionfake.Clientset{}})
+	t.Cleanup(cmd.ResetClientsetForTest)
+	for _, tc := range []struct {
+		name  string
+		flags []dummy.Flag
+	}{
+		{"second secret missing", []dummy.Flag{dummy.StringSlice(flagkey.FnSecret, []string{"one", "missing"})}},
+		{"config map missing", []dummy.Flag{dummy.StringSlice(flagkey.FnSecret, []string{"one"}), dummy.StringSlice(flagkey.FnCfgMap, []string{"missing"})}},
+		{"invalid secret path", []dummy.Flag{dummy.StringSlice(flagkey.FnSecretMount, []string{"one=../invalid"})}},
+		{"invalid config map path", []dummy.Flag{dummy.StringSlice(flagkey.FnCfgMapMount, []string{"one=../invalid"})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkRunTempDir(t)
+			mounts, err := (&RunSubCommand{}).materializeBindings(dummy.TestFlagSetWith(tc.flags...), "default")
+			require.Error(t, err)
+			assert.Nil(t, mounts)
+		})
+	}
+	t.Run("binding write failure", func(t *testing.T) {
+		checkRunTempDir(t)
+		_, err := writeBindingDir("binding-", map[string][]byte{"../invalid": nil})
+		require.Error(t, err)
+	})
+	t.Run("source staging failure", func(t *testing.T) {
+		cfg := runConfig{builderImage: "builder:test", codePath: filepath.Join(t.TempDir(), "missing")}
+		checkRunTempDir(t)
+		require.NotPanics(t, func() {
+			_, _, _, err := prepareEnvSource(t.Context(), &fakeRuntime{}, cfg, io.Discard)
+			assert.ErrorContains(t, err, "staging source")
+		})
+	})
+}
+
+func checkRunTempDir(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, dir)
+	}
+	t.Cleanup(func() {
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		assert.Empty(t, entries)
+	})
 }
 
 func TestWriteBindingDirRejectsTraversalKey(t *testing.T) {
