@@ -124,6 +124,10 @@ negative_controls=(
   "workflowwait-restore:W34IndependentWait" \
   "workflowwait-head:W35StableWait" \
   "workflowwait-legacy:W36NoEarlyWake" \
+  "workflowpublish-early:W40ReadableEvent" \
+  "workflowpublish-legacy:W41AccessibleOutput" \
+  "workflowpublish-split:W42AtomicAcceptance" \
+  "workflowpublish-start:W43Started" \
   "workflowdeadline-resync:W37BoundedWake" \
   "workflowdeadline-retry:W37BoundedWake" \
   "workflowdeadline-strict:W38ExpireOnTime" \

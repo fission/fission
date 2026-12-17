@@ -13,6 +13,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowresponse.tla` | Shutdown and timeout during HTTP response reads | RFC-0022 workflow engine |
 | `workflowdelivery.tla` | Function delivery identity across replay and retry | RFC-0022 workflow engine |
 | `workflowadvance.tla` | Choice and Catch cycles during replay | RFC-0022 workflow engine |
+| `workflowpublish.tla` | Immediate workflow completion and large final results | RFC-0022 workflow engine |
 | `workflowdeadline.tla` | Run deadline checks during quiet waits and status retries | RFC-0022 workflow engine |
 | `workflowdispatch.tla` | Dispatch after cancellation and missing history during replay or retry | RFC-0022 workflow engine |
 | `workflowstart.tla` | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
@@ -1754,6 +1755,10 @@ The model covers queue identity and event order and omits wall-clock delays.
 It models a conflicting append and the subsequent history check as one step.
 The Go tests also cover cleanup between pages of history.
 Older queued messages have no sequence and can only check for termination across the full history.
+`workflowpublish` checks a successful run that reaches completion before the first status update.
+It covers small results, large results, replay of a legacy inline result and a status conflict.
+Stored output is immutable during the check.
+Deletion and payload encoding are outside this model.
 `workflowdeadline` checks a quiet run with a three-tick deadline and a longer wait.
 An early wake can trigger another check and a status write can take one tick.
 The model checks requested wake times and assumes the queue serves them promptly.
@@ -2308,6 +2313,10 @@ are **expected to fail** — each documents why a guard exists:
 - `workflowadvance-choice.cfg` allows the same Choice to repeat and violates `W18NoRepeatedTransition`.
 - `workflowadvance-catch.cfg` allows an entry failure to loop through Catch and violates `W18NoRepeatedTransition`.
 - `workflowadvance-state.cfg` rejects a valid second visit with new input and violates `W19AllowChangedInput`.
+- `workflowpublish-early.cfg` records a reference before writing the output and violates `W40ReadableEvent`.
+- `workflowpublish-legacy.cfg` drops a large inline result from a legacy event and violates `W41AccessibleOutput`.
+- `workflowpublish-split.cfg` saves the phase before the acceptance condition and violates `W42AtomicAcceptance`.
+- `workflowpublish-start.cfg` omits the start time for immediate success and violates `W43Started`.
 - `workflowdeadline-resync.cfg` always waits for resync and violates `W37BoundedWake`.
 - `workflowdeadline-retry.cfg` ignores the deadline on a failed status write and violates `W37BoundedWake`.
 - `workflowdeadline-strict.cfg` permits work at the exact deadline and violates `W38ExpireOnTime`.
