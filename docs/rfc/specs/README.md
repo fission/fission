@@ -15,6 +15,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowadvance.tla` | Choice and Catch cycles during replay | RFC-0022 workflow engine |
 | `workflowdispatch.tla` | Dispatch after cancellation and missing history during replay or retry | RFC-0022 workflow engine |
 | `workflowstart.tla` | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
+| `workflowwait.tla` | Wait revisits before acknowledgment and replay after upgrade | RFC-0022 workflow engine |
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
 | `workflowlate.tla` | Concurrent output and checkpoint writes during cleanup | RFC-0022 workflow engine |
@@ -1744,6 +1745,10 @@ It also checks that timers in two regions can use the same branch and state name
 It assumes different documents have different SHA-256 digests.
 A losing write can consume storage until run cleanup.
 
+`workflowwait` starts on a second visit to a Wait while the first delivery is still leased.
+It checks that the new visit gets one independent timer even after sibling progress or checkpoint recovery.
+Redelivery of the first message must leave the second wait intact.
+The model covers queue identity and event order and omits wall-clock delays.
 `workflowtimer` checks one timer armed at a known sequence and delivered at most twice.
 It models a conflicting append and the subsequent history check as one step.
 The Go tests also cover cleanup between pages of history.
@@ -2304,6 +2309,10 @@ are **expected to fail** — each documents why a guard exists:
 - `workflowstart-stale.cfg` applies an old lookup failure to a started run and violates `W15OneDecision`.
 - `workflowstart-open.cfg` leaves an empty stream open after deletion and violates `W16NoRestart`.
 - `workflowstart-spin.cfg` retries a conflicting append without reading the missing events and violates `W17NoSpin`.
+- `workflowwait-reuse.cfg` shares a key across visits and violates `W34IndependentWait`.
+- `workflowwait-restore.cfg` trusts an old checkpoint without a wait sequence and violates `W34IndependentWait`.
+- `workflowwait-head.cfg` includes unrelated sibling progress in the key and violates `W35StableWait`.
+- `workflowwait-legacy.cfg` skips duplicate detection for old messages and violates `W36NoEarlyWake`.
 - `workflowtimer-fresh.cfg` reads the head at delivery and violates `W12Closed` after cancellation.
 - `workflowtimer-unfenced.cfg` trims an active stream without advancing its head and violates `W13Reclaimed`.
 - `workflowtimer-duplicate.cfg` reuses the current head on redelivery and violates `W14OneDelivery`.
