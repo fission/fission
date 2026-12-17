@@ -243,14 +243,12 @@ func RegisterRetentionGCReconciler(mgr ctrl.Manager, logger logr.Logger, clients
 		clientset: clientset,
 	}
 
-	// GenerationChangedPredicate: an ordinary spec edit re-triggers a sweep,
+	// GenerationOrUIDChanged: an ordinary spec edit re-triggers a sweep,
 	// which is what catches a Retain LOWERING on an otherwise-unchanged
 	// function (nothing else about the sweep depends on what changed).
-	fnPredicates := []predicate.Predicate{predicate.GenerationChangedPredicate{}}
-	// CREATE-only: a version's own existence (not its later, nonexistent,
-	// updates -- FunctionVersion is immutable in practice) is what can make a
-	// sweep's retain-count math change (one more version now above the
-	// floor).
+	fnPredicates := []predicate.Predicate{controller.GenerationOrUIDChanged()}
+	// A newly observed version, including a replacement under the same
+	// name, can change the retain count.
 	versionPredicates := []predicate.Predicate{versionCreatePredicate()}
 	// Permissive (no predicate): every alias event -- including DELETE --
 	// must re-trigger a sweep of its function, because an alias delete (or a
@@ -276,13 +274,13 @@ func RegisterRetentionGCReconciler(mgr ctrl.Manager, logger logr.Logger, clients
 	return controller.CompleteTenantScoped(mgr, b, &fv1.Function{}, r)
 }
 
-// versionCreatePredicate admits only FunctionVersion Create events -- see
-// RegisterRetentionGCReconciler's comment on versionPredicates for why
-// Update/Delete/Generic are dropped.
+// versionCreatePredicate treats a replacement as a new FunctionVersion.
 func versionCreatePredicate() predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return true },
-		UpdateFunc:  func(event.UpdateEvent) bool { return false },
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld != nil && e.ObjectNew != nil && e.ObjectOld.GetUID() != e.ObjectNew.GetUID()
+		},
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}

@@ -784,3 +784,14 @@ func TestBuildPackageRejectsUnapprovedCommandBeforeFetch(t *testing.T) {
 		})
 	}
 }
+
+func TestPackageReplacementTrigger(t *testing.T) {
+	t.Parallel()
+	for _, status := range []fv1.BuildStatus{"", fv1.BuildStatusPending, fv1.BuildStatusRunning, fv1.BuildStatusSucceeded} {
+		old := sourcePkg("same", status)
+		old.UID = "old"
+		next := old.DeepCopy()
+		next.UID = "new"
+		assert.True(t, buildTriggerPredicate().Update(event.UpdateEvent{ObjectOld: old, ObjectNew: next}), "replacement status %q", status)
+	}
+}

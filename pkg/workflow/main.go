@@ -167,7 +167,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// append-then-enqueue path.
 	err = controller.RegisterTenantScopedWithRawSources(crMgr, &fv1.WorkflowRun{}, runReconciler, "workflowrun", 0,
 		[]source.TypedSource[reconcile.Request]{source.Channel(wakeCh, &handler.EnqueueRequestForObject{})},
-		predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))
+		workflowRunPredicate())
 	if err != nil {
 		return fmt.Errorf("error registering workflowrun reconciler: %w", err)
 	}
@@ -246,3 +246,14 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 
 // GetLogger keeps parity with sibling heads for the bundle dispatcher.
 func GetLogger() logr.Logger { return loggerfactory.GetLogger() }
+
+func workflowRunPredicate() predicate.Predicate {
+	// A relist can deliver a same-name replacement as an update. A
+	// deletion request must also wake a terminal run with a finalizer.
+	return predicate.Or(controller.GenerationOrUIDChanged(), predicate.AnnotationChangedPredicate{}, predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld != nil && e.ObjectNew != nil &&
+				e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero()
+		},
+	})
+}

@@ -60,21 +60,21 @@ func MembershipPredicate(nsr *utils.NamespaceResolver) predicate.Predicate {
 // Use it ONLY for namespaced Fission CRDs — never cluster-scoped types, whose
 // empty namespace would always be dropped.
 func RegisterTenantScoped(mgr ctrl.Manager, obj client.Object, reconciler reconcile.Reconciler, name string) error {
-	return RegisterTenantScopedWithPredicates(mgr, obj, reconciler, name, 0, predicate.GenerationChangedPredicate{})
+	return RegisterTenantScopedWithPredicates(mgr, obj, reconciler, name, 0, GenerationOrUIDChanged())
 }
 
 // RegisterTenantScopedWithConcurrency is RegisterWithConcurrency under the
-// multi-namespace model: the default GenerationChangedPredicate plus
+// multi-namespace model: the default GenerationOrUIDChanged plus
 // MembershipPredicate when dynamic namespaces are on.
 func RegisterTenantScopedWithConcurrency(mgr ctrl.Manager, obj client.Object, reconciler reconcile.Reconciler, name string, maxConcurrent int) error {
-	return RegisterTenantScopedWithPredicates(mgr, obj, reconciler, name, maxConcurrent, predicate.GenerationChangedPredicate{})
+	return RegisterTenantScopedWithPredicates(mgr, obj, reconciler, name, maxConcurrent, GenerationOrUIDChanged())
 }
 
 // RegisterTenantScopedWithPredicates is RegisterWithPredicates plus, when dynamic
 // namespaces are on, MembershipPredicate ANDed onto the supplied predicates AND a
 // FissionTenant watch that re-converges a namespace on onboarding (see
 // CompleteTenantScoped). The supplied predicates REPLACE the default
-// GenerationChangedPredicate (pass it explicitly if wanted).
+// GenerationOrUIDChanged (pass it explicitly if wanted).
 func RegisterTenantScopedWithPredicates(mgr ctrl.Manager, obj client.Object, reconciler reconcile.Reconciler, name string, maxConcurrent int, predicates ...predicate.Predicate) error {
 	return RegisterTenantScopedWithRawSources(mgr, obj, reconciler, name, maxConcurrent, nil, predicates...)
 }
@@ -83,7 +83,7 @@ func RegisterTenantScopedWithPredicates(mgr ctrl.Manager, obj client.Object, rec
 // plus raw event sources (e.g. a wake source.Channel whose pushers enqueue a
 // reconcile without a CR change — the workflow engine's append-then-wake
 // path). The supplied predicates REPLACE the default
-// GenerationChangedPredicate, and raw sources bypass predicates entirely
+// GenerationOrUIDChanged, and raw sources bypass predicates entirely
 // (their producers already decided the event matters).
 func RegisterTenantScopedWithRawSources(mgr ctrl.Manager, obj client.Object, reconciler reconcile.Reconciler, name string, maxConcurrent int, srcs []source.TypedSource[reconcile.Request], predicates ...predicate.Predicate) error {
 	b := builder.ControllerManagedBy(mgr).

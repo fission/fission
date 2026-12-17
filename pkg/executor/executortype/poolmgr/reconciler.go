@@ -243,7 +243,7 @@ func (gpm *GenericPoolManager) RegisterReconcilers(mgr ctrl.Manager) error {
 		cleaner: gpm,
 	}
 	if err := controller.RegisterWithPredicates(mgr, &appsv1.ReplicaSet{}, rr, "poolmgr-replicaset", 0,
-		poolmgrReplicaSetPredicate, predicate.GenerationChangedPredicate{}); err != nil {
+		poolmgrReplicaSetPredicate, controller.GenerationOrUIDChanged()); err != nil {
 		return err
 	}
 

@@ -84,10 +84,10 @@ func ownedObjectToFunction(_ context.Context, obj client.Object) []reconcile.Req
 const functionFinalizer = "fission.io/function-cleanup"
 
 // deletionTimestampPredicate passes Update events where the object is being
-// deleted (DeletionTimestamp set). The shared GenerationChangedPredicate drops
+// deleted (DeletionTimestamp set). The shared GenerationOrUIDChanged drops
 // these — setting DeletionTimestamp leaves Generation unchanged — which would
 // leave a finalizer-held Function unreconciled and wedge its delete. OR'd with
-// GenerationChangedPredicate so spec changes still trigger and status-only writes
+// GenerationOrUIDChanged so spec changes still trigger and status-only writes
 // are still filtered.
 var deletionTimestampPredicate = predicate.Funcs{
 	UpdateFunc: func(e event.UpdateEvent) bool {
@@ -264,8 +264,8 @@ func collectBackends(executorTypes map[fv1.ExecutorType]executortype.ExecutorTyp
 // (reliable cross-namespace teardown); when false, any existing cleanup finalizer
 // is drained instead.
 //
-// It uses Or(GenerationChangedPredicate, deletionTimestampPredicate) rather than
-// the bare GenerationChangedPredicate Register applies: status-only writes are
+// It uses Or(GenerationOrUIDChanged, deletionTimestampPredicate) rather than
+// the bare GenerationOrUIDChanged Register applies: status-only writes are
 // still filtered, but a delete (DeletionTimestamp set, Generation unchanged) must
 // reach the reconciler so a finalizer-held Function is torn down and released.
 func RegisterReconciler(mgr ctrl.Manager, logger logr.Logger, executorTypes map[fv1.ExecutorType]executortype.ExecutorType, finalizerEnabled bool) error {
@@ -300,7 +300,7 @@ func RegisterReconciler(mgr ctrl.Manager, logger logr.Logger, executorTypes map[
 	// (dynamic OR cluster mode) the membership predicate is ANDed on so the
 	// cluster-wide cache only reconciles Functions in live tenant namespaces (no-op
 	// in static mode, where the cache is already namespace-scoped).
-	funcPredicate := predicate.Or(predicate.GenerationChangedPredicate{}, deletionTimestampPredicate)
+	funcPredicate := predicate.Or(controller.GenerationOrUIDChanged(), deletionTimestampPredicate)
 	if utils.CrdWatchClusterWide() {
 		funcPredicate = predicate.And(funcPredicate, controller.MembershipPredicate(utils.DefaultNSResolver()))
 	}

@@ -77,7 +77,7 @@ func RegisterAutoPublishReconciler(mgr ctrl.Manager, logger logr.Logger, clients
 		clientset: clientset,
 	}
 
-	fnPredicates := []predicate.Predicate{predicate.GenerationChangedPredicate{}}
+	fnPredicates := []predicate.Predicate{controller.GenerationOrUIDChanged()}
 	pkgPredicates := []predicate.Predicate{packageBuildReadyPredicate()}
 	if utils.CrdWatchClusterWide() {
 		mp := controller.MembershipPredicate(utils.DefaultNSResolver())
@@ -95,7 +95,7 @@ func RegisterAutoPublishReconciler(mgr ctrl.Manager, logger logr.Logger, clients
 }
 
 // packageBuildReadyPredicate admits a Package Create already in a
-// build-ready terminal state, and an Update whose BuildStatus TRANSITIONS
+// build-ready terminal state, a ready replacement, and an Update whose BuildStatus transitions
 // INTO one (succeeded or none) from a non-ready one. The shape mirrors
 // pkg/buildermgr/package_reconciler.go's buildTriggerPredicate (transition
 // detection on Update, not a bare field check): without the "was not already
@@ -116,7 +116,7 @@ func packageBuildReadyPredicate() predicate.Predicate {
 			if !ok1 || !ok2 {
 				return false
 			}
-			return buildReady(newPkg.Status.BuildStatus) && !buildReady(oldPkg.Status.BuildStatus)
+			return buildReady(newPkg.Status.BuildStatus) && (oldPkg.UID != newPkg.UID || !buildReady(oldPkg.Status.BuildStatus))
 		},
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },

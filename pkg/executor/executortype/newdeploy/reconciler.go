@@ -116,7 +116,7 @@ func reconcileNewdeployEnv(ctx context.Context, up envFunctionUpdater, old, env 
 		// environment. Matches the old AddFunc no-op.
 		return 0, nil
 	}
-	if old.Spec.Runtime.Image != env.Spec.Runtime.Image || old.Generation != env.Generation {
+	if old.UID != env.UID || old.Spec.Runtime.Image != env.Spec.Runtime.Image || old.Generation != env.Generation {
 		if err := up.updateEnvFunctions(ctx, env); err != nil {
 			return 0, err
 		}

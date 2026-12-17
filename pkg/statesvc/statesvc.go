@@ -150,7 +150,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// before it lands, orphaning the keyspace. Concurrency keeps the add ahead
 	// of realistic deletes; reconciles are still serialized per Function key.
 	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.Function{}, r, "statesvc-function", stateReconcileConcurrency,
-		predicate.Or(predicate.GenerationChangedPredicate{}, deletionTimestampPredicate)); err != nil {
+		predicate.Or(controller.GenerationOrUIDChanged(), deletionTimestampPredicate)); err != nil {
 		return fmt.Errorf("error registering statesvc function reconciler: %w", err)
 	}
 

@@ -478,8 +478,8 @@ func (r *PackageReconciler) propagateFunctionFailure(ctx context.Context, logger
 //   - Create: always enqueue — to set the initial status or build a freshly
 //     applied pending package. This also fires for every existing Package when
 //     the controller starts and re-lists, so an interrupted build resumes.
-//   - Update: enqueue when BuildStatus transitions INTO pending, OR when the
-//     SPEC changed (Generation moved). The reconciler's own
+//   - Update: treat a new UID as a create. For the same UID, enqueue on a
+//     transition into pending or a content change. The reconciler's own
 //     running/succeeded/failed/none status writes are therefore dropped — it
 //     neither re-triggers itself nor risks double-building off a stale cache
 //     read of its own status write — while a Git-applied archive or OCI digest
@@ -500,6 +500,9 @@ func buildTriggerPredicate() predicate.Predicate {
 			newPkg, ok2 := e.ObjectNew.(*fv1.Package)
 			if !ok1 || !ok2 {
 				return false
+			}
+			if oldPkg.UID != newPkg.UID {
+				return true
 			}
 			if newPkg.Status.BuildStatus == fv1.BuildStatusPending &&
 				oldPkg.Status.BuildStatus != fv1.BuildStatusPending {

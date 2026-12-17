@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
@@ -180,4 +181,23 @@ func TestLegacyWorkflowOutputAfterStatusFailure(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, string(output), string(data))
 	assert.Len(t, h.log(t), 3, "status recovery must not rewrite history")
+}
+
+func TestWorkflowRunWatch(t *testing.T) {
+	t.Parallel()
+	old := &fv1.WorkflowRun{Name: "run", UID: "old", Generation: 1}
+	p := workflowRunPredicate()
+	next := old.DeepCopy()
+	next.ResourceVersion = "2"
+	next.Status.Phase = fv1.WorkflowRunRunning
+	update := event.UpdateEvent{ObjectOld: old, ObjectNew: next}
+	assert.False(t, p.Update(update), "status feedback")
+	next.UID = "new"
+	assert.True(t, p.Update(update), "same-generation replacement")
+	next.UID = old.UID
+	next.DeletionTimestamp = new(metav1.Now())
+	assert.True(t, p.Update(update), "finalizer cleanup")
+	next.DeletionTimestamp = nil
+	next.Annotations = map[string]string{CancelAnnotation: "true"}
+	assert.True(t, p.Update(update), "cancellation")
 }
