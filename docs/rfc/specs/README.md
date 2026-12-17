@@ -88,6 +88,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `fetchstage.tla` | Overlapping archive downloads and publication | Fetcher |
 | `buildfiles.tla` | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
 | `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
+| `pluginorder.tla` | Plugin discovery and alias precedence | CLI |
 | `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
 | `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
 | `envroll.tla` | Partial image rollouts, retries and rollback | Newdeploy |
@@ -936,6 +937,19 @@ A second attempt can stage files before, during or after cleanup.
 The model assumes distinct generated UUIDs and successful file operations.
 It permits a retry after either removal and makes no guarantee that a client will retry.
 `TestBuilder/CleanHandler` checks the HTTP query and `TestDeletePackageFiles` checks the filesystem operations.
+
+## Plugin discovery
+
+`pluginorder` enumerates all 24 scan orders of four executables.
+Two share a filename, a third declares the same plugin under a different filename, and a fourth declares a different plugin.
+All four advertise one shared alias.
+`Once` checks that discovery probes only one copy of the shared filename.
+`Direct` checks that the metadata winner agrees with direct execution.
+`Alias` requires the first eligible plugin in search order after resolving name collisions.
+
+The `shadow`, `last` and `early` controls probe a hidden copy, overwrite a matching name and select an alias too early.
+The model assumes stable files and successful metadata requests.
+The Go tests also cover repeated directories and canceled discovery.
 
 ## CLI package updates
 

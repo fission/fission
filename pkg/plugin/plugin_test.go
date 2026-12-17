@@ -24,6 +24,20 @@ func TestMain(m *testing.M) {
 			os.Exit(2)
 		}
 		if os.Args[1] == "--plugin" {
+			if trace := os.Getenv("FISSION_TEST_PLUGIN_TRACE"); trace != "" {
+				f, err := os.OpenFile(trace, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+				if err != nil {
+					os.Exit(3)
+				}
+				_, err = fmt.Fprintln(f, os.Args[0])
+				if f.Close() != nil || err != nil {
+					os.Exit(4)
+				}
+			}
+			if filepath.Base(os.Args[0]) == Prefix+"alternate" {
+				fmt.Println(`{"name":"other","aliases":["bar"]}`)
+				os.Exit(0)
+			}
 			fmt.Println(`{"name":"foo","version":"1.0.1","aliases":["bar"],"usage":"Usage help"}`)
 		}
 		os.Exit(0)
@@ -89,4 +103,54 @@ func TestFindCanceled(t *testing.T) {
 	cancel()
 	_, err := Find(ctx, "missing")
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestDiscoveryPathOrder(t *testing.T) {
+	first := testPlugin(t)
+	firstDir := filepath.Dir(first.Path)
+	secondDir := t.TempDir()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(exe, filepath.Join(secondDir, filepath.Base(first.Path))))
+	trace := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("FISSION_TEST_PLUGIN_TRACE", trace)
+	sep := string(os.PathListSeparator)
+	t.Setenv("PATH", firstDir+sep+firstDir+sep+secondDir)
+	got := FindAll(t.Context())
+	require.Contains(t, got, "foo")
+	assert.Equal(t, first.Path, got["foo"].Path)
+	calls, err := os.ReadFile(trace)
+	require.NoError(t, err)
+	assert.Equal(t, first.Path+"\n", string(calls), "probe only the executable selected by PATH")
+	alias, err := Find(t.Context(), "bar")
+	require.NoError(t, err)
+	assert.Equal(t, first.Path, alias.Path)
+}
+
+func TestDiscoveryDeclaredName(t *testing.T) {
+	first := testPlugin(t)
+	secondDir := t.TempDir()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	other := filepath.Join(secondDir, Prefix+"alternate")
+	require.NoError(t, os.Symlink(exe, other))
+	t.Setenv("PATH", filepath.Dir(first.Path)+string(os.PathListSeparator)+secondDir)
+	got, err := Find(t.Context(), "other")
+	require.NoError(t, err)
+	assert.Equal(t, other, got.Path)
+	got, err = Find(t.Context(), "bar")
+	require.NoError(t, err)
+	assert.Equal(t, first.Path, got.Path)
+}
+
+func TestDiscoveryExactFilenameWins(t *testing.T) {
+	winner := testPlugin(t)
+	earlier := t.TempDir()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(exe, filepath.Join(earlier, Prefix+"renamed")))
+	t.Setenv("PATH", earlier+string(os.PathListSeparator)+filepath.Dir(winner.Path))
+	got, err := Find(t.Context(), "bar")
+	require.NoError(t, err)
+	assert.Equal(t, winner.Path, got.Path)
 }

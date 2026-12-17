@@ -368,6 +368,9 @@ for pair in \
   "buildpipe-line:Joined" \
   "buildpipe-cancel:Stopped" \
   "buildpipe-wait:Joined" \
+  "pluginorder-shadow:Once" \
+  "pluginorder-last:Direct" \
+  "pluginorder-early:Alias" \
   "pkgcommand-owner:CurrentTarget" \
   "pkgcommand-generation:CurrentTarget" \
   "pkgcommand-failed:CurrentTarget" \
