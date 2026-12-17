@@ -20,7 +20,7 @@ import (
 // two rate-limited workqueues + 4+1 wait.Until workers: controller-runtime
 // delivers add/update/delete through its own rate-limited workqueue
 // (MaxConcurrentReconciles lets independent triggers reconcile in parallel),
-// the GenerationChangedPredicate (in controller.Register) drops the status-only
+// GenerationOrUIDChanged admits replacements and drops the status-only
 // updates the old enqueueMqtUpdate filtered by generation, and a failed
 // subscribe/unsubscribe is retried via the returned error instead of os.Exit.
 //

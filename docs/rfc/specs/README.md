@@ -19,6 +19,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
 | `kafkaready.tla` | Kafka partition offsets at startup | MQ trigger |
 | `mqshutdown.tla` | MQ consumer startup and shutdown during leadership loss | MQ trigger |
+| `mqconsumer.tla` | Consumer identity across retries and trigger replacement | MQ trigger |
 | `mqstatus.tla` | Subscription status during provider handoff | MQ trigger |
 | `cursoridentity.tla` | Topic cursor ownership during an upgrade | MQ trigger |
 | `cursorretry.tla` | Topic cursor recovery after the last delivery | MQ trigger |
@@ -494,6 +495,19 @@ It excludes delivery failures, rebalances and offset commits.
 
 To test startup, group changes and cancellation, set `FISSION_KAFKA_TEST_BROKER` to a disposable broker that allows topic creation and deletion.
 Run `go test -race -tags=integration -count=1 -run TestKafkaLiveLifecycle ./pkg/mqtrigger/messageQueue/kafka`.
+
+## MQ consumer identity
+
+`mqconsumer` models one classic trigger and one spec change or same-name replacement.
+A delayed retry can arrive before or after that event.
+A consumer can stop while a reconcile waits in the queue.
+When the queue drains, `Current` checks the UID and generation and `Running` checks that the consumer is live.
+`Stable` forbids stopping a matching live consumer on a retry.
+
+The `filter` case drops a replacement event and `uid` reuses the previous object's consumer.
+The `restart` case interrupts a live consumer and `dead` reuses a stopped consumer.
+The model assumes a successful synchronous subscribe and one worker per key.
+It does not detect a consumer that stops without a subsequent reconcile.
 
 ## MQ shutdown
 

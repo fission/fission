@@ -246,6 +246,19 @@ func (mqt *MessageQueueTriggerManager) RegisterTrigger(trigger *fv1.MessageQueue
 	if err := mqt.ctx.Err(); err != nil {
 		return err
 	}
+	// A delayed retry can arrive after a newer reconcile has succeeded.
+	// Keep its live consumer and retry any missed status update. A name
+	// and generation can be reused after deletion, so require the UID.
+	if previous != nil && trigger.UID != "" && previous.trigger.UID == trigger.UID &&
+		previous.trigger.Generation == trigger.Generation {
+		select {
+		case <-previous.subscription.Done():
+			// Replace a stopped consumer even if the spec is unchanged.
+		default:
+			mqt.markMessageQueueTriggerBound(mqt.ctx, trigger)
+			return nil
+		}
+	}
 	if previous != nil {
 		if err := mqt.stopSubscription(previous.subscription); err != nil {
 			return err

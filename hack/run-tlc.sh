@@ -113,7 +113,7 @@ summarize_violation() {
 for cfg in \
   webhookcert.cfg queue.cfg workflowfold.cfg workflowbranch.cfg workflowregion.cfg workflowspill.cfg workflowtimer.cfg workflowstart.cfg \
   workflowadvance.cfg workflowdelivery.cfg workflowresponse.cfg workflowbackoff.cfg \
-  eventlogsub.cfg cursorretry.cfg cursoridentity.cfg mqstatus.cfg mqshutdown.cfg kafkaready.cfg quota.cfg aliasgc.cfg \
+  eventlogsub.cfg cursorretry.cfg cursoridentity.cfg mqstatus.cfg mqconsumer.cfg mqshutdown.cfg kafkaready.cfg quota.cfg aliasgc.cfg \
   endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg deploymentcache.cfg deployhit.cfg createrace.cfg createrollback.cfg objectteardown.cfg scalestart.cfg idlescale.cfg \
   poolhandoff.cfg pooladopt.cfg pooldeployment.cfg poolselector.cfg poolenv.cfg readyqueue.cfg poolclaim.cfg \
   poollifecycle.cfg funcdispatch.cfg envdispatch.cfg imageadoption.cfg poolownership.cfg versionservice.cfg serviceadoption.cfg executorsweep.cfg \
@@ -160,6 +160,10 @@ for pair in \
   "eventlogsub-blindwrite:CursorMonotonic" \
   "cursorretry-skip:Recovered" \
   "cursoridentity-reuse:OneOwner" \
+  "mqconsumer-filter:Current" \
+  "mqconsumer-uid:Current" \
+  "mqconsumer-restart:Stable" \
+  "mqconsumer-dead:Running" \
   "mqstatus-uid:Current" \
   "kafkaready-setup:NoSkip" \
   "kafkaready-first:NoSkip" \

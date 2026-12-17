@@ -150,7 +150,7 @@ func TestMessageQueueTriggerReconciler(t *testing.T) {
 	logger := loggerfactory.GetLogger()
 	ctx := t.Context()
 	mqt := &fv1.MessageQueueTrigger{
-		Name: "mqt1", Namespace: metav1.NamespaceDefault, Generation: 1,
+		Name: "mqt1", Namespace: metav1.NamespaceDefault, UID: "first", Generation: 1,
 		Spec: fv1.MessageQueueTriggerSpec{Topic: "topic-a", MessageQueueType: fv1.MessageQueueTypeKafka},
 	}
 	c := crfake.NewClientBuilder().
@@ -172,10 +172,34 @@ func TestMessageQueueTriggerReconciler(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, mgr.checkTriggerSubscription(mqt), "subscription should exist after reconcile")
 
-	// Reconcile again is idempotent (update path; still subscribed).
+	// A delayed retry must preserve the consumer, including its in-flight work.
+	first := mgr.getTriggerSubscription(mqt)
+	require.NotNil(t, first)
 	_, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.True(t, mgr.checkTriggerSubscription(mqt))
+	assert.Same(t, first, mgr.getTriggerSubscription(mqt))
+
+	// A stopped consumer must be replaced even at the same generation.
+	require.NoError(t, first.subscription.Stop())
+	<-first.subscription.Done()
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	second := mgr.getTriggerSubscription(mqt)
+	require.NotNil(t, second)
+	assert.NotSame(t, first, second)
+
+	// The cache can coalesce a delete and recreate into one update.
+	require.NoError(t, c.Delete(ctx, mqt))
+	mqt.UID = "replacement"
+	mqt.ResourceVersion = ""
+	require.NoError(t, c.Create(ctx, mqt))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	current := mgr.getTriggerSubscription(mqt)
+	require.NotNil(t, current)
+	assert.NotSame(t, second, current)
+	assert.Equal(t, mqt.UID, current.trigger.UID)
+	assert.Equal(t, second.trigger.Generation, current.trigger.Generation)
 
 	// Delete: a NotFound get tears the subscription down.
 	require.NoError(t, c.Delete(ctx, mqt))
