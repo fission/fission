@@ -20,6 +20,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/crd"
@@ -158,8 +159,10 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 
 	shape := deriveRouteShape(trigger)
 	fnGens := make(map[string]int64, len(rr.functionMap))
+	fnUIDs := make(map[string]types.UID, len(rr.functionMap))
 	for name, fn := range rr.functionMap {
 		fnGens[name] = fn.Generation
+		fnUIDs[name] = fn.UID
 	}
 	fnTimeout := fnTimeoutMap(rr.functionMap)
 	// StickyGen folds the sticky-config source function's Generation into the
@@ -179,7 +182,9 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 		Name:       trigger.Name,
 		TriggerGen: trigger.Generation,
 		FnGens:     fnGens,
+		FnUIDs:     fnUIDs,
 		AliasGens:  rr.AliasGens,
+		AliasUID:   rr.AliasUID,
 		StickyGen:  stickyGen,
 		ExactPath:  shape.exactPath,
 		PrefixPath: shape.prefixPath,
@@ -229,6 +234,32 @@ func (ts *HTTPTriggerSet) deleteTriggerIncremental(key types.NamespacedName) rou
 	return res
 }
 
+const aliasFunctionIndex = "spec.functionName"
+
+func aliasFunctionNames(obj client.Object) []string {
+	alias, ok := obj.(*fv1.FunctionAlias)
+	if !ok {
+		return nil
+	}
+	return []string{alias.Spec.FunctionName}
+}
+
+// Internal alias handlers read sticky settings from the live Function.
+// A Function update can change the key without touching any pinned version.
+func (ts *HTTPTriggerSet) refreshInternalAliases(ctx context.Context, key types.NamespacedName) error {
+	var aliases fv1.FunctionAliasList
+	if err := ts.client.List(ctx, &aliases, client.InNamespace(key.Namespace), client.MatchingFields{aliasFunctionIndex: key.Name}); err != nil {
+		return fmt.Errorf("listing aliases for %s: %w", key, err)
+	}
+	var errs error
+	for i := range aliases.Items {
+		if _, err := ts.applyAliasInternalRoute(ctx, &aliases.Items[i]); err != nil {
+			errs = errors.Join(errs, err)
+		}
+	}
+	return errs
+}
+
 // applyFunctionIncremental reconciles a function event: upsert its internal
 // route (insert = shape change, update = handler swap), then cascade to the
 // triggers resolving through it (their handlers close over the function
@@ -237,7 +268,7 @@ func (ts *HTTPTriggerSet) deleteTriggerIncremental(key types.NamespacedName) rou
 func (ts *HTTPTriggerSet) applyFunctionIncremental(ctx context.Context, fn *fv1.Function) (routetable.ApplyResult, error) {
 	key := types.NamespacedName{Namespace: fn.Namespace, Name: fn.Name}
 	fnTimeout := singleFnTimeout(fn)
-	res := ts.routeTable.ApplyFunction(routetable.InternalKey{NamespacedName: key}, fn.Generation, func() http.Handler {
+	res := ts.routeTable.ApplyOwnedFunction(routetable.InternalKey{NamespacedName: key}, fn.UID, fn.Generation, func() http.Handler {
 		return ts.buildInternalFunctionHandler(fn, fnTimeout)
 	})
 	routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", res.String())))
@@ -245,14 +276,14 @@ func (ts *HTTPTriggerSet) applyFunctionIncremental(ctx context.Context, fn *fv1.
 		ts.signalMaterialize()
 	}
 	ts.updateRoutesGauge()
-	return res, ts.reapplyTriggersForFunction(ctx, key)
+	return res, errors.Join(ts.reapplyTriggersForFunction(ctx, key), ts.refreshInternalAliases(ctx, key))
 }
 
 // deleteFunctionIncremental removes a deleted function's internal route and
 // cascades to its triggers (whose resolve now fails NotFound, dropping their
 // routes and marking FunctionNotFound).
 func (ts *HTTPTriggerSet) deleteFunctionIncremental(ctx context.Context, key types.NamespacedName) error {
-	if ts.routeTable.DeleteFunction(routetable.InternalKey{NamespacedName: key}) == routetable.ShapeChanged {
+	if ts.routeTable.DeleteFunctionRoutes(key) == routetable.ShapeChanged {
 		ts.signalMaterialize()
 		ts.updateRoutesGauge()
 	}
@@ -324,33 +355,16 @@ func internalKeyForVersion(v *fv1.FunctionVersion) routetable.InternalKey {
 	}
 }
 
-// aliasRouteGeneration folds every input that can change a materialized
-// `:<alias>` internal route's resolved backend(s) into one int64 for
-// ApplyFunction's identity-only change detection: the alias's own spec
-// Generation (a Weight/SecondaryVersion edit changes the served split
-// without touching either target Function's own Generation) plus each
-// resolved target's Generation, keyed by BackendKey and walked in sorted
-// order so the hash is independent of map iteration order.
-//
-// This must NOT be simplified to "just the resolved target's Generation"
-// (what the single-target case used before weighted internal routes existed):
-// a repoint (Status.ResolvedVersion moving to a different FunctionVersion,
-// which — see versioning.VersionedFunction's invariant — never shares a
-// Generation with the one it replaces) still changes the hash even though
-// alias.Generation itself does not move (Status is a subresource write), and
-// a weight-only edit (same two targets, new split) still changes the hash
-// even though neither target's Generation moves.
-//
-// alias is the caller's snapshot while rr comes from resolveByAlias's OWN
-// fresh re-Get of the same object (applyAliasInternalRoute's doc comment) —
-// a concurrent write landing between the two reads could pair a stale
-// alias.Generation with a fresher rr; this is a narrow, self-healing race
-// (any subsequent event, or the periodic resync, re-applies with both reads
-// fresh), not a correctness bug worth synchronizing against.
-func aliasRouteGeneration(alias *fv1.FunctionAlias, rr *resolveResult) int64 {
+// Hash the same alias snapshot that supplied the weights, even when the
+// triggering event is stale. The live generation tracks sticky settings.
+// Sort backend keys so a resync cannot change the revision by map order.
+func aliasRouteGeneration(name string, rr *resolveResult) int64 {
 	h := fnv.New64a()
 	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], uint64(alias.Generation))
+	_, _ = h.Write([]byte(rr.AliasUID))
+	binary.BigEndian.PutUint64(buf[:], uint64(rr.AliasGens[name]))
+	_, _ = h.Write(buf[:])
+	binary.BigEndian.PutUint64(buf[:], uint64(rr.stickySource.Generation))
 	_, _ = h.Write(buf[:])
 	for _, key := range slices.Sorted(maps.Keys(rr.functionMap)) {
 		_, _ = h.Write([]byte(key))
@@ -395,7 +409,7 @@ func (ts *HTTPTriggerSet) applyAliasInternalRoute(ctx context.Context, alias *fv
 	}
 
 	fnTimeout := fnTimeoutMap(rr.functionMap)
-	res := ts.routeTable.ApplyFunction(key, aliasRouteGeneration(alias, rr), func() http.Handler {
+	res := ts.routeTable.ApplyOwnedFunction(key, rr.stickySource.UID, aliasRouteGeneration(alias.Name, rr), func() http.Handler {
 		return ts.buildInternalAliasHandler(alias.Name, rr, fnTimeout)
 	})
 	routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", res.String())))
@@ -521,7 +535,7 @@ func (ts *HTTPTriggerSet) applyVersionIncremental(ctx context.Context, v *fv1.Fu
 	}
 
 	fnTimeout := singleFnTimeout(fn)
-	res := ts.routeTable.ApplyFunction(key, fn.Generation, func() http.Handler {
+	res := ts.routeTable.ApplyOwnedFunction(key, fn.UID, fn.Generation, func() http.Handler {
 		return ts.buildInternalFunctionHandler(fn, fnTimeout)
 	})
 	routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", res.String())))
@@ -820,7 +834,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 		fnTimeout := singleFnTimeout(fn)
 		// Apply the internal route directly (no trigger cascade — the
 		// triggers are re-applied below in this same pass).
-		res := ts.routeTable.ApplyFunction(routetable.InternalKey{NamespacedName: key}, fn.Generation, func() http.Handler {
+		res := ts.routeTable.ApplyOwnedFunction(routetable.InternalKey{NamespacedName: key}, fn.UID, fn.Generation, func() http.Handler {
 			return ts.buildInternalFunctionHandler(fn, fnTimeout)
 		})
 		if res != routetable.NoChange {
