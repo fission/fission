@@ -16,6 +16,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `workflowstart.tla` | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
 | `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
 | `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
+| `workflowretention.tla` | Retention ties, stale listings and late finalizer cleanup | RFC-0022 workflow engine |
 | `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
 | `kafkaready.tla` | Kafka partition offsets at startup | MQ trigger |
 | `mqshutdown.tla` | MQ consumer startup and shutdown during leadership loss | MQ trigger |
@@ -1727,6 +1728,10 @@ Run `go test -race -run 'TestP[123]' ./pkg/executor/fscache` to check these case
 
 ## Workflow replay and cleanup
 
+`workflowretention` uses two replicas, two runs with the same finish time and a retention count of one.
+It checks that both replicas select the same survivor and that delayed cleanup preserves data for a replacement run.
+The model assumes the replacement writes UID-prefixed keys and all cleanup workers understand those keys.
+It does not cover mixed releases or failed storage requests.
 `workflowregion` checks deterministic selection when more than one branch fails at entry.
 It also checks that timers in two regions can use the same branch and state names.
 `workflowspill` models two workers that write different large outputs before they compete to append a result.
@@ -1813,6 +1818,7 @@ For offline checks, run `./hack/run-tlc.sh --jar /path/to/tla2tools.jar`.
 The script checks the local copy against the same SHA-256 digest as the download.
 For each `.tla` file it runs the `.cfg` file with the same base name.
 Register each negative configuration with its expected invariant in `hack/run-tlc.sh`.
+The runner reads that list before starting TLC and uses a separate state directory for each configuration.
 The script fails if a configuration has no result in the new trace directory.
 You can combine `--jar` with `--specular` and `--trace-dir`.
 
@@ -2260,6 +2266,13 @@ are **expected to fail** — each documents why a guard exists:
 - `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
 - `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
 - `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.
+- `workflowfold-cas.cfg` lets two reconcilers append the same schedule and violates `NoDupSched`.
+- `workflowfold-overlap.cfg` schedules a retry without a prior failure and violates `RetryAfterFail`.
+- `workflowfold-zero.cfg` reports an outcome for attempt zero and violates `ResultHasSched`.
+- `workflowbranch-early.cfg` joins when only one branch succeeded and violates `JoinAfterAllBranches`.
+- `workflowretention-tie.cfg` lets replicas disagree on tied runs and violates `W27SameSurvivor`.
+- `workflowretention-direct.cfg` deletes data from a stale listing and violates `W28PreserveReplacement`.
+- `workflowretention-scope.cfg` deletes the entire name-based scope and violates `W28PreserveReplacement`.
 - `workflowbackoff-always.cfg` delays a task after a caught permanent error and violates `W25NoBackoffAfterCatch`.
 - `workflowbackoff-unbounded.cfg` delays a task after retry exhaustion and violates `W25NoBackoffAfterCatch`.
 - `workflowbackoff-never.cfg` schedules a retry before its timer fires and violates `W26RetryWaits`.

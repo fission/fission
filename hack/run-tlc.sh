@@ -93,9 +93,11 @@ fi
 cp "${SPECS_DIR}"/*.tla "${SPECS_DIR}"/*.cfg "${WORK_DIR}/"
 
 # tlc runs one config from the isolated work dir; returns non-zero on an
-# invariant violation or error.
+# invariant violation or error. A failed parse can leave TLC's default
+# timestamp directory behind. Give each config its own state directory so
+# the next check can start even in the same second.
 tlc() {
-  ( cd "${WORK_DIR}" && java -XX:+UseParallelGC -jar "${JAR}" -deadlock -config "$1" "$2" )
+  ( cd "${WORK_DIR}" && java -XX:+UseParallelGC -jar "${JAR}" -deadlock -metadir "states-${1%.cfg}" -config "$1" "$2" )
 }
 
 fail=0
@@ -110,27 +112,21 @@ summarize_violation() {
   fi
 }
 
-# Every model has a positive configuration with the same base name.
-for model in "${WORK_DIR}"/*.tla; do
-  spec="${model##*/}"
-  cfg="${spec%.tla}.cfg"
-  echo "=== TLC (must pass): ${cfg} ==="
-  if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
-    echo "PASS: ${cfg}"
-  else
-    echo "FAIL: ${cfg} reported an error but was expected to pass" >&2
-    fail=1
-    summarize_violation "${trace_dir}/${cfg}.out"
-  fi
-done
-
-# Each negative control must fail on the named invariant.
-for pair in \
+# Read the expected failures before starting TLC so that later edits to the
+# runner cannot change the list while the copied models are being checked.
+negative_controls=(
   "webhookcert-mint:StableAdmission" \
   "webhookcert-expiry:ValidReuse" \
   "webhookcert-names:CorrectHost" \
   "webhookcert-force:RotationHonored" \
   "webhookcert-split:EventualMatch" \
+  "workflowretention-tie:W27SameSurvivor" \
+  "workflowretention-direct:W28PreserveReplacement" \
+  "workflowretention-scope:W28PreserveReplacement" \
+  "workflowfold-cas:NoDupSched" \
+  "workflowfold-overlap:RetryAfterFail" \
+  "workflowfold-zero:ResultHasSched" \
+  "workflowbranch-early:JoinAfterAllBranches" \
   "workflowbackoff-always:W25NoBackoffAfterCatch" \
   "workflowbackoff-unbounded:W25NoBackoffAfterCatch" \
   "workflowbackoff-never:W26RetryWaits" \
@@ -656,7 +652,25 @@ for pair in \
   "addressdelivery-late:NoForeignRelease" \
   "addressdelivery-reuse:NoForeignRelease" \
   "leaderreserve-leak:L1NoLeak" \
-  "leaderreserve-foreign:L2NoForeignRelease"; do
+  "leaderreserve-foreign:L2NoForeignRelease"
+)
+
+# Every model has a positive configuration with the same base name.
+for model in "${WORK_DIR}"/*.tla; do
+  spec="${model##*/}"
+  cfg="${spec%.tla}.cfg"
+  echo "=== TLC (must pass): ${cfg} ==="
+  if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
+    echo "PASS: ${cfg}"
+  else
+    echo "FAIL: ${cfg} reported an error but was expected to pass" >&2
+    fail=1
+    summarize_violation "${trace_dir}/${cfg}.out"
+  fi
+done
+
+# Each negative control must fail on the named invariant.
+for pair in "${negative_controls[@]}"; do
   cfg="${pair%%:*}.cfg"
   spec="${pair%%-*}.tla"
   invariant="${pair##*:}"
