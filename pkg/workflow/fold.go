@@ -58,6 +58,10 @@ type RunState struct {
 	// TimerFired records consumed backoff timers keyed "state/attempt".
 	TimersFired map[string]bool `json:"timersFired,omitempty"`
 
+	// LastWaitSeq changes only when this machine consumes a Wait timer.
+	// Sibling events advance the stream head without starting a new visit.
+	LastWaitSeq int64 `json:"lastWaitSeq,omitempty"`
+
 	// BranchRuns holds the live parallel region's per-branch mini-runs,
 	// keyed by branch index ("0", "1", ...). A branch is a run in miniature:
 	// same fold machinery, spec synthesized from the branch definition
@@ -256,6 +260,7 @@ func (s *RunState) apply(e Event, se statestore.Event, deref derefFn) error {
 		// with the document unchanged (a wait is a pure pass-through).
 		if s.Current == e.State {
 			if st, ok := s.Spec.States[e.State]; ok && st.Type == fv1.WorkflowStateWait {
+				s.LastWaitSeq = se.Seq
 				if st.End {
 					s.Current = ""
 					s.PendingCompletion = true

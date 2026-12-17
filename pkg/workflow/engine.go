@@ -323,12 +323,17 @@ func (e *Engine) armTimer(ctx context.Context, run *fv1.WorkflowRun, act action,
 	if err != nil {
 		return err
 	}
-	// Keep the main-flow key stable across upgrades. A closed region
+	// Keep initial wait and task retry keys stable across upgrades. A closed region
 	// can leave a timer queued when Catch starts a new region with the
 	// same branch index, task name and attempt.
 	key := fmt.Sprintf("%s/%s/%s/%d", run.UID, act.branch, act.state, act.attempt)
 	if act.region != "" {
 		key += "/" + act.region
+	}
+	// The previous delivery may still be leased after its event commits.
+	// Using armedAt here would duplicate timers on every sibling event.
+	if act.lastWaitSeq != 0 {
+		key += "/wait/" + strconv.FormatInt(act.lastWaitSeq, 10)
 	}
 	_, err = e.q.Enqueue(ctx, timerQueue, statestore.Message{Body: body}, statestore.EnqueueOptions{
 		Delay:    act.delay,

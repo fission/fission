@@ -45,12 +45,13 @@ const (
 )
 
 type action struct {
-	kind    actionKind
-	state   string
-	branch  string // parallel-region actions; "" = main flow
-	region  string // the region instance the branch action belongs to
-	attempt int32
-	delay   time.Duration // actArmTimer
+	kind        actionKind
+	state       string
+	branch      string // parallel-region actions; "" = main flow
+	region      string // the region instance the branch action belongs to
+	attempt     int32
+	delay       time.Duration // actArmTimer
+	lastWaitSeq int64         // previous Wait completion in this machine
 }
 
 // defaultMaxConcurrency is the engine-applied MaxConcurrency default (the
@@ -124,7 +125,7 @@ func decideStep(s *RunState, branch, current string, rand func() float64) action
 		if st.Duration != nil {
 			delay = st.Duration.Duration
 		}
-		return action{kind: actArmTimer, branch: branch, state: current, attempt: waitAttempt, delay: delay}
+		return action{kind: actArmTimer, branch: branch, state: current, attempt: waitAttempt, delay: delay, lastWaitSeq: s.LastWaitSeq}
 	}
 
 	attempt := s.Attempts[current]

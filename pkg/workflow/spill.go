@@ -123,11 +123,33 @@ func (e *Engine) loadCheckpoint(ctx context.Context, run *fv1.WorkflowRun) (*Run
 		e.logger.Info("discarding checkpoint from a previous run with the same name", "run", run.Name)
 		return newRunState(), nil
 	}
+	// A pre-upgrade checkpoint may have recorded a fired Wait without
+	// its sequence. Replay the durable log to recover the same queue key
+	// that a controller without this checkpoint would choose.
+	if doc.State.missingWaitSequence() {
+		return newRunState(), nil
+	}
 	// The JSON round trip nils out empty maps (omitempty); folding into a
 	// nil map panics, and an unrecovered panic here crash-loops the head on
 	// the same checkpoint forever.
 	doc.State.normalize()
 	return doc.State, nil
+}
+
+func (s *RunState) missingWaitSequence() bool {
+	if s.LastWaitSeq == 0 && len(s.TimersFired) != 0 && s.Spec != nil {
+		for name, st := range s.Spec.States {
+			if st.Type == fv1.WorkflowStateWait && s.TimersFired[stepKey(name, waitAttempt)] {
+				return true
+			}
+		}
+	}
+	for _, branch := range s.BranchRuns {
+		if branch.missingWaitSequence() {
+			return true
+		}
+	}
+	return false
 }
 
 // saveCheckpoint is opportunistic: only every checkpointEvery events, and a

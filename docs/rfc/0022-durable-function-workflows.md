@@ -239,6 +239,13 @@ Large step outputs (> 64KiB) are stored as a KV entry (`Scope{Namespace: ns, Own
 
 Wait states and retry backoffs must not hold goroutines or in-memory timers (they would die with the pod).
 Both enqueue a delayed message on statestore Queue `wf-timers` (`EnqueueOptions.Delay`); the controller runs a small lease loop that turns fired messages into `TimerFired` events (CAS-appended), which the fold consumes.
+Each machine records the event sequence of its most recent completed wait.
+Later wait keys include this sequence so a pending acknowledgment cannot suppress a new visit.
+Progress in a sibling branch leaves the key unchanged.
+When a checkpoint records a completed wait without its sequence, the engine rebuilds the state from history.
+A legacy timer without an arm sequence cannot distinguish an earlier visit from a duplicate delivery.
+If history already contains a matching fire, the worker discards that message.
+A new controller can then arm a fresh timer on resync, which can extend the wait during an upgrade.
 `Wait` with `robfig/cron`-style absolute schedules is not in v1; only durations (the timer subsystem remains the cron owner).
 
 ### Parallel and Map

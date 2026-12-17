@@ -80,18 +80,17 @@ func (e *Engine) timerPollOnce(ctx context.Context) int {
 		ev := Event{Type: EvTimerFired, State: tm.State, Branch: tm.Branch, Region: tm.Region, Attempt: tm.Attempt}
 		stream := streamNameForUID(tm.UID)
 		_, err := appendGuarded(ctx, e.el, stream, tm.ArmedAt, ev, func(raced Event) bool {
-			// Older messages have no sequence. Scan from the beginning
-			// for a terminal, but a prior visit or join may be unrelated.
-			if tm.ArmedAt == 0 {
-				return isTerminalEvent(raced.Type)
-			}
 			switch raced.Type {
 			case EvTimerFired:
+				// A legacy delivery without ArmedAt cannot prove which
+				// visit it belongs to. A matching earlier fire wins. The
+				// current visit can re-arm with a sequence on resync.
 				return raced.Region == tm.Region && raced.Branch == tm.Branch && raced.State == tm.State && raced.Attempt == tm.Attempt
 			case EvBranchesJoined:
 				// The region closed; a late branch timer is moot (the fold
 				// would ignore it anyway, but not appending is cleaner).
-				return tm.Branch != ""
+				// A join before an unsequenced timer may be unrelated.
+				return tm.ArmedAt != 0 && tm.Branch != ""
 			default:
 				return isTerminalEvent(raced.Type)
 			}
