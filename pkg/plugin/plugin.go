@@ -67,12 +67,18 @@ func (md *Metadata) HasAlias(needle string) bool {
 // The only metadata that is guaranteed to be non-empty is the path and Name. All other fields are considered optional.
 // If found it returns the plugin, otherwise it returns ErrPluginNotFound if the plugin was not found.
 func Find(ctx context.Context, pluginName string) (*Metadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Search PATH for plugin as command-name
 	// To check if plugin is actually there still.
 	pluginPath, err := findPluginOnPath(pluginName)
 	if err != nil {
 		// Fallback: Search for alias in each command
 		mds := FindAll(ctx)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for _, md := range mds {
 			if md.HasAlias(pluginName) {
 				return md, nil
@@ -104,11 +110,17 @@ func FindAll(ctx context.Context) map[string]*Metadata {
 
 	dirs := strings.SplitSeq(os.Getenv("PATH"), ":")
 	for dir := range dirs {
+		if ctx.Err() != nil {
+			return plugins
+		}
 		fs, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
 		for _, f := range fs {
+			if ctx.Err() != nil {
+				return plugins
+			}
 			if !strings.HasPrefix(f.Name(), Prefix) {
 				continue
 			}
@@ -153,10 +165,16 @@ func fetchPluginMetadata(ctx context.Context, pluginPath string) (*Metadata, err
 	ctx, cancel := context.WithTimeout(ctx, cmdTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, pluginPath, cmdMetadataArgs) // Note: issue can occur with signal propagation
+	cmd := exec.CommandContext(ctx, pluginPath, cmdMetadataArgs)
+	// A descendant may hold stdout open after the plugin exits or is
+	// killed. Bound the wait for the pipe in either case.
+	cmd.WaitDelay = time.Second
 	cmd.Stdout = buf
 	err = cmd.Run()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, errors.Join(ctx.Err(), err)
+		}
 		return nil, err
 	}
 

@@ -5,76 +5,38 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"os"
-	"path"
+	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+func testPlugin(t *testing.T) *Metadata {
+	t.Helper()
+	dir := t.TempDir()
+	md := &Metadata{Name: "foo", Version: "1.0.1", Usage: "Usage help", Aliases: []string{"bar"}}
+	data, err := json.Marshal(md)
+	require.NoError(t, err)
+	md.Path = filepath.Join(dir, Prefix+md.Name)
+	require.NoError(t, os.WriteFile(md.Path, fmt.Appendf(nil, "#!/bin/sh\necho '%s'\n", data), 0o700))
+	t.Setenv("PATH", dir)
+	return md
+}
+
 func TestFind(t *testing.T) {
-	os.Clearenv()
-	testDir := path.Join(os.TempDir(), fmt.Sprintf("fission-test-plugins-%v", time.Now().UnixNano()))
-	err := os.MkdirAll(testDir, os.ModePerm)
+	md := testPlugin(t)
+	found, err := Find(t.Context(), md.Name)
 	require.NoError(t, err)
-	defer os.RemoveAll(testDir)
-	testBinary := path.Join(testDir, "foo")
-	md := &Metadata{
-		Name:    "foo",
-		Version: "1.0.1",
-		Usage:   "Usage help",
-		Aliases: []string{"bar"},
-	}
-	jsonMd, err := json.Marshal(md)
-	require.NoError(t, err)
-	err = os.WriteFile(testBinary, fmt.Appendf(nil, "#!/bin/sh\necho '%v'", string(jsonMd)), os.ModePerm)
-	require.NoError(t, err)
-
-	err = os.Setenv("PATH", testDir)
-	require.NoError(t, err)
-	Prefix = ""
-
-	ctx := t.Context()
-
-	found, err := Find(ctx, md.Name)
-	os.RemoveAll(testDir)
-	require.NoError(t, err)
-	require.NotEmpty(t, found)
-	require.Equal(t, md.Name, found.Name)
-	require.Equal(t, path.Join(testDir, md.Name), found.Path)
-	require.Equal(t, md.Aliases, found.Aliases)
-	require.Equal(t, md.Usage, found.Usage)
-	require.Equal(t, md.Version, found.Version)
+	assert.Equal(t, md, found)
 }
 
 func TestExec(t *testing.T) {
-	os.Clearenv()
-	testDir := path.Join(os.TempDir(), fmt.Sprintf("fission-test-plugins-%v", time.Now().UnixNano()))
-	err := os.MkdirAll(testDir, os.ModePerm)
-	require.NoError(t, err)
-	defer os.RemoveAll(testDir)
-	testBinary := path.Join(testDir, "foo")
-	md := &Metadata{
-		Name:    "foo",
-		Version: "1.0.1",
-		Usage:   "Usage help",
-		Aliases: []string{"bar"},
-		Path:    path.Join(testBinary),
-	}
-	jsonMd, err := json.Marshal(md)
-	require.NoError(t, err)
-	err = os.WriteFile(testBinary, fmt.Appendf(nil, "#!/bin/sh\necho '%v'", string(jsonMd)), os.ModePerm)
-	require.NoError(t, err)
-	err = os.Setenv("PATH", testDir)
-	require.NoError(t, err)
-	Prefix = ""
-	err = Exec(md, nil)
-	os.RemoveAll(testDir)
-	require.NoError(t, err)
+	require.NoError(t, Exec(testPlugin(t), nil))
 }
 
 // TestMetadataDecodeLeniency pins the v1-equivalent leniency contract for
@@ -104,4 +66,12 @@ func TestMetadataDecodeLeniency(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte("{\"name\":\"x\xff\"}"), md, metadataDecodeOpts))
 		assert.Equal(t, "x�", md.Name)
 	})
+}
+
+func TestFindCanceled(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := Find(ctx, "missing")
+	require.ErrorIs(t, err, context.Canceled)
 }
