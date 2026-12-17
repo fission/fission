@@ -7,10 +7,10 @@ package tracker
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -18,42 +18,23 @@ import (
 
 func TestTracker(t *testing.T) {
 	ctx := t.Context()
-	t.Run("NewTracker", func(test *testing.T) {
-		for _, test := range []struct {
-			name     string
-			gaAPIURl string
-			expected error
-		}{
-			{
-				name:     "GA Tracking ID should not be empty",
-				gaAPIURl: "",
-				expected: errors.New("tracker.NewTracker: GA_TRACKING_ID env not set"),
-			},
-			{
-				name:     "Tracker should initialize properly",
-				gaAPIURl: "/",
-				expected: nil,
-			},
-		} {
-			t.Run(test.name, func(testing *testing.T) {
-				if test.expected == nil {
-					os.Setenv(GA_TRACKING_ID, "UA-000000-2")
-					t, err := NewTracker()
-					require.Nil(testing, err)
-					require.NotNil(testing, t)
-				} else {
-					t, err := NewTracker()
-					require.Nil(testing, t)
-					require.NotNil(testing, err)
-					require.Equal(testing, err.Error(), test.expected.Error())
-				}
-			})
-		}
+	t.Run("NewTracker", func(t *testing.T) {
+		t.Run("missing tracking ID", func(t *testing.T) {
+			t.Setenv(GA_TRACKING_ID, "")
+			tr, err := NewTracker()
+			require.Nil(t, tr)
+			require.EqualError(t, err, "tracker.NewTracker: GA_TRACKING_ID env not set")
+		})
+		t.Run("configured tracking ID", func(t *testing.T) {
+			t.Setenv(GA_TRACKING_ID, "UA-000000-2")
+			tr, err := NewTracker()
+			require.NoError(t, err)
+			require.NotNil(t, tr)
+		})
 	})
 
-	t.Run("SendEvent", func(test *testing.T) {
-
-		os.Setenv(GA_TRACKING_ID, "UA-000000-2")
+	t.Run("SendEvent", func(t *testing.T) {
+		t.Setenv(GA_TRACKING_ID, "UA-000000-2")
 		tr, err := NewTracker()
 		require.NoError(t, err)
 		for _, test := range []struct {
@@ -126,4 +107,38 @@ func mockHTTPServer(status int, body string) *httptest.Server {
 		}
 	}
 	return httptest.NewServer(http.HandlerFunc(f))
+}
+
+func TestSendEventMalformedURL(t *testing.T) {
+	t.Parallel()
+	tr := &Tracker{gaAPIURL: "http://[invalid"}
+	err := tr.SendEvent(t.Context(), Event{Category: "cli", Action: "create"})
+	require.Error(t, err)
+}
+
+type failedResponse struct {
+	closed bool
+}
+
+func (r *failedResponse) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (r *failedResponse) Close() error {
+	r.closed = true
+	return nil
+}
+
+func (r *failedResponse) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: r}, nil
+}
+
+func TestSendEventClosesFailedResponse(t *testing.T) {
+	// This test replaces the process-wide client and must run serially.
+	body := &failedResponse{}
+	original := http.DefaultClient
+	t.Cleanup(func() { http.DefaultClient = original })
+	http.DefaultClient = &http.Client{Transport: body}
+	tr := &Tracker{gaAPIURL: "http://tracker.invalid"}
+	err := tr.SendEvent(t.Context(), Event{Category: "cli", Action: "create"})
+	require.ErrorContains(t, err, "response status not ok")
+	require.True(t, body.closed)
 }

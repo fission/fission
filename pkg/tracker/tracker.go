@@ -82,11 +82,11 @@ func (t *Tracker) SendEvent(ctx context.Context, e Event) error {
 
 	buf := bytes.NewBufferString(v.Encode())
 	req, err := http.NewRequestWithContext(ctx, "POST", t.gaAPIURL, buf)
-	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Add("User-Agent", "ga-tracker/1.0")
 	if err != nil {
 		return err
 	}
+	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Add("User-Agent", "ga-tracker/1.0")
 	ctx, cancel := context.WithTimeoutCause(req.Context(), HTTP_TIMEOUT, fmt.Errorf("tracker request timeout (%f)s exceeded", HTTP_TIMEOUT.Seconds()))
 	defer cancel()
 
@@ -97,9 +97,9 @@ func (t *Tracker) SendEvent(ctx context.Context, e Event) error {
 	if err != nil {
 		return err
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return errors.New("tracker.SendEvent: analytics response status not ok")
 	}
-	defer resp.Body.Close()
-	return err
+	return nil
 }

@@ -26,15 +26,13 @@ type (
 	}
 )
 
-// MakeThrottler returns a throttler that able to limit total amounts of goroutines from
-// doing the same thing at the same time.
+// MakeThrottler coalesces calls per key until the leader finishes or its TTL expires.
+// RunOnce checks expiry on arrival and removes its own entry on return.
 func MakeThrottler(timeExpiry time.Duration) *Throttler {
-	t := &Throttler{
+	return &Throttler{
 		locks: make(map[string]*entry),
 		ttl:   timeExpiry,
 	}
-	go t.expiryService()
-	return t
 }
 
 // RunOnce coalesces concurrent callers on resourceKey.
@@ -98,19 +96,4 @@ func (t *Throttler) RunOnce[T any](resourceKey string, callbackFunc func(bool) (
 	}()
 
 	return callbackFunc(true)
-}
-
-// expiryService periodically expires time-out locks.
-func (t *Throttler) expiryService() {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for range ticker.C {
-		t.mu.Lock()
-		for k, v := range t.locks {
-			if time.Since(v.createdAt) > t.ttl {
-				delete(t.locks, k)
-			}
-		}
-		t.mu.Unlock()
-	}
 }
