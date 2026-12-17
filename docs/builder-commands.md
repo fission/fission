@@ -21,6 +21,8 @@ Use a clean absolute path without whitespace or shell operators, for example `/o
 Set `FISSION_BUILDER_COMMAND` in the builder image and `spec.builder.command` in the Environment to that path.
 Omit the Package override or set it to the same path.
 For local builds, use the same image and pass the exact path to `--buildcmd`.
+The CLI checks the wrapper against the image configuration and starts the image by ID.
+Setting the variable on the host does not approve a wrapper.
 
 Update the builder binary in each environment image.
 The new manager restricts requests it sends to older images.
