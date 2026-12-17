@@ -124,6 +124,10 @@ negative_controls=(
   "workflowwait-restore:W34IndependentWait" \
   "workflowwait-head:W35StableWait" \
   "workflowwait-legacy:W36NoEarlyWake" \
+  "workflowdeadline-resync:W37BoundedWake" \
+  "workflowdeadline-retry:W37BoundedWake" \
+  "workflowdeadline-strict:W38ExpireOnTime" \
+  "workflowdeadline-zero:W39NoLostWake" \
   "workflowdispatch-head:W31FreshAuthorization" \
   "workflowdispatch-fold:W32ContiguousReplay" \
   "workflowdispatch-retry:W33NoRetryAcrossGap" \
