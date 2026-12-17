@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -562,31 +563,59 @@ func TestRunLocalPropagatesEnvAndPorts(t *testing.T) {
 	assert.Equal(t, 5005, f.lastSpec.Ports[1].Host)
 }
 
-// requireReSpecialize waits for an edit to path to trigger a re-specialize,
-// rewriting the file on every tick rather than once.
-//
-// serveAndWatch registers the fsnotify watch AFTER the initial specialize —
-// runLocal specializes inside launch(), then calls serveAndWatch, which is
-// where addWatchTree/watcher.Add happen. A caller that writes as soon as it
-// observes that first specialize can therefore land its write in the gap
-// before the watch exists, and inotify has no replay: the event is lost for
-// good and the reload never comes. Rewriting each tick closes the gap.
-//
-// The tick must stay above serveAndWatch's 250ms debounce. A faster rewrite
-// loop would keep restarting drainBurst's quiet period, so the burst would
-// never drain and no reload would fire at all.
+// One edit must be enough, even while the first runtime is starting.
 func requireReSpecialize(t *testing.T, f *fakeRuntime, path, content, msg string) {
 	t.Helper()
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	require.Eventually(t, func() bool {
-		if f.getSpecializePath() == "/v2/specialize" {
-			return true
+		return f.getSpecializePath() == "/v2/specialize"
+	}, 5*time.Second, 10*time.Millisecond, msg)
+}
+
+type editDuringPullRuntime struct {
+	fakeRuntime
+	path     string
+	launches chan string
+}
+
+func (f *editDuringPullRuntime) PullImage(context.Context, string) error {
+	// The first copy is already staged, but the runtime has yet to start.
+	return os.WriteFile(f.path, []byte("v2"), 0o644)
+}
+
+func (f *editDuringPullRuntime) StartContainer(ctx context.Context, spec containerSpec) (string, error) {
+	data, err := os.ReadFile(filepath.Join(spec.Mounts[0].HostDir, targetFilename(2)))
+	if err != nil {
+		return "", err
+	}
+	select {
+	case f.launches <- string(data):
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	return f.fakeRuntime.StartContainer(ctx, spec)
+}
+
+func TestRunWatchEditDuringPull(t *testing.T) {
+	t.Parallel()
+	f := &editDuringPullRuntime{path: writeTempCode(t, "v1"), launches: make(chan string, 2)}
+	cfg := runConfig{image: "img:test", codePath: f.path, specialize: true, watch: true, envVersion: 2, containerPort: envContainerPort}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runLocal(ctx, f, cfg, io.Discard, io.Discard) }()
+	for _, expected := range []string{"v1", "v2"} {
+		select {
+		case data := <-f.launches:
+			require.Equal(t, expected, data)
+		case err := <-done:
+			t.Fatalf("watch ended before loading %s: %v", expected, err)
+		case <-ctx.Done():
+			t.Fatalf("watch missed %s during startup", expected)
 		}
-		// Errors are not asserted here: this runs on Eventually's goroutine,
-		// where FailNow is invalid. A failing write simply leaves the
-		// condition unsatisfied and fails with msg below.
-		_ = os.WriteFile(path, []byte(content), 0o644)
-		return false
-	}, 12*time.Second, 500*time.Millisecond, msg)
+	}
+	cancel()
+	require.NoError(t, <-done)
 }
 
 func TestLocalZipRebuild(t *testing.T) {
@@ -675,14 +704,8 @@ func TestRunWatchKeepAfterFailedRestore(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- runLocal(ctx, f, cfg, io.Discard, &stderr) }()
 	require.Eventually(t, func() bool { return f.getSpecializePath() == "/v2/specialize" }, 3*time.Second, 10*time.Millisecond)
-	// Repeat the edit until the watcher observes it and recovery cancels ctx.
-	require.Eventually(t, func() bool {
-		if ctx.Err() != nil {
-			return true
-		}
-		_ = os.WriteFile(cfg.codePath, []byte("v2"), 0o644)
-		return false
-	}, 12*time.Second, 500*time.Millisecond)
+	require.NoError(t, os.WriteFile(cfg.codePath, []byte("v2"), 0o644))
+	require.Eventually(t, func() bool { return ctx.Err() != nil }, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, <-done)
 	assert.Contains(t, stderr.String(), "restore failed")
 	assert.NotContains(t, stderr.String(), "Keeping")
@@ -719,6 +742,69 @@ func TestRunLocalWatchReloadsOnChange(t *testing.T) {
 	cancel()
 	require.NoError(t, <-done)
 	assert.True(t, f.stopped)
+}
+
+func TestSourceWatchDebounce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		watcher := &fsnotify.Watcher{Events: make(chan fsnotify.Event), Errors: make(chan error)}
+		cfg := runConfig{codePath: "main.go"}
+		reloads := 0
+		done := make(chan error, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			done <- serveAndWatch(ctx, cfg, 0, watcher, cfg.codePath, func() error {
+				reloads++
+				return nil
+			}, io.Discard)
+		}()
+		edit := fsnotify.Event{Name: cfg.codePath, Op: fsnotify.Write}
+		watcher.Events <- edit
+		time.Sleep(200 * time.Millisecond)
+		watcher.Events <- edit
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		assert.Zero(t, reloads)
+		// Other files in the same parent must not postpone this reload.
+		watcher.Events <- fsnotify.Event{Name: "other.go", Op: fsnotify.Write}
+		time.Sleep(60 * time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, 1, reloads)
+		watcher.Errors <- fsnotify.ErrEventOverflow
+		time.Sleep(260 * time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, 2, reloads)
+		watcher.Events <- edit
+		close(watcher.Events)
+		require.NoError(t, <-done)
+		assert.Equal(t, 2, reloads)
+	})
+}
+
+func TestSourceWatchNewDirectories(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	watcher, match, err := watchSource(root)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = watcher.Close() })
+	first := filepath.Join(root, "first")
+	second := filepath.Join(root, "second", "nested")
+	skipped := filepath.Join(root, "node_modules")
+	for _, dir := range []string{first, second, skipped} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var watched []string
+	err = serveAndWatch(ctx, runConfig{codePath: root}, 0, watcher, match, func() error {
+		watched = watcher.WatchList()
+		cancel()
+		return nil
+	}, io.Discard)
+	require.NoError(t, err)
+	assert.Contains(t, watched, first)
+	assert.Contains(t, watched, second)
+	assert.NotContains(t, watched, skipped)
 }
 
 func TestWatchTriggers(t *testing.T) {

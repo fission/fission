@@ -446,6 +446,18 @@ func runLocal(ctx context.Context, rt localRuntime, cfg runConfig, stdout, stder
 			_ = os.RemoveAll(m.HostDir)
 		}
 	}()
+	// Subscribe before reading the first snapshot. An edit during staging,
+	// image pull or startup must still trigger a reload once ready.
+	var watcher *fsnotify.Watcher
+	var matchFile string
+	if cfg.watch {
+		var err error
+		watcher, matchFile, err = watchSource(cfg.codePath)
+		if err != nil {
+			return err
+		}
+		defer watcher.Close()
+	}
 	if cfg.specialize {
 		initial, err := prepareEnvSource(ctx, rt, cfg, stderr)
 		if err != nil {
@@ -532,7 +544,7 @@ func runLocal(ctx context.Context, rt localRuntime, cfg runConfig, stdout, stder
 			source = next
 			return nil
 		}
-		return serveAndWatch(ctx, cfg, hostPort, reload, stderr)
+		return serveAndWatch(ctx, cfg, hostPort, watcher, matchFile, reload, stderr)
 	}
 	// Note: an invoke that returns 4xx/5xx is a normal function response (already
 	// rendered by invokeLocal), not a container failure, so we don't dump logs
@@ -540,36 +552,36 @@ func runLocal(ctx context.Context, rt localRuntime, cfg runConfig, stdout, stder
 	return invokeLocal(ctx, cfg, hostPort, stdout, stderr)
 }
 
-// serveAndWatch prints the local URL, then blocks until the context is canceled,
-// re-running reload (rebuild/recopy + re-specialize) whenever the source file
-// changes. File-change bursts are debounced so a save triggers one reload.
-func serveAndWatch(ctx context.Context, cfg runConfig, hostPort int, reload func() error, stderr io.Writer) error {
+// Watch the parent of a single file so that atomic saves remain visible.
+func watchSource(path string) (*fsnotify.Watcher, string, error) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, "", fmt.Errorf("creating file watcher: %w", err)
+	}
+	var matchFile string
+	if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+		err = addWatchTree(watcher, path)
+	} else {
+		matchFile = filepath.Clean(path)
+		err = watcher.Add(filepath.Dir(path))
+	}
+	if err != nil {
+		_ = watcher.Close()
+		return nil, "", fmt.Errorf("watching %s: %w", path, err)
+	}
+	return watcher, matchFile, nil
+}
+
+// Debounce reloads, but process every event so new subdirectories are
+// registered even when multiple directories arrive in a single save.
+func serveAndWatch(ctx context.Context, cfg runConfig, hostPort int, watcher *fsnotify.Watcher, matchFile string, reload func() error, stderr io.Writer) error {
 	url := fmt.Sprintf("http://%s:%d", localhostAddr, hostPort)
 	success(stderr, "Serving %s at %s — watching %s for changes (Ctrl-C to stop)", cfg.functionMeta.Name, url, cfg.codePath)
 
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		return fmt.Errorf("creating file watcher: %w", err)
-	}
-	defer watcher.Close()
-
-	// A single --code file: watch its parent dir (editors rename on save) and
-	// match the one file. A directory source (--deploy, or a builder source like
-	// a Go/Java project): watch the whole tree so any file inside triggers a
-	// reload, recompiling for builder envs.
-	var matchFile string
-	if info, serr := os.Stat(cfg.codePath); serr == nil && info.IsDir() {
-		if err := addWatchTree(watcher, cfg.codePath); err != nil {
-			return fmt.Errorf("watching %s: %w", cfg.codePath, err)
-		}
-	} else {
-		if err := watcher.Add(filepath.Dir(cfg.codePath)); err != nil {
-			return fmt.Errorf("watching %s: %w", cfg.codePath, err)
-		}
-		matchFile = filepath.Clean(cfg.codePath)
-	}
-
 	const debounce = 250 * time.Millisecond
+	timer := time.NewTimer(debounce)
+	timer.Stop()
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -579,6 +591,15 @@ func serveAndWatch(ctx context.Context, cfg runConfig, hostPort int, reload func
 				return nil
 			}
 			fail(stderr, "watch error: %v", werr)
+			if !errors.Is(werr, fsnotify.ErrEventOverflow) {
+				continue
+			}
+			// Lost events may include both edits and newly created directories.
+			if matchFile == "" {
+				if err := addWatchTree(watcher, cfg.codePath); err != nil {
+					return fmt.Errorf("refreshing source watches: %w", err)
+				}
+			}
 		case ev, ok := <-watcher.Events:
 			if !ok {
 				return nil
@@ -586,21 +607,28 @@ func serveAndWatch(ctx context.Context, cfg runConfig, hostPort int, reload func
 			if !watchTriggers(ev, matchFile) {
 				continue
 			}
-			// Pick up newly-created subdirectories of a directory source.
 			if matchFile == "" && ev.Op&fsnotify.Create != 0 {
-				if fi, serr := os.Stat(ev.Name); serr == nil && fi.IsDir() {
-					_ = addWatchTree(watcher, ev.Name)
+				if info, err := os.Lstat(ev.Name); err == nil && info.IsDir() {
+					if skipWatchDir(info.Name()) {
+						continue
+					}
+					if err := addWatchTree(watcher, ev.Name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+						fail(stderr, "watching %s: %v", ev.Name, err)
+					}
 				}
 			}
-			if !drainBurst(ctx, watcher, debounce) {
+		case <-timer.C:
+			if ctx.Err() != nil {
 				return nil
 			}
 			if err := reload(); err != nil {
 				fail(stderr, "reload failed: %v", err)
-				continue
+			} else {
+				success(stderr, "reloaded")
 			}
-			success(stderr, "reloaded")
+			continue
 		}
+		timer.Reset(debounce)
 	}
 }
 
@@ -629,32 +657,19 @@ func addWatchTree(watcher *fsnotify.Watcher, dir string) error {
 		if !d.IsDir() {
 			return nil
 		}
-		switch d.Name() {
-		case ".git", "node_modules", "vendor", "target", ".next", "__pycache__":
-			if p != dir {
-				return filepath.SkipDir
-			}
+		if p != dir && skipWatchDir(d.Name()) {
+			return filepath.SkipDir
 		}
 		return watcher.Add(p)
 	})
 }
 
-// drainBurst waits for the file-event burst to settle: it resets a timer on each
-// new event and returns true once the source is quiet for the debounce window,
-// or false if the context is canceled first.
-func drainBurst(ctx context.Context, watcher *fsnotify.Watcher, debounce time.Duration) bool {
-	timer := time.NewTimer(debounce)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-watcher.Events:
-			timer.Reset(debounce)
-		case <-timer.C:
-			return true
-		}
+func skipWatchDir(name string) bool {
+	switch name {
+	case ".git", "node_modules", "vendor", "target", ".next", "__pycache__":
+		return true
 	}
+	return false
 }
 
 // waitForServer probes the container's HTTP server until it responds, used for
