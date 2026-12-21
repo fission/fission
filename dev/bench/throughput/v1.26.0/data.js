@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1792398622811,
+  "lastUpdate": 1797842983429,
   "repoUrl": "https://github.com/fission/fission",
   "entries": {
     "Fission throughput (v1.26.0)": [
@@ -841,6 +841,153 @@ window.BENCHMARK_DATA = {
           {
             "name": "payload-sweep/1MiB_throughput",
             "value": 204.61666666666667,
+            "unit": "rps"
+          },
+          {
+            "name": "autoscale-newdeploy/max_replicas",
+            "value": 5,
+            "unit": "count"
+          },
+          {
+            "name": "autoscale-newdeploy/scaled",
+            "value": 1,
+            "unit": "ratio"
+          },
+          {
+            "name": "router-index-scale/objects",
+            "value": 1000,
+            "unit": "count"
+          },
+          {
+            "name": "route-churn/routes",
+            "value": 500,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Sanket Sudake",
+            "username": "sanketsudake",
+            "email": "sanketsudake@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "7d7ce340b00473627a50f7f23cf02382dbafd49a",
+          "message": "integration: stabilize cold Go builds and remove the public proxy dependency (#3769)\n\n* integration: allow five minutes for cold Go plugin builds\n\nSigned-off-by: Sanket Sudake <sanketsudake@gmail.com>\n\n* integration: serve the Go fixture dependency from a local module proxy\n\nSigned-off-by: Sanket Sudake <sanketsudake@gmail.com>\n\n---------\n\nSigned-off-by: Sanket Sudake <sanketsudake@gmail.com>",
+          "timestamp": "2026-12-17T16:40:40Z",
+          "url": "https://github.com/fission/fission/commit/7d7ce340b00473627a50f7f23cf02382dbafd49a"
+        },
+        "date": 1797842982239,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "cold-start-poolmgr/samples",
+            "value": 20,
+            "unit": "count"
+          },
+          {
+            "name": "cold-start-newdeploy/samples",
+            "value": 20,
+            "unit": "count"
+          },
+          {
+            "name": "cold-start-poolmgr-configdeps/samples",
+            "value": 20,
+            "unit": "count"
+          },
+          {
+            "name": "cold-burst-same-fn/samples",
+            "value": 10,
+            "unit": "count"
+          },
+          {
+            "name": "cold-burst-distinct-fn/samples",
+            "value": 10,
+            "unit": "count"
+          },
+          {
+            "name": "warm-path/throughput",
+            "value": 3228.7833333333333,
+            "unit": "rps"
+          },
+          {
+            "name": "warm-path/endpointcache_hit_ratio",
+            "value": 1,
+            "unit": "ratio"
+          },
+          {
+            "name": "warm-path-newdeploy/throughput",
+            "value": 2706.2166666666667,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c10_throughput",
+            "value": 2408.7833333333333,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c50_throughput",
+            "value": 2946.55,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c100_throughput",
+            "value": 2939.9,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c250_throughput",
+            "value": 860.4666666666667,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c500_throughput",
+            "value": 349.1666666666667,
+            "unit": "rps"
+          },
+          {
+            "name": "rps-sweep/rps100_throughput",
+            "value": 99.95,
+            "unit": "rps"
+          },
+          {
+            "name": "rps-sweep/rps250_throughput",
+            "value": 58.5,
+            "unit": "rps"
+          },
+          {
+            "name": "rps-sweep/rps500_throughput",
+            "value": 236.83333333333334,
+            "unit": "rps"
+          },
+          {
+            "name": "rps-sweep/rps1000_throughput",
+            "value": 946.1833333333333,
+            "unit": "rps"
+          },
+          {
+            "name": "payload-sweep/1KiB_throughput",
+            "value": 2717.483333333333,
+            "unit": "rps"
+          },
+          {
+            "name": "payload-sweep/10KiB_throughput",
+            "value": 2424.0833333333335,
+            "unit": "rps"
+          },
+          {
+            "name": "payload-sweep/100KiB_throughput",
+            "value": 986.1333333333333,
+            "unit": "rps"
+          },
+          {
+            "name": "payload-sweep/1MiB_throughput",
+            "value": 66.65,
             "unit": "rps"
           },
           {
