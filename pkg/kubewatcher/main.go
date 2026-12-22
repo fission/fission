@@ -15,6 +15,7 @@ import (
 	"github.com/fission/fission/pkg/controller"
 	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/pkg/publisher"
+	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/crmanager"
 )
 
@@ -25,14 +26,19 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	}
 
 	poster := publisher.MakeWebhookPublisher(logger, routerUrl)
-	kubeWatch := MakeKubeWatcher(ctx, logger, kubeClient, poster)
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	kubeWatch := MakeKubeWatcher(watchCtx, logger, kubeClient, poster)
+	if utils.CrdWatchClusterWide() {
+		kubeWatch.isTenant = utils.DefaultNSResolver().IsTenant
+	}
 
 	// Active-passive HA via native controller-runtime leader election: only the
 	// elected leader registers watches, so two replicas don't double-register /
 	// double-fire functions. No-op when LEADER_ELECTION_ENABLED is unset
 	// (single-replica default). The reconciler watches through the Manager's cache
 	// and runs only on the elected leader.
-	crMgr, err := crmanager.NewTriggerManager(ctx, clientGen, "fission-kubewatcher", logger)
+	crMgr, err := crmanager.NewTriggerManager(ctx, clientGen, "fission-kubewatcher", logger, kubeWatch.pruneInactive)
 	if err != nil {
 		return err
 	}
@@ -41,7 +47,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		client:      crMgr.GetClient(),
 		kubeWatcher: kubeWatch,
 	}
-	if err := controller.RegisterTenantScoped(crMgr, &fv1.KubernetesWatchTrigger{}, r, "kuberneteswatchtrigger"); err != nil {
+	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.KubernetesWatchTrigger{}, r, "kuberneteswatchtrigger", 0, controller.GenerationOrUIDChanged()); err != nil {
 		return fmt.Errorf("error registering kuberneteswatchtrigger reconciler: %w", err)
 	}
 	return crMgr.Start(ctx)
