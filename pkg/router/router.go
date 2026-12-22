@@ -788,7 +788,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		return fmt.Errorf("error registering functionalias reconciler: %w", err)
 	}
 	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.FunctionVersion{},
-		&functionVersionReconciler{logger: logger.WithName("functionversion_reconciler"), client: crMgr.GetClient(), ts: triggers},
+		&functionVersionReconciler{client: crMgr.GetClient(), apiReader: crMgr.GetAPIReader(), ts: triggers},
 		"router-functionversion", 0); err != nil {
 		return fmt.Errorf("error registering functionversion reconciler: %w", err)
 	}

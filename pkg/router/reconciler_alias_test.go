@@ -266,7 +266,7 @@ func TestVersionReconcilerMaterializesAndDeletes(t *testing.T) {
 	v := incrVersion("hello-v1", "default", "hello", fn.UID, 1, 1)
 	ts, cl := newIncrementalTS(t, fn, v)
 
-	r := &functionVersionReconciler{logger: ts.logger, client: cl, ts: ts}
+	r := &functionVersionReconciler{client: cl, apiReader: cl, ts: ts}
 	_, err := r.Reconcile(t.Context(), ctrl.Request{Namespace: "default", Name: "hello-v1"})
 	require.NoError(t, err)
 	requireSignal(t, ts)
@@ -813,5 +813,47 @@ func TestAliasHandlerRefresh(t *testing.T) {
 				requireNoSignal(t, ts)
 			})
 		}
+	}
+}
+
+// The FunctionVersion informer can run before the Function informer.
+// Async delivery can exhaust all three attempts before the next resync.
+func TestVersionReconcilerBeforeFunction(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"live", "replaced", "deleted", "deleting"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			fn := incrFn("hello", "default", 2)
+			v := incrVersion("hello-v1", "default", fn.Name, fn.UID, 1, 1)
+			ts, cache := newIncrementalTS(t, v)
+			api := fake.NewClientBuilder().WithScheme(scheme.Scheme)
+			switch state {
+			case "replaced":
+				fn.UID = "new-owner"
+			case "deleting":
+				now := metav1.Now()
+				fn.DeletionTimestamp = &now
+				fn.Finalizers = []string{"test.fission.io/cleanup"}
+			}
+			if state != "deleted" {
+				api.WithObjects(fn.DeepCopy())
+			}
+			r := &functionVersionReconciler{client: cache, apiReader: api.Build(), ts: ts}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(v)}
+			result, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			assert.Empty(t, ts.routeTable.InternalKeys())
+			if state != "live" {
+				assert.Zero(t, result)
+				return
+			}
+			require.Positive(t, result.RequeueAfter)
+			require.NoError(t, cache.Create(t.Context(), fn))
+			result, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.Zero(t, result)
+			_, internal := muxes(ts)
+			assert.True(t, muxMatches(internal, http.MethodPost, "/fission-function/hello:hello-v1"))
+		})
 	}
 }

@@ -23,6 +23,8 @@ The specs are the design source of truth for these protocols: change the protoco
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
 | `addressowner.tla` | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
+| `aliasresult.tla` | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
+| `canarystep.tla` | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
 | `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
@@ -302,3 +304,40 @@ Run the corresponding Go regressions with `go test -race -run 'Test(A1|A2|I1|I2|
 - `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
 - `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
 - `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.
+
+## Recovering an alias decision
+
+`aliasresult` separates the terminal alias update, the history observation and the rollout status patch.
+The alias carries a `fission.io/canary-result` annotation identifying the rollout, trigger and resulting alias by UID and generation.
+After a restart the controller can recover the decision from the matching terminal alias without shifting traffic again.
+A new rollout cannot reuse that decision.
+An observer waits for the status patch separately from history.
+
+The model covers one restart and assumes the annotation survives.
+It excludes competing rollouts, deliberate annotation edits and weighted HTTPTriggers without aliases.
+`Isolated` concerns recovery of the previous decision only.
+A new rollout can proceed independently.
+
+## Canary rollout decisions
+
+`canarystep` starts after a metrics query.
+A writer can replace the target, edit its spec, start deletion, mark an alias as managed, abort a rollout, or update unrelated metadata.
+It can do so before the controller reads the target again or between that read and the write.
+A revision conflict returns the controller to the read step.
+`CurrentDecision` prevents writes to a changed target.
+`Progress` requires a write when only unrelated metadata changed.
+
+The model bounds interference to one write and assumes the API is available.
+It checks each target separately.
+A rollout, its trigger and its alias cannot be updated in one Kubernetes transaction.
+The controller rechecks the dependencies before the target write, but a dependency can still change after that check.
+The model excludes process crashes between traffic and status writes.
+`TestCanaryChangedTrigger`, `TestCanaryChangedAlias`, `TestCanaryLateStatus` and `TestCanaryStatusConflict` exercise the Go implementation.
+
+- `aliasresult-record.cfg` loses the terminal decision and violates `Recovered`.
+- `aliasresult-fence.cfg` reuses another rollout's decision and violates `Isolated`.
+- `aliasresult-waitforstatus.cfg` reads pending after alias convergence and violates `Visible`.
+- `canarystep-reuse.cfg` accepts a replacement UID and violates `CurrentDecision`.
+- `canarystep-edit.cfg` accepts a new generation and violates `CurrentDecision`.
+- `canarystep-policy.cfg` ignores a change in eligibility and violates `CurrentDecision`.
+- `canarystep-blind.cfg` omits the revision check at commit and violates `CurrentDecision`.

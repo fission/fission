@@ -64,7 +64,7 @@ tlc() {
 fail=0
 
 for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg routeowner.cfg aliasowner.cfg aliasrefresh.cfg funcdispatch.cfg poolreplay.cfg aliasdrift.cfg \
-  poolenv.cfg pooldeployment.cfg poolselector.cfg asyncpin.cfg imageadoption.cfg addressowner.cfg streamstart.cfg endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg; do
+  poolenv.cfg pooldeployment.cfg poolselector.cfg asyncpin.cfg imageadoption.cfg addressowner.cfg streamstart.cfg endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg aliasresult.cfg canarystep.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}"; then
@@ -111,6 +111,13 @@ for pair in "queue-unguarded:NoOrphanedCurrentDelivery" \
   "endpointreplay-store:I1ReplayBeforeReady" \
   "endpointreplay-stale:I2SliceOwner" \
   "slicehandoff-detached:H1PublishedSliceReachable" \
+  "aliasresult-record:Recovered" \
+  "aliasresult-fence:Isolated" \
+  "aliasresult-waitforstatus:Visible" \
+  "canarystep-reuse:CurrentDecision" \
+  "canarystep-edit:CurrentDecision" \
+  "canarystep-policy:CurrentDecision" \
+  "canarystep-blind:CurrentDecision" \
   "addressowner-reuse:NoReuse" \
   "addressowner-evict:PreserveNew" \
   "addressowner-join:PinnedResult" \

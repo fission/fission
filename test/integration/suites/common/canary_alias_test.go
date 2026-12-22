@@ -125,10 +125,7 @@ func TestCanaryAliasPromotion(t *testing.T) {
 			"the appended History record must be for the outgoing OLD version")
 	}, 2*time.Minute, 3*time.Second)
 
-	cfg, err := fc.CanaryConfigs(af.ns.Name).Get(ctx, canaryName, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.Equalf(t, fv1.CanaryConfigStatusSucceeded, cfg.Status.Status,
-		"canary config must reach terminal Succeeded status")
+	waitAliasCanaryStatus(t, ctx, f, af.ns.Name, canaryName, fv1.CanaryConfigStatusSucceeded)
 }
 
 // TestCanaryAliasRollback mirrors TestCanary's "rollback" subtest: v2 answers
@@ -217,8 +214,18 @@ func TestCanaryAliasRollback(t *testing.T) {
 	}, 30*time.Second, 3*time.Second,
 		"rollback must NOT append any new History record -- the primary's Spec.Version never actually changed")
 
-	cfg, err := fc.CanaryConfigs(af.ns.Name).Get(ctx, canaryName, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.Equalf(t, fv1.CanaryConfigStatusFailed, cfg.Status.Status,
-		"canary config must reach terminal Failed status")
+	waitAliasCanaryStatus(t, ctx, f, af.ns.Name, canaryName, fv1.CanaryConfigStatusFailed)
+}
+
+// Alias history and CanaryConfig status are written by separate controllers.
+// Seeing the history append does not imply the status patch has landed.
+func waitAliasCanaryStatus(t *testing.T, ctx context.Context, f *framework.Framework, namespace, name, want string) {
+	t.Helper()
+	configs := f.FissionClient().CoreV1().CanaryConfigs(namespace)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		cfg, err := configs.Get(ctx, name, metav1.GetOptions{})
+		if assert.NoError(c, err) {
+			assert.Equal(c, want, cfg.Status.Status)
+		}
+	}, 30*time.Second, time.Second, "canary %s/%s must reach %s", namespace, name, want)
 }
