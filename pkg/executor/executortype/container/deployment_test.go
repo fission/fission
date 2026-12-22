@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -495,4 +496,16 @@ func TestContainerWaitTimeoutClassification(t *testing.T) {
 				"a create-path timeout must still trigger cleanup")
 		})
 	})
+}
+
+func TestContainerResourceIsolation(t *testing.T) {
+	t.Parallel()
+	fn := newTestContainerFunction()
+	fn.Spec.Resources.Requests = apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("200m")}
+	fn.Spec.Resources.Limits = apiv1.ResourceList{apiv1.ResourceMemory: resource.MustParse("128Mi")}
+	before := fn.DeepCopy()
+	got := newTestContainer().getResources(fn)
+	delete(got.Requests, apiv1.ResourceCPU)
+	delete(got.Limits, apiv1.ResourceMemory)
+	assert.Equal(t, before.Spec.Resources, fn.Spec.Resources)
 }

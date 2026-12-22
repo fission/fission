@@ -14,7 +14,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
 	k8s_err "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
@@ -396,38 +395,25 @@ func (deploy *NewDeploy) mainContainerName(env *fv1.Environment) (string, error)
 	return mainContainerName, nil
 }
 
-// getResources overrides only the resources which are overridden at function level otherwise
-// default to resources specified at environment level
+// getResources applies nonzero CPU and memory overrides to a private copy.
+// An image update builds several deployments from the same environment.
 func (deploy *NewDeploy) getResources(env *fv1.Environment, fn *fv1.Function) apiv1.ResourceRequirements {
-	resources := env.Spec.Resources
+	resources := env.Spec.Resources.DeepCopy()
 	if resources.Requests == nil {
-		resources.Requests = make(map[apiv1.ResourceName]resource.Quantity)
+		resources.Requests = apiv1.ResourceList{}
 	}
 	if resources.Limits == nil {
-		resources.Limits = make(map[apiv1.ResourceName]resource.Quantity)
+		resources.Limits = apiv1.ResourceList{}
 	}
-	// Only override the once specified at function, rest default to values from env.
-	val, ok := fn.Spec.Resources.Requests[apiv1.ResourceCPU]
-	if ok && !val.IsZero() {
-		resources.Requests[apiv1.ResourceCPU] = fn.Spec.Resources.Requests[apiv1.ResourceCPU]
+	for _, key := range []apiv1.ResourceName{apiv1.ResourceCPU, apiv1.ResourceMemory} {
+		if q := fn.Spec.Resources.Requests[key]; !q.IsZero() {
+			resources.Requests[key] = q.DeepCopy()
+		}
+		if q := fn.Spec.Resources.Limits[key]; !q.IsZero() {
+			resources.Limits[key] = q.DeepCopy()
+		}
 	}
-
-	val, ok = fn.Spec.Resources.Requests[apiv1.ResourceMemory]
-	if ok && !val.IsZero() {
-		resources.Requests[apiv1.ResourceMemory] = fn.Spec.Resources.Requests[apiv1.ResourceMemory]
-	}
-
-	val, ok = fn.Spec.Resources.Limits[apiv1.ResourceCPU]
-	if ok && !val.IsZero() {
-		resources.Limits[apiv1.ResourceCPU] = fn.Spec.Resources.Limits[apiv1.ResourceCPU]
-	}
-
-	val, ok = fn.Spec.Resources.Limits[apiv1.ResourceMemory]
-	if ok && !val.IsZero() {
-		resources.Limits[apiv1.ResourceMemory] = fn.Spec.Resources.Limits[apiv1.ResourceMemory]
-	}
-
-	return resources
+	return *resources
 }
 
 func (deploy *NewDeploy) createOrGetSvc(ctx context.Context, fn *fv1.Function, deployLabels map[string]string, deployAnnotations map[string]string, svcName string, svcNamespace string) (*apiv1.Service, error) {
