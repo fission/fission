@@ -14,6 +14,8 @@ The specs are the design source of truth for these protocols: change the protoco
 | `routeowner.tla` | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
 | `aliasowner.tla` | Alias resolution across Function replacement | RFC-0025 |
 | `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
+| `funcdispatch.tla` | Function deletion, backend transitions and finalizer retries | Executor |
+| `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 
 ## RFC-0024 async dispatcher
 
@@ -119,3 +121,31 @@ It excludes overlapping reconciles, hash collisions, and request scheduling.
 - `aliasrefresh-sticky.cfg` ignores the live generation and violates `StickyCurrent`.
 - `aliasrefresh-internal.cfg` ignores alias replacement on the internal listener and violates `SplitCurrent`.
 - `aliasrefresh-public.cfg` ignores alias replacement on the public listener and violates `PublicCurrent`.
+
+## Function deletion
+
+The `funcdispatch` model follows one Function key after a successful reconcile.
+A cache miss requires API confirmation before cleanup.
+Failed cleanup must leave enough information to retry.
+If an executor switch and deletion arrive together, both owners must finish cleanup before finalizer release.
+A retry must preserve a replacement UID's finalizer.
+If deletion starts while an operator disables finalizers, the pending deletion still requires cleanup.
+The model checks decisions within one executor lifetime.
+It treats backend success as complete cleanup and excludes individual Kubernetes writes and eventual retry scheduling.
+See `TestFunctionCacheMiss`, `TestFunctionCleanupRetry`, `TestFunctionDeleteAfterSwitch`,
+`TestFunctionFinalizerReplacement` and `TestFunctionFinalizerDrain`.
+
+- `funcdispatch-miss.cfg` accepts a cache miss as proof of deletion and violates `LivePreserved`.
+- `funcdispatch-retry.cfg` forgets a failed cleanup target and violates `RetryPossible`.
+- `funcdispatch-switch.cfg` skips the previous backend and violates `ReleasedClean`.
+- `funcdispatch-uid.cfg` removes a replacement's finalizer and violates `ReplacementProtected`.
+- `funcdispatch-drain.cfg` ignores a concurrent deletion and violates `DrainSafe`.
+
+## Pool manager replay
+
+`poolreplay` starts with one adopted pod of the current generation.
+It checks that a repeat observation keeps the pod warm.
+A generation change or a separate configuration refresh must recycle the pod.
+The model excludes alias retention and assumes a stable Function UID.
+
+- `poolreplay-blind.cfg` refreshes on every repeat observation and violates `ReplaySafe`.
