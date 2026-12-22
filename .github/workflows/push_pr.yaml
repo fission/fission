@@ -587,7 +587,7 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           flags: integration
-          file: ./integration-coverage.txt
+          files: ./integration-coverage.txt
           fail_ci_if_error: false
 
       - name: Collect Fission Dump
@@ -604,6 +604,13 @@ jobs:
         if: ${{ always() }}
         run: |
           kind export logs --name ${{ env.KIND_CLUSTER_NAME }} kind-logs
+          # The integration dump only includes events in the test namespace.
+          # Keep probe errors and shutdown reasons for control-plane pods.
+          set -o pipefail
+          kubectl -n fission get events --request-timeout=15s --field-selector involvedObject.kind=Pod \
+            -o json | jq -r '.items[] | select(.reason == "Unhealthy" or .reason == "Killing") |
+              [.lastTimestamp, .involvedObject.name, .reason, .message] | @tsv' \
+            > kind-logs/control-plane-probes.log || echo "Could not collect pod events"
 
       - name: Collect pprof profiles
         timeout-minutes: 5
