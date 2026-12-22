@@ -1,14 +1,8 @@
----
-{{- $caCert := include "webhook.caBundleCertPEM" . -}}
-{{- $crtPEM := include "webhook.certPEM" . -}}
-{{- $keyPEM := include "webhook.keyPEM" . -}}
-
-{{- $certManagerEnabled := $.Values.webhook.certManager.enabled }}
-{{- $caBundleValue := "" -}}
-{{- if $certManagerEnabled }}
-{{- $caBundleValue = "Cg==" -}}
-{{- else }}
-{{- $caBundleValue = ternary (b64enc $caCert) (b64enc (trim $crtPEM)) (empty $crtPEM)  -}}
+{{- $certManagerEnabled := .Values.webhook.certManager.enabled -}}
+{{- $caBundleValue := "Cg==" -}}
+{{- if not $certManagerEnabled -}}
+{{- include "webhook.prepareTLS" . -}}
+{{- $caBundleValue = index .webhookTLS.data "tls.crt" | b64dec | trim | b64enc -}}
 {{- end }}
 
 ---
