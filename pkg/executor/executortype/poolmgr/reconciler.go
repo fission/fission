@@ -135,14 +135,8 @@ var poolmgrWarmPodPredicate = predicate.NewPredicateFuncs(func(obj client.Object
 //
 //   - create (old == nil): create the per-function istio Service (when istio is
 //     enabled). Pool pods themselves are specialized lazily by GetFuncSvc.
-//   - update (old != nil): refresh (delete) the function's specialized pods so the
-//     next request re-specializes a warm pod with the new package/config. Poolmgr
-//     had no function-update path before, so a stale specialized pod (old package)
-//     could keep being routed to until the idle reaper recycled it.
-//
-// No old/new diffing is needed: a reconcile of a cached function is always a spec
-// change (GenerationChangedPredicate), and the istio Service is keyed on the
-// stable function name/uid, so it only needs create/delete.
+//   - generation change: recycle pods so the next request gets the new spec.
+//   - replay: keep warm pods and still reconcile provisioned concurrency.
 func (gpm *GenericPoolManager) ReconcileFunction(ctx context.Context, old, fn *fv1.Function) error {
 	err := reconcilePoolmgrFunc(ctx, gpm, gpm.enableIstio, old, fn)
 	if err != nil {
@@ -183,6 +177,11 @@ func reconcilePoolmgrFunc(ctx context.Context, mgr funcManager, enableIstio bool
 		if enableIstio {
 			return mgr.createIstioServiceForFunction(ctx, fn)
 		}
+		return nil
+	}
+	// The generation predicate filters Function updates only. Tenant replay
+	// and child deletion can queue the same generation again after adoption.
+	if old.Generation == fn.Generation {
 		return nil
 	}
 	return mgr.refreshFuncPods(ctx, fn)
