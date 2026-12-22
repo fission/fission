@@ -1,0 +1,5 @@
+webhookcert-mint:StableAdmission
+webhookcert-expiry:ValidReuse
+webhookcert-names:CorrectHost
+webhookcert-force:RotationHonored
+webhookcert-split:EventualMatch
