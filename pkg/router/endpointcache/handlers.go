@@ -22,10 +22,21 @@ func endpointSliceHandlers(ix *Index, logger logr.Logger) cache.ResourceEventHan
 				ix.ApplySlice(es)
 			}
 		},
-		UpdateFunc: func(_, newObj any) {
-			if es, ok := newObj.(*discoveryv1.EndpointSlice); ok {
-				ix.ApplySlice(es)
+		UpdateFunc: func(oldObj, newObj any) {
+			es, ok := newObj.(*discoveryv1.EndpointSlice)
+			if !ok {
+				return
 			}
+			// A label change can move this slice to a different warm pool
+			// or remove its function labels while it remains managed.
+			if old, ok := oldObj.(*discoveryv1.EndpointSlice); ok {
+				before, owned := fnKeyForSlice(old)
+				after, _ := fnKeyForSlice(es)
+				if owned && before != after {
+					ix.DeleteSlice(old)
+				}
+			}
+			ix.ApplySlice(es)
 		},
 		DeleteFunc: func(obj any) {
 			es, ok := obj.(*discoveryv1.EndpointSlice)

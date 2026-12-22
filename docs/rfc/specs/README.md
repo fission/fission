@@ -23,6 +23,9 @@ The specs are the design source of truth for these protocols: change the protoco
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
 | `addressowner.tla` | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
+| `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
+| `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
+| `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 
 ## RFC-0024 async dispatcher
@@ -274,3 +277,28 @@ The model stops at address resolution and assumes the executor can finish within
 - `streamstart-splittimeout.cfg` applies the classic timeout to both streaming attempts and violates `StreamProgress`.
 - `streamstart-honorparent.cfg` ignores stream cancellation and violates `ParentBound`.
 - `streamstart-boundclassic.cfg` drops the classic deadline and violates `ClassicBound`.
+
+## Router endpoint cache
+
+`endpointadmission` separates snapshot selection from the atomic counter increment.
+Three readers compete for one slot on one pod in one router replica.
+A1 limits active requests and A2 checks the balance of each counter.
+A reference held by a snapshot or release must survive deletion of the last slice.
+The model treats unused counters as zero and omits garbage collection, executor fallback and cross-replica traffic.
+
+`endpointreplay` permits the store to finish its initial list before either of two Add callbacks completes.
+I1 requires delivery of both before readiness.
+I2 checks ownership after each completed callback, including updates that remove the function labels.
+The model assumes serial delivery and omits reads during an update.
+
+`slicehandoff` checks two namespace handlers that share one function key.
+H1 requires a published slice to remain reachable when the previous slice leaves.
+The model separates the empty-entry check from the final deletion under the shard lock.
+The Go test also covers namespace removal.
+
+Run the corresponding Go regressions with `go test -race -run 'Test(A1|A2|I1|I2|H1)' ./pkg/router/endpointcache`.
+
+- `slicehandoff-detached.cfg` unlocks the shard before locking the entry and violates `H1PublishedSliceReachable`.
+- `endpointadmission-reset.cfg` gives a returning pod a new counter while a reader holds the old one, violating `A1PodLimit`.
+- `endpointreplay-store.cfg` reports readiness before handler replay, violating `I1ReplayBeforeReady`.
+- `endpointreplay-stale.cfg` keeps a slice under its previous key, violating `I2SliceOwner`.
