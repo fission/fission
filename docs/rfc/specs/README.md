@@ -22,6 +22,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
+| `addressowner.tla` | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
 
 ## RFC-0024 async dispatcher
 
@@ -243,3 +244,20 @@ See `TestImageDeploymentAdoption`, `TestImagePoolDeleteRetry` and `TestPoolDeplo
 - `imageadoption-attached.cfg` ignores the first request and violates `KeepAttached`.
 - `imageadoption-blind.cfg` deletes after replacement or ownership change and violates `KeepForeign`.
 - `imageadoption-drop.cfg` abandons cleanup after one failure and violates `ReclaimIdle`.
+
+## Router address ownership
+
+`addressowner` models one namespace and name with two UIDs, two generations and a pinned version.
+A handler can hold generation one while a fresh read selects generation two.
+A pinned caller can arrive while the live lookup is in progress.
+A delayed invalidation can follow a replacement.
+The address must be stored under the identity actually sent to the executor.
+A replacement cannot reuse the previous address or lose its entry to the previous owner.
+A pinned follower must find its own result after successful publication.
+The model assumes successful RPCs and excludes cache expiry, pool admission and network errors.
+`TestAddressOwnerReplacement`, `TestAddressOwnerPinnedFlight` and `TestAddressOwnerRefresh` cover these cases in Go.
+
+- `addressowner-reuse.cfg` omits UID and violates `NoReuse`.
+- `addressowner-evict.cfg` lets a late invalidation erase the replacement and violates `PreserveNew`.
+- `addressowner-join.cfg` combines live and pinned lookups and violates `PinnedResult`.
+- `addressowner-stale.cfg` refreshes after selecting the cache key and violates `PublishedUnderTarget`.
