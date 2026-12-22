@@ -9,10 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
-	"github.com/dchest/uniuri"
 	"github.com/go-logr/logr"
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,6 +27,7 @@ import (
 	storagesvcClient "github.com/fission/fission/pkg/storagesvc/client"
 	"github.com/fission/fission/pkg/svcinfo"
 	"github.com/fission/fission/pkg/utils"
+	"github.com/fission/fission/pkg/utils/uuid"
 )
 
 // builderSigningNamespace decides whether buildermgr signs a builder pod's
@@ -44,6 +43,11 @@ func builderSigningNamespace(pod *apiv1.Pod, builderNs string) (string, bool) {
 		return builderNs, true
 	}
 	return "", false
+}
+
+// Reserve room for the fetcher's .tmp and the builder's artifact suffix.
+func sourceFilename(name string) string {
+	return name[:min(len(name), 63)] + "-" + uuid.NewString()
 }
 
 // buildPackage helps to build source package into deployment package.
@@ -78,11 +82,22 @@ func buildPackage(ctx context.Context, logger logr.Logger, fissionClient version
 		return nil, e, ferror.MakeError(http.StatusInternalServerError, e)
 	}
 
+	buildCmd := pkg.Spec.BuildCommand
+	if len(buildCmd) == 0 {
+		buildCmd = env.Spec.Builder.Command
+	}
+
+	// Protect builds that still run a previous builder image. Its HTTP
+	// handler accepts arbitrary commands. Check before staging source.
+	if _, _, err := builder.ResolveBuildCommand(buildCmd, env.Spec.Builder.Command); err != nil {
+		return nil, err.Error(), ferror.MakeError(ferror.ErrorInvalidArgument, err.Error())
+	}
+
 	// Dial address only (never a Service object name — those cannot contain
 	// dots). Absolute FQDN so every build's fetcher/builder calls skip the
 	// resolv.conf search-path walk; see utils.ServiceFQDN.
 	svcName := utils.ServiceFQDN(fmt.Sprintf("%s-%s", env.Name, env.ResourceVersion), envBuilderNamespace)
-	srcPkgFilename := fmt.Sprintf("%s-%s", pkg.Name, strings.ToLower(uniuri.NewLen(6)))
+	srcPkgFilename := sourceFilename(pkg.Name)
 	// HMACSecretFromEnv returns nil when internalAuth is disabled; the
 	// fetcher / builder clients pass-through unsigned in that case,
 	// which matches the corresponding verifier's empty-secret short-
@@ -129,11 +144,6 @@ func buildPackage(ctx context.Context, logger logr.Logger, fissionClient version
 		logger.Error(err, e)
 		e = fmt.Sprintf("%s: %v", e, err)
 		return nil, e, ferror.MakeError(http.StatusInternalServerError, e)
-	}
-
-	buildCmd := pkg.Spec.BuildCommand
-	if len(buildCmd) == 0 {
-		buildCmd = env.Spec.Builder.Command
 	}
 
 	pkgBuildReq := &builder.PackageBuildRequest{

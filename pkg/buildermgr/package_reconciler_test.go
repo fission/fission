@@ -534,3 +534,35 @@ func TestPackageStatusBoundsLegacyBuildLog(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildPackageRejectsUnapprovedCommandBeforeFetch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, envCommand, packageCommand string }{
+		{"package override", "build", "/opt/other"},
+		{"extra arguments", "/opt/wrapper", "/opt/wrapper extra"},
+		{"environment arguments", "sh -c id", ""},
+		{"legacy whitespace", "/opt/wrapper\vextra", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pkg := sourcePkg("pkg", fv1.BuildStatusRunning)
+			pkg.Spec.BuildCommand = tc.packageCommand
+			env := &fv1.Environment{Name: "go", Namespace: pkg.Namespace}
+			env.Spec.Builder.Command = tc.envCommand
+			client := newFissionFake(env)
+			resp, logs, err := buildPackage(t.Context(), loggerfactory.GetLogger(), client, "builders", "", "", nil, pkg)
+			require.ErrorContains(t, err, "unsupported build command")
+			assert.Nil(t, resp)
+			assert.Contains(t, logs, "unsupported build command")
+		})
+	}
+}
+
+func TestSourceFilename(t *testing.T) {
+	t.Parallel()
+	longName := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+	name := sourceFilename(longName)
+	assert.LessOrEqual(t, len(name)+len("-abcdef"), 255)
+	assert.LessOrEqual(t, len(name)+len(".tmp"), 255)
+	assert.NotEqual(t, name, sourceFilename(longName))
+}

@@ -365,3 +365,32 @@ func TestServiceFQDN(t *testing.T) {
 	assert.True(t, strings.HasSuffix(ServiceFQDN("a", "b"), "."),
 		"the trailing dot IS the fix: without it the name is still search-path relative")
 }
+
+func TestDeletePackageFiles(t *testing.T) {
+	t.Parallel()
+	volume := t.TempDir()
+	source := filepath.Join(volume, "source")
+	other := filepath.Join(volume, "other")
+	for _, dir := range []string{source, source + ".tmp", other} {
+		require.NoError(t, os.Mkdir(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "data"), nil, 0o600))
+	}
+	for _, path := range []string{volume, volume + "/", volume + "/.", source + "/..", source + "/../other", source + "/data", volume + "-other/file"} {
+		require.Error(t, deletePackageFiles(volume, path, "SRC_PKG"))
+	}
+	require.Error(t, deletePackageFiles(volume, source, "unknown"))
+	require.FileExists(t, filepath.Join(source, "data"))
+	for range 2 {
+		require.NoError(t, deletePackageFiles(volume, source, "SRC_PKG"))
+		assert.NoDirExists(t, source)
+		assert.NoDirExists(t, source+".tmp")
+		assert.FileExists(t, filepath.Join(other, "data"))
+	}
+	deploy := filepath.Join(volume, "deploy")
+	require.NoError(t, os.Symlink(other, deploy))
+	require.NoError(t, os.WriteFile(deploy+".zip", nil, 0o600))
+	require.NoError(t, deletePackageFiles(volume, deploy, "DEPLOY_PKG"))
+	assert.NoDirExists(t, deploy)
+	assert.NoFileExists(t, deploy+".zip")
+	assert.FileExists(t, filepath.Join(other, "data"))
+}
