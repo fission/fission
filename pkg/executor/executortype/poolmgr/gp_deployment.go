@@ -67,7 +67,13 @@ func (gp *GenericPool) genDeploymentMeta(env *fv1.Environment) metav1.ObjectMeta
 }
 
 func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.DeploymentSpec, error) {
-	deployLabels := gp.getEnvironmentPoolLabels(env)
+	selector := &metav1.LabelSelector{MatchLabels: gp.poolIdentityLabels(env)}
+	if gp.ociImageHash == "" {
+		// A plain pool must not select image-volume pods of the same environment.
+		selector.MatchExpressions = []metav1.LabelSelectorRequirement{{
+			Key: fv1.POOL_OCI_IMAGE_HASH, Operator: metav1.LabelSelectorOpDoesNotExist,
+		}}
+	}
 	// Use long terminationGracePeriodSeconds for connection draining in case that
 	// pod still runs user functions.
 	// Effective value: the apiserver fills an absent field with the CRD
@@ -77,7 +83,7 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 	// preStop hook.
 	gracePeriodSeconds := env.Spec.EffectiveTerminationGracePeriod()
 
-	podAnnotations := env.Annotations
+	podAnnotations := maps.Clone(env.Annotations)
 	if podAnnotations == nil {
 		podAnnotations = make(map[string]string)
 	}
@@ -100,25 +106,9 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 		podAnnotations["sidecar.istio.io/inject"] = "false"
 	}
 
-	// Clone, never alias: env is caller-owned and long-lived (gp.env, which
-	// labelsForFunction copies on every specialization). maps.Copy below
-	// writes the pool labels into this map — and since RFC-0028 a
-	// per-runtime-hash label too. Aliasing leaked both into env.Labels, from
-	// where getEnvironmentPoolLabels copies them into the RefreshFuncPods
-	// list selector and the legacy useSvc Service selector, pinning those to
-	// one runtime revision.
-	podLabels := maps.Clone(env.Labels)
-	if podLabels == nil {
-		podLabels = make(map[string]string)
-	}
-
-	maps.Copy(podLabels, deployLabels)
-	// Template labels ONLY — deployLabels doubles as the immutable Deployment
-	// selector, and a hash there would break every env update. The pod
-	// inherits this label through the RS, and choosePod's specialization
-	// relabel is additive, so specialized pods keep their birth hash — which
-	// is what lets processRS tell an env runtime change from an executor
-	// roll.
+	podLabels := gp.getEnvironmentPoolLabels(env)
+	// Keep the birth hash on the template alone. Specialization patches
+	// labels additively, so processRS can detect runtime changes later.
 	podLabels[fv1.ENVIRONMENT_RUNTIME_HASH] = envRuntimeHash(env)
 
 	container, err := util.MergeContainer(&apiv1.Container{
@@ -214,9 +204,7 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 	deploymentSpec := appsv1.DeploymentSpec{
 		// TODO: fix this hardcoded value
 		Replicas: &poolsize,
-		Selector: &metav1.LabelSelector{
-			MatchLabels: deployLabels,
-		},
+		Selector: selector,
 		Template: pod,
 	}
 
@@ -321,14 +309,18 @@ func (gp *GenericPool) createPoolDeployment(ctx context.Context, env *fv1.Enviro
 	}
 	depl, err := gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Get(ctx, deployment.Name, metav1.GetOptions{})
 	if err == nil {
+		if depl.Labels[fv1.ENVIRONMENT_UID] != string(env.UID) || depl.Labels[fv1.POOL_OCI_IMAGE_HASH] != gp.ociImageHash {
+			return fmt.Errorf("deployment %s/%s belongs to another pool", gp.fnNamespace, depl.Name)
+		}
 		if depl.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != gp.instanceID {
-			deployment.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] = gp.instanceID
-			// Update with the latest deployment spec. Kubernetes will trigger
-			// rolling update if spec is different from the one in the cluster.
-			depl, err = gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Update(ctx, deployment, metav1.UpdateOptions{})
+			// Adoption must preserve the identity read above.
+			depl, err = gp.writePoolDeployment(ctx, depl, deployment)
+			if err != nil {
+				return err
+			}
 		}
 		gp.deployment = depl
-		return err
+		return nil
 	} else if !k8sErrs.IsNotFound(err) {
 		gp.logger.Error(err, "error getting deployment in kubernetes", "deployment", deployment.Name)
 		return err
@@ -351,47 +343,52 @@ func (gp *GenericPool) updatePoolDeployment(ctx context.Context, env *fv1.Enviro
 	gp.lock.Lock()
 	defer gp.lock.Unlock()
 	logger := gp.logger.WithValues("env", env.Name, "namespace", env.Namespace)
-	if gp.env.ResourceVersion == env.ResourceVersion {
+	if gp.snapshot().environment.ResourceVersion == env.ResourceVersion {
 		logger.V(1).Info("env resource version matching with pool env")
 		return nil
 	}
-	newDeployment := gp.deployment.DeepCopy()
 	spec, err := gp.genDeploymentSpec(env)
 	if err != nil {
 		logger.Error(err, "error generating deployment spec")
 		return err
 	}
-	newDeployment.Spec = *spec
-	deployMeta := gp.genDeploymentMeta(env)
-	deployMeta.Name = gp.deployment.Name
-	newDeployment.ObjectMeta = deployMeta
-
-	poolsize := getEnvPoolSize(env)
-	switch env.Spec.AllowedFunctionsPerContainer {
-	case fv1.AllowedFunctionsPerContainerInfinite:
-		poolsize = 1
-	}
-	if gp.oci != nil {
-		// Per-image pools keep ONE warm pod (RFC-0012): the env's poolsize
-		// multiplies per PACKAGE here (N built packages x poolsize pods,
-		// for both variants), and the kubelet's image cache makes recreation
-		// cheap — warm depth is the generic pool's job, bounded-economics is
-		// this pool's. This is the RFC's Gate C poolsize lever, applied by
-		// default.
-		poolsize = 1
-	}
-	newDeployment.Spec.Replicas = &poolsize
-
-	depl, err := gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Update(ctx, newDeployment, metav1.UpdateOptions{})
+	// The deployment controller can advance resourceVersion between
+	// environment changes, even when the pool spec is unchanged.
+	current, err := gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Get(ctx, gp.deployment.Name, metav1.GetOptions{})
 	if err != nil {
-		logger.Error(err, "error updating deployment in kubernetes", "deployment", depl.Name)
+		return fmt.Errorf("reading pool deployment %s: %w", gp.deployment.Name, err)
+	}
+	if current.UID != gp.deployment.UID {
+		return fmt.Errorf("pool deployment %s/%s was replaced", gp.fnNamespace, current.Name)
+	}
+	desired := &appsv1.Deployment{ObjectMeta: gp.genDeploymentMeta(env), Spec: *spec}
+	depl, err := gp.writePoolDeployment(ctx, current, desired)
+	if err != nil {
+		logger.Error(err, "error updating deployment in kubernetes", "deployment", current.Name)
 		return err
 	}
-	// possible concurrency issue here as
-	// gp.env and gp.deployment referenced at few places
-	// we can move update pool to gpm.service if required
-	gp.env = env
 	gp.deployment = depl
+	gp.envMu.Lock()
+	gp.env = env
+	gp.envMu.Unlock()
 	logger.Info("Updated deployment for pool", "deployment", depl.Name)
 	return nil
+}
+
+// writePoolDeployment updates only the object read by this reconciliation.
+// A conflict returns to the reconciler for a fresh read. The name stays
+// fixed even though the environment resource version in a new name changes.
+func (gp *GenericPool) writePoolDeployment(ctx context.Context, current, desired *appsv1.Deployment) (*appsv1.Deployment, error) {
+	desired.Name = current.Name
+	desired.Namespace = current.Namespace
+	desired.UID = current.UID
+	desired.ResourceVersion = current.ResourceVersion
+	desired.Finalizers = current.Finalizers
+	// Legacy Deployments include Environment labels in their immutable
+	// selector. Keep those values on the template until the pool is recreated.
+	if current.Spec.Selector != nil {
+		desired.Spec.Selector = current.Spec.Selector.DeepCopy()
+		maps.Copy(desired.Spec.Template.Labels, current.Spec.Selector.MatchLabels)
+	}
+	return gp.kubernetesClient.AppsV1().Deployments(gp.fnNamespace).Update(ctx, desired, metav1.UpdateOptions{})
 }

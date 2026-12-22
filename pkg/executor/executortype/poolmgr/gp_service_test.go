@@ -438,14 +438,14 @@ func TestSpecializedPodLabels(t *testing.T) {
 	}
 	meta := &metav1.ObjectMeta{Name: "fn", Namespace: "default", UID: "uid-1", Generation: 7}
 
-	withGen := gp.specializedPodLabels(meta)
+	withGen := gp.snapshot().specializedPodLabels(meta)
 	assert.Equal(t, strconv.FormatInt(7, 10), withGen[fv1.FUNCTION_GENERATION])
 	_, hasVersion := withGen[fv1.FUNCTION_VERSION]
 	assert.False(t, hasVersion, "no version label on metadata means none on the pod")
 
 	// The list/selection path must stay generation-agnostic so RefreshFuncPods
 	// still matches pods of every generation.
-	listLabels := gp.labelsForFunction(meta)
+	listLabels := gp.snapshot().labelsForFunction(meta)
 	_, hasGen := listLabels[fv1.FUNCTION_GENERATION]
 	assert.False(t, hasGen)
 
@@ -453,6 +453,6 @@ func TestSpecializedPodLabels(t *testing.T) {
 		Name: "fn", Namespace: "default", UID: "uid-1", Generation: 7,
 		Labels: map[string]string{fv1.FUNCTION_VERSION: "fn-v2"},
 	}
-	versioned := gp.specializedPodLabels(versionedMeta)
+	versioned := gp.snapshot().specializedPodLabels(versionedMeta)
 	assert.Equal(t, "fn-v2", versioned[fv1.FUNCTION_VERSION], "version label from metadata must carry onto the specialized pod")
 }

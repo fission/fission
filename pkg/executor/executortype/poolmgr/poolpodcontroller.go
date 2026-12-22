@@ -94,14 +94,19 @@ func (p *PoolPodController) processRS(ctx context.Context, rs *apps.ReplicaSet) 
 	logger.V(1).Info("replica set has zero replica count")
 	// List all specialized pods born from this template (the RS selector
 	// includes pod-template-hash; managed=false overrides to specialized).
-	rsLabelMap, err := metav1.LabelSelectorAsMap(rs.Spec.Selector)
+	// Keep match expressions such as the plain pool's image exclusion.
+	selector := rs.Spec.Selector.DeepCopy()
+	if selector == nil || selector.MatchLabels["managed"] != "true" {
+		return nil
+	}
+	selector.MatchLabels["managed"] = "false"
+	specialized, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		logger.Error(err, "Failed to parse label selector")
 		return nil // malformed selector cannot succeed on retry
 	}
-	rsLabelMap["managed"] = "false"
 	podList := &v1.PodList{}
-	if err := p.gpm.crClient.List(ctx, podList, client.InNamespace(rs.Namespace), client.MatchingLabels(rsLabelMap)); err != nil {
+	if err := p.gpm.crClient.List(ctx, podList, client.InNamespace(rs.Namespace), client.MatchingLabelsSelector{Selector: specialized}); err != nil {
 		return fmt.Errorf("list specialized pods for RS %s/%s: %w", rs.Namespace, rs.Name, err)
 	}
 	if len(podList.Items) == 0 {
