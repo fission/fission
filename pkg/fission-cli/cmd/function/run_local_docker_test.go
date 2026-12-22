@@ -123,6 +123,7 @@ func TestRunLocalDockerContainerExecutorE2E(t *testing.T) {
 // buildermgr). The server on 8001 implements the build protocol: it copies the
 // staged source (/packages/<srcPkgFilename>) to an artifact dir and returns it.
 const fakeBuilderDockerfile = `FROM python:3.12-alpine
+ENV FISSION_BUILDER_COMMAND=/opt/build
 RUN printf '%s\n' \
   'import json, os, shutil' \
   'from http.server import BaseHTTPRequestHandler, HTTPServer' \
@@ -130,6 +131,7 @@ RUN printf '%s\n' \
   '    def do_POST(self):' \
   '        n = int(self.headers.get("Content-Length", 0))' \
   '        req = json.loads(self.rfile.read(n) or b"{}")' \
+  '        assert req["command"] == "/opt/build"' \
   '        art = req["srcPkgFilename"] + "-out"' \
   '        shutil.copytree(os.path.join("/packages", req["srcPkgFilename"]), os.path.join("/packages", art))' \
   '        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()' \
@@ -154,9 +156,11 @@ func TestRunBuilderDockerE2E(t *testing.T) {
 	require.NoError(t, os.WriteFile(srcDir+"/main.go", []byte("package main"), 0o644))
 
 	dst := filepath.Join(t.TempDir(), "deployarchive")
-	cfg := runConfig{builderImage: image, codePath: srcDir, buildCommand: "go build"}
+	cfg := runConfig{builderImage: image, codePath: srcDir, buildCommand: "/opt/other"}
 
 	var stderr bytes.Buffer
+	require.ErrorContains(t, runBuilder(t.Context(), rt, cfg, dst, &stderr), "unsupported build command")
+	cfg.buildCommand = "/opt/build"
 	require.NoError(t, runBuilder(t.Context(), rt, cfg, dst, &stderr))
 
 	// The artifact (the staged source) was collected to dst.

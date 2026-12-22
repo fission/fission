@@ -117,7 +117,9 @@ func TestShortID(t *testing.T) {
 // real httpx specialize call and combinedHTTPRequest invoke path are exercised
 // end-to-end.
 type fakeRuntime struct {
-	echo string // body returned on invoke
+	imageID  string
+	imageEnv []string
+	echo     string // body returned on invoke
 
 	logContent      []byte // stdcopy-framed stream returned by Logs
 	builderArtifact string // when set, "/" serves the builder protocol (POST builds)
@@ -131,6 +133,10 @@ type fakeRuntime struct {
 	specializeBody []byte
 	invokeHeaders  http.Header
 	invokeBody     []byte
+}
+
+func (f *fakeRuntime) InspectImage(context.Context, string) (string, []string, error) {
+	return f.imageID, f.imageEnv, nil
 }
 
 func (f *fakeRuntime) PullImage(ctx context.Context, image string) error {
