@@ -367,11 +367,9 @@ func scrapeCounterSum(t *testing.T, ctx context.Context, f *framework.Framework,
 // zero-drift gate: fission_router_route_resync_drift_total must not move
 // for a routine alias repoint -- a nonzero delta means the router's
 // incremental route table (RFC-0013) missed a watch event and had to
-// self-heal via the periodic resync, which should never happen in healthy
-// operation regardless of what else is running concurrently in the suite.
+// self-heal via the periodic resync. The counter covers every route, so run
+// this test before parallel cases can change unrelated routes.
 func TestAliasInvokeAndRepoint(t *testing.T) {
-	t.Parallel()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
@@ -509,8 +507,7 @@ func TestAliasWeightedTrafficSplit(t *testing.T) {
 // wall-clock (a handful of seconds), specifically so the reaper can never
 // race the assertion either way.
 func TestAliasRollbackWarmth(t *testing.T) {
-	t.Parallel()
-
+	// As in TestAliasInvokeAndRepoint, isolate the router-wide drift counter.
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 
