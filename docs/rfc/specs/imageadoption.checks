@@ -1,0 +1,5 @@
+imageadoption-orphan:ReclaimIdle
+imageadoption-lost:ReclaimIdle
+imageadoption-attached:KeepAttached
+imageadoption-blind:KeepForeign
+imageadoption-drop:ReclaimIdle

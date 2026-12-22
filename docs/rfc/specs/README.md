@@ -49,6 +49,43 @@ java -jar tla2tools.jar -deadlock -config eventlogsub.cfg eventlogsub.tla
 `hack/run-tlc.sh` (the CI `tlc` job) runs all of the above plus the negative models.
 `-deadlock` disables deadlock reporting — the models intentionally quiesce (all messages settled / run terminal) rather than loop forever.
 
+For offline checks, run `./hack/run-tlc.sh --jar /path/to/tla2tools.jar`.
+The script checks the local copy against the same SHA-256 digest as the download.
+For each `.tla` file it runs the `.cfg` file with the same base name.
+For each model with negative controls, add a matching `.checks` file.
+Each line names a configuration without its extension and the invariant that must fail.
+For example, `endpointadmission.checks` contains `endpointadmission-reset:A1PodLimit`.
+Keep the model name before the first hyphen.
+The runner reads the control files before starting TLC and uses a separate state directory for each configuration.
+The script fails if a configuration has no result in the new trace directory.
+You can combine `--jar` with `--specular` and `--trace-dir`.
+
+### Inspect counterexamples with Specular
+
+Run `./hack/run-tlc.sh` from the repository root for the same checks as CI.
+To see which actions break an invariant, add `--specular` with the path to a trusted [Specular checkout](https://github.com/specular-org/Specular).
+This option runs the checkout's Python trace reader locally.
+It does not start the agent pipeline.
+Use Python 3.10 or later.
+The following example pins the revision used for these checks.
+
+```sh
+work=$(mktemp -d)
+git clone --quiet --no-checkout https://github.com/specular-org/Specular.git "$work/Specular"
+git -C "$work/Specular" checkout --quiet --detach 49a48a6ad1a7c727588fb9e71548cb6d60dcc7b0
+./hack/run-tlc.sh --specular "$work/Specular" --trace-dir "$work/traces"
+```
+
+The optional `--trace-dir` path must be new.
+It keeps one TLC log per configuration, even when a check fails.
+Omit it to remove the logs when the script exits.
+
+To investigate a new interleaving, model the competing operations and state which inputs are bounded.
+Keep a configuration that removes just the proposed guard.
+Check that TLC reports the intended invariant and reproduce the action sequence in Go.
+Run both configurations and the regression test after changing the implementation.
+A passing model covers only the behavior represented in its state space.
+
 ## The negative models
 
 ```sh
@@ -81,7 +118,9 @@ are **expected to fail** — each documents why a guard exists:
 
 ## CI
 
-Phase-1 PRs of RFC-0021/0022 add a `tlc` job (pinned tla2tools version, both green configs plus an assertion that the unguarded config fails) so the specs cannot rot silently.
+The `tlc` job runs all models with the pinned TLC release.
+CI checks the expected invariant for each negative control.
+Specular is optional and runs locally.
 
 ## Route ownership after Function replacement
 

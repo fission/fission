@@ -1,0 +1,5 @@
+pooldeployment-adopt:P1KeepReplacement
+pooldeployment-delete:P1KeepReplacement
+pooldeployment-blind:P2NoLostWrite
+pooldeployment-cached:P3CurrentRead
+pooldeployment-error:P4PublishOnSuccess

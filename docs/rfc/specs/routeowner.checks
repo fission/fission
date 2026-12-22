@@ -1,0 +1,5 @@
+routeowner-public:PublicCurrent
+routeowner-internal:InternalCurrent
+routeowner-pin:DropPin
+routeowner-suffix:DropSuffix
+routeowner-fresh:KeepFresh
