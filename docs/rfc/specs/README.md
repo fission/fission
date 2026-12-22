@@ -16,6 +16,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
 | `funcdispatch.tla` | Function deletion, backend transitions and finalizer retries | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
+| `aliasdrift.tla` | Environment changes during alias resolution | RFC-0025 |
 
 ## RFC-0024 async dispatcher
 
@@ -149,3 +150,17 @@ A generation change or a separate configuration refresh must recycle the pod.
 The model excludes alias retention and assumes a stable Function UID.
 
 - `poolreplay-blind.cfg` refreshes on every repeat observation and violates `ReplaySafe`.
+
+## Alias resolution and environment changes
+
+`aliasdrift` checks both orders of an environment update and the first resolved target reaching the alias cache.
+A name pin permits the environment watch to enqueue immediately from the spec.
+A digest pin requires another reconciliation when the resolved name becomes visible.
+Once both events arrive and the queue drains, the alias must report the changed generation.
+The model separately checks that an outdated status patch cannot overwrite a concurrent target edit.
+It assumes a visible version snapshot, successful cache reads and delivery of both events.
+It excludes permanent watch failures and changes to multiple environments.
+
+- `aliasdrift-name.cfg` ignores the named target until resolution reaches the cache and violates `NameMapped`.
+- `aliasdrift-target.cfg` drops a digest resolution event and violates `Converged`.
+- `aliasdrift-patch.cfg` accepts a stale status patch and violates `CurrentWrite`.
