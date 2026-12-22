@@ -182,3 +182,15 @@ func destFromRef(ref *fv1.DestinationRef, fnNamespace string) *asyncinvoke.Desti
 		return nil
 	}
 }
+
+// Use the API reader here. An informer miss may be the very lag that
+// caused the versioned route to be absent on a serving replica.
+func versionGone(reader client.Reader) asyncinvoke.VersionGoneFunc {
+	return func(ctx context.Context, namespace, version string) (bool, error) {
+		err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: version}, &fv1.FunctionVersion{})
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	}
+}

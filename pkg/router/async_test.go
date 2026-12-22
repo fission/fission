@@ -15,8 +15,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 	"github.com/fission/fission/pkg/router/asyncinvoke"
 	"github.com/fission/fission/pkg/statestore"
 	_ "github.com/fission/fission/pkg/statestore/memory"
@@ -369,4 +371,16 @@ func TestAsyncInvokerHandleIgnoresCallerDepth(t *testing.T) {
 	env, err := asyncinvoke.Decode(l[0].Body)
 	require.NoError(t, err)
 	assert.Equal(t, 0, env.Depth, "caller-supplied depth must not be trusted")
+}
+
+func TestVersionGone(t *testing.T) {
+	t.Parallel()
+	v := &fv1.FunctionVersion{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "fn-v1"}}
+	check := versionGone(fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(v).Build())
+	gone, err := check(t.Context(), "ns", "fn-v1")
+	require.NoError(t, err)
+	assert.False(t, gone)
+	gone, err = check(t.Context(), "other", "fn-v1")
+	require.NoError(t, err)
+	assert.True(t, gone)
 }
