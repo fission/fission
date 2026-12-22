@@ -17,6 +17,9 @@ The specs are the design source of truth for these protocols: change the protoco
 | `funcdispatch.tla` | Function deletion, backend transitions and finalizer retries | Executor |
 | `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
 | `aliasdrift.tla` | Environment changes during alias resolution | RFC-0025 |
+| `poolenv.tla` | Consistent environment reads during specialization and deployment updates | Pool manager |
+| `pooldeployment.tla` | Pool Deployment updates, adoption and deletion | Pool manager |
+| `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
 
 ## RFC-0024 async dispatcher
 
@@ -164,3 +167,46 @@ It excludes permanent watch failures and changes to multiple environments.
 - `aliasdrift-name.cfg` ignores the named target until resolution reaches the cache and violates `NameMapped`.
 - `aliasdrift-target.cfg` drops a digest resolution event and violates `Converged`.
 - `aliasdrift-patch.cfg` accepts a stale status patch and violates `CurrentWrite`.
+
+## Pool Environment snapshots
+
+`poolenv` checks that a specialization uses one Environment revision from pod selection through cache publication.
+An update can publish a new revision for the next request.
+Building a pod template must leave the shared Environment annotations intact.
+The model covers one update and one specialization.
+It assumes callers do not mutate a published Environment.
+
+- `poolenv-reload.cfg` reads a different environment after pod selection and violates `E1OneEnvironment`.
+- `poolenv-alias.cfg` writes template annotations into the shared environment and violates `E2NoTemplateWrites`.
+
+## Pool Deployment changes
+
+`pooldeployment` checks one writer and one competing change to a Deployment.
+A status change may have advanced the resource version since pool creation.
+The pool manager reads the current Deployment, checks its identity and sends its resource version with the update.
+A failed write leaves the previous environment active.
+Deletion checks the UID because a replacement can reuse the name.
+The model assumes atomic Kubernetes requests.
+The fake-client tests also check finalizers and the environment and image labels on startup adoption.
+Run `go test -race -run TestPoolDeployment ./pkg/executor/executortype/poolmgr`.
+
+- `pooldeployment-adopt.cfg` accepts a replacement before the write and violates `P1KeepReplacement`.
+- `pooldeployment-delete.cfg` deletes by name alone and violates `P1KeepReplacement`.
+- `pooldeployment-blind.cfg` overwrites a concurrent update and violates `P2NoLostWrite`.
+- `pooldeployment-cached.cfg` reuses a stale resource version and violates `P3CurrentRead`.
+- `pooldeployment-error.cfg` publishes an unsuccessful update and violates `P4PublishOnSuccess`.
+
+## Pool selectors
+
+The `poolselector` model checks one Environment with a plain pool and two possible image hashes.
+It checks that label edits preserve the selector and that the pod template still matches it.
+New plain pools exclude image pods even when the Environment has a reserved hash label.
+Legacy Deployments keep their original selectors until recreation.
+This pins any user labels in those selectors on warm pods and leaves legacy plain selectors broad.
+The model excludes controller timing and assumes valid initial pool identity.
+See `TestPoolSelector`, `TestLegacyPoolSelector`, and the Kubernetes test `TestEnvPoolsizeUpdate`.
+
+- `poolselector-mutable.cfg` includes editable labels in a new selector and violates `Immutable`.
+- `poolselector-overlap.cfg` lets a new plain pool select image pods and violates `Isolated`.
+- `poolselector-legacy.cfg` replaces a legacy selector during an update and violates `Immutable`.
+- `poolselector-hash.cfg` copies an Environment image hash into a plain pod and violates `Routing`.

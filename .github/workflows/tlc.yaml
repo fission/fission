@@ -7,7 +7,7 @@ on:
     paths:
       - 'docs/rfc/specs/**'
       - 'pkg/executor/funcreconciler/**'
-      - 'pkg/executor/executortype/poolmgr/reconciler*.go'
+      - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/versioning/aliascontroller*.go'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
@@ -19,7 +19,7 @@ on:
     paths:
       - 'docs/rfc/specs/**'
       - 'pkg/executor/funcreconciler/**'
-      - 'pkg/executor/executortype/poolmgr/reconciler*.go'
+      - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/versioning/aliascontroller*.go'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
