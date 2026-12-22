@@ -1224,7 +1224,7 @@ func (gpm *GenericPoolManager) reconcileEnvPool(ctx context.Context, env *fv1.En
 		return errs
 	}
 	// Specialized pods on the OLD template are recycled by the ReplicaSet →
-	// cleanup path — which since RFC-0028 keys on the ENVIRONMENT_GENERATION
+	// cleanup path — which since RFC-0028 keys on the ENVIRONMENT_RUNTIME_HASH
 	// template label, so only an env-spec change (this function's trigger)
 	// recycles them; an executor-side template roll leaves them serving.
 	return nil

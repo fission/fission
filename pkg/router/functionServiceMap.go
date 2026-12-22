@@ -5,10 +5,12 @@
 package router
 
 import (
+	"fmt"
 	"net/url"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/go-logr/logr"
 
@@ -32,10 +34,10 @@ type (
 	// earlier RV of the same content, splitting one function's cache entry
 	// across RV churn. Generation only increments on spec changes.
 	//
-	// Version carries the RFC-0025 phase-3 FunctionVersion label
-	// (fv1.FUNCTION_VERSION) so the key's shape only needs to change once;
-	// it is empty for every function until versioned routing lands.
+	// UID distinguishes a replacement that restarts at generation one.
+	// Version separates pinned projections from the live Function.
 	metadataKey struct {
+		UID        types.UID
 		Name       string
 		Namespace  string
 		Generation int64
@@ -50,8 +52,14 @@ func makeFunctionServiceMap(logger logr.Logger, expiry time.Duration) *functionS
 	}
 }
 
+// Kubernetes names, UIDs and version labels cannot contain a slash.
+func (k metadataKey) flightKey() string {
+	return fmt.Sprintf("%s/%s/%s/%d/%s", k.Namespace, k.Name, k.UID, k.Generation, k.Version)
+}
+
 func keyFromMetadata(m *metav1.ObjectMeta) *metadataKey {
 	return &metadataKey{
+		UID:        m.UID,
 		Name:       m.Name,
 		Namespace:  m.Namespace,
 		Generation: m.Generation,

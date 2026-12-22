@@ -24,6 +24,10 @@ var (
 	errStreamMaxDuration = errors.New("stream aborted: max duration")
 )
 
+// streamWatchdogKey records the policy selected for this request. The
+// resolver can read a newer Function while a deployment changes modes.
+type streamWatchdogKey struct{}
+
 // setupStreamContext scopes a streaming request to (a) a max-duration ceiling
 // (if any) and (b) an idle Watchdog re-armed on each upstream chunk. Both
 // cancel the request context, which tears the upstream connection down. The
@@ -53,7 +57,7 @@ func (fh *functionHandler) setupStreamContext(request *http.Request, policy prox
 	// a streaming function that accepts the connection but never responds is
 	// aborted at the idle window rather than hanging until the client disconnects.
 	watchdog.Start()
-	return request.WithContext(ctx), watchdog, cancel
+	return request.WithContext(context.WithValue(ctx, streamWatchdogKey{}, true)), watchdog, cancel
 }
 
 // onStreamResponse wires the streaming response: it arms the idle Watchdog, wraps
