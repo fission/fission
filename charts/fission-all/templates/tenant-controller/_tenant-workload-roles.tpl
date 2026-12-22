@@ -37,4 +37,17 @@ tests (a drift would fail tenant onboarding / the admission-policy test).
 # Role in router/role-dataplane.yaml; pkg/tenant/provision.go binds this by name.
 - name: fission-router-dataplane-tenant
   rules: router-dataplane-kuberules
+# The watch client opens streams directly and never lists objects.
+- name: fission-kubewatcher-tenant
+  rules: kubewatcher-tenant-watch
+{{- end -}}
+
+{{- define "kubewatcher-tenant-watch" }}
+rules:
+- apiGroups: [""]
+  resources: ["pods", "services", "replicationcontrollers"]
+  verbs: ["watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["watch"]
 {{- end -}}
