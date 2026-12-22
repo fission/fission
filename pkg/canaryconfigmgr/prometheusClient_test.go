@@ -28,10 +28,16 @@ type spyPromAPI struct {
 	prometheusv1.API
 	queries []string
 	value   model.Value
+	results []model.Value
 }
 
 func (s *spyPromAPI) Query(_ context.Context, query string, _ time.Time, _ ...prometheusv1.Option) (model.Value, prometheusv1.Warnings, prometheusv1.Infos, error) {
 	s.queries = append(s.queries, query)
+	if len(s.results) > 0 {
+		result := s.results[0]
+		s.results = s.results[1:]
+		return result, nil, nil, nil
+	}
 	return s.value, nil, nil, nil
 }
 
@@ -86,4 +92,17 @@ func TestGetTotalFailedRequestsToFuncInWindow_QueryStrings(t *testing.T) {
 		assert.Equal(t, `fission_function_errors_total{function_name="orders",function_namespace="default",path="/orders",method="GET",function_version="orders-v2"}[1m]`, spy.queries[0])
 		assert.Equal(t, `fission_function_errors_total{function_name="orders",function_namespace="default",path="/orders",method="GET",function_version="orders-v2"} offset 1m`, spy.queries[1])
 	})
+}
+
+func TestCanaryExactPercentage(t *testing.T) {
+	t.Parallel()
+	spy, c := newSpyClient()
+	// Calls and errors, each measured at the end and start of the window.
+	spy.results = []model.Value{
+		&model.Scalar{Value: 100}, &model.Scalar{},
+		&model.Scalar{Value: 7}, &model.Scalar{},
+	}
+	rate, err := c.GetFunctionFailurePercentage(t.Context(), failureQuery{Methods: []string{"GET"}, Window: "1m"})
+	require.NoError(t, err)
+	assert.Equal(t, 7.0, rate, "seven errors in 100 requests must not exceed a 7 percent threshold")
 }

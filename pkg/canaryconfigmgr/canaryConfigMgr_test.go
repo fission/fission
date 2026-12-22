@@ -119,7 +119,7 @@ func canaryFixtures(weights map[string]int, increment int) (*fv1.HTTPTrigger, *f
 
 // newTestEnv wires a canaryConfigMgr and a CanaryConfigReconciler onto a shared
 // controller-runtime fake client seeded with objs.
-func newTestEnv(prom failurePercentageGetter, objs ...client.Object) (*canaryConfigMgr, *CanaryConfigReconciler, client.Client) {
+func newTestEnv(prom failurePercentageGetter, objs ...client.Object) (*canaryConfigMgr, *CanaryConfigReconciler, client.WithWatch) {
 	c := fake.NewClientBuilder().
 		WithScheme(scheme.Scheme).
 		WithObjects(objs...).
