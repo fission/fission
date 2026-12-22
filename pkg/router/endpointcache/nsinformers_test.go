@@ -484,3 +484,51 @@ func TestNamespaceInformersHasSyncedNonEmpty(t *testing.T) {
 	require.True(t, nsi.WaitForCacheSync(t.Context()))
 	assert.True(t, nsi.HasSynced(), "HasSynced must be true after informer completes initial LIST")
 }
+
+func TestI2SliceOwner(t *testing.T) {
+	t.Parallel()
+	for _, label := range []string{fv1.FUNCTION_VERSION, fv1.FUNCTION_NAMESPACE, fv1.FUNCTION_NAME} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			ix := NewIndex()
+			h := endpointSliceHandlers(ix, logr.Discard())
+			old := versionedSlice("s1", "fn", "default", "v1", 8888, "10.0.0.1")
+			h.AddFunc(old)
+			h.AddFunc(versionedSlice("s2", "fn", "default", "v1", 8888, "10.0.0.2"))
+			next := old.DeepCopy()
+			next.Labels[label] = "new"
+			h.UpdateFunc(old, next)
+			assert.Equal(t, []string{"10.0.0.2:8888"}, addrs(ix.Lookup("default", "fn", "v1")))
+			key, ok := fnKeyForSlice(next)
+			require.True(t, ok)
+			assert.Equal(t, 1, ix.ReadyCount(key.Namespace, key.Name, key.Version))
+			unowned := next.DeepCopy()
+			delete(unowned.Labels, fv1.FUNCTION_NAME)
+			h.UpdateFunc(next, unowned)
+			assert.Empty(t, ix.Lookup(key.Namespace, key.Name, key.Version))
+			assert.Equal(t, 1, ix.Size())
+		})
+	}
+}
+
+// Hold the first Add at the shard lock after the informer has populated
+// its own store. The router must wait for the index to catch up.
+func TestI1ReplayBeforeReady(t *testing.T) {
+	t.Parallel()
+	es := makeSlice("s1", "ns-a", "fn-a", "10.0.0.1")
+	ix := NewIndex()
+	n := NewNamespaceInformers(fake.NewSimpleClientset(es), ix, logr.Discard())
+	t.Cleanup(n.Close)
+	key, ok := fnKeyForSlice(es)
+	require.True(t, ok)
+	shard := ix.shard(key)
+	shard.mu.Lock()
+	unlock := sync.OnceFunc(shard.mu.Unlock)
+	t.Cleanup(unlock)
+	n.Sync([]string{"ns-a"})
+	require.Eventually(t, n.informers["ns-a"].informer.HasSynced, 10*time.Second, 10*time.Millisecond)
+	assert.False(t, n.HasSynced(), "initial Add is still blocked")
+	unlock()
+	require.True(t, n.WaitForCacheSync(t.Context()))
+	assert.Equal(t, 1, ix.ReadyCount("ns-a", "fn-a", ""))
+}
