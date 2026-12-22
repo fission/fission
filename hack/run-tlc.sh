@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Model-check the RFC-0021/0022 protocol specs with TLC.
+# Model-check the RFC protocol specs with TLC.
 #
 # The "green" configs must pass; each negative config must FAIL with an
 # invariant violation — every negative model documents why a guard exists
@@ -13,6 +13,33 @@
 # See docs/rfc/specs/README.md.
 
 set -euo pipefail
+
+# Optional local analysis. Only execute a checkout selected on the command
+# line. CI runs TLC alone and keeps its logs in the temporary work directory.
+specular=""
+trace_dir=""
+local_jar=""
+while (( $# )); do
+  case "$1" in
+    --specular)
+      specular="$(cd "${2:?provide a Specular checkout}" && pwd)"
+      (cd "${specular}" && python3 -m tools.inv_checking_tool --help >/dev/null)
+      shift 2
+      ;;
+    --jar)
+      local_jar="${2:?provide the path to tla2tools.jar}"
+      shift 2
+      ;;
+    --trace-dir)
+      trace_dir="${2:?provide a new trace directory}"
+      shift 2
+      ;;
+    *)
+      echo "Usage: $0 [--jar PATH] [--specular PATH] [--trace-dir NEW_DIR]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 TLA2TOOLS_VERSION="${TLA2TOOLS_VERSION:-1.7.4}"
 # SHA256 of the tla2tools.jar attached to the v1.7.4 GitHub release — the
@@ -35,10 +62,20 @@ SPECS_DIR="${REPO_ROOT}/docs/rfc/specs"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 JAR="${WORK_DIR}/tla2tools.jar"
+if [[ -n "${trace_dir}" ]]; then
+  mkdir -m 700 -- "${trace_dir}"
+  trace_dir="$(cd "${trace_dir}" && pwd)"
+else
+  trace_dir="${WORK_DIR}"
+fi
 
-echo "Downloading tla2tools ${TLA2TOOLS_VERSION}..."
-curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors -o "${JAR}" \
-  "https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar"
+if [[ -n "${local_jar}" ]]; then
+  cp -- "${local_jar}" "${JAR}"
+else
+  echo "Downloading tla2tools ${TLA2TOOLS_VERSION}..."
+  curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors -o "${JAR}" \
+    "https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar"
+fi
 
 echo "Verifying checksum..."
 if command -v sha256sum >/dev/null 2>&1; then
@@ -56,93 +93,65 @@ fi
 cp "${SPECS_DIR}"/*.tla "${SPECS_DIR}"/*.cfg "${WORK_DIR}/"
 
 # tlc runs one config from the isolated work dir; returns non-zero on an
-# invariant violation or error.
+# invariant violation or error. A failed parse can leave TLC's default
+# timestamp directory behind. Give each config its own state directory so
+# the next check can start even in the same second.
 tlc() {
-  ( cd "${WORK_DIR}" && java -XX:+UseParallelGC -jar "${JAR}" -deadlock -config "$1" "$2" )
+  ( cd "${WORK_DIR}" && java -XX:+UseParallelGC -jar "${JAR}" -deadlock -metadir "states-${1%.cfg}" -config "$1" "$2" )
 }
 
 fail=0
 
-for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg routeowner.cfg aliasowner.cfg aliasrefresh.cfg funcdispatch.cfg poolreplay.cfg aliasdrift.cfg \
-  poolenv.cfg pooldeployment.cfg poolselector.cfg asyncpin.cfg imageadoption.cfg addressowner.cfg streamstart.cfg endpointadmission.cfg endpointreplay.cfg slicehandoff.cfg aliasresult.cfg canarystep.cfg; do
-  spec="$(basename "${cfg}" .cfg).tla"
+summarize_violation() {
+  local log="$1"
+  if [[ -n "${specular}" ]] && grep -Eq "Invariant .* is violated" "${log}"; then
+    if ! (cd "${specular}" && python3 -m tools.inv_checking_tool "${log}" --summary); then
+      echo "FAIL: Specular could not read ${log}" >&2
+      fail=1
+    fi
+  fi
+}
+
+# Read each model's controls as data. A new model needs no runner edit.
+negative_controls=()
+for checks in "${SPECS_DIR}"/*.checks; do
+  model="${checks##*/}"
+  model="${model%.checks}"
+  while IFS= read -r pair || [[ -n "${pair}" ]]; do
+    if [[ ! "${pair}" =~ ^[a-zA-Z0-9_]+-[a-zA-Z0-9_-]+:[a-zA-Z0-9_]+$ ||
+          "${pair%%-*}" != "${model}" ]]; then
+      echo "FAIL: invalid negative control in ${checks}: ${pair}" >&2
+      exit 1
+    fi
+    negative_controls+=("${pair}")
+  done < "${checks}"
+done
+
+# Every model has a positive configuration with the same base name.
+for model in "${WORK_DIR}"/*.tla; do
+  spec="${model##*/}"
+  cfg="${spec%.tla}.cfg"
   echo "=== TLC (must pass): ${cfg} ==="
-  if tlc "${cfg}" "${spec}"; then
+  if tlc "${cfg}" "${spec}" 2>&1 | tee "${trace_dir}/${cfg}.out"; then
     echo "PASS: ${cfg}"
   else
     echo "FAIL: ${cfg} reported an error but was expected to pass" >&2
     fail=1
+    summarize_violation "${trace_dir}/${cfg}.out"
   fi
 done
 
-# Each negative control must violate the specified invariant.
-for pair in "queue-unguarded:NoOrphanedCurrentDelivery" \
-  "eventlogsub-blindwrite:CursorMonotonic" \
-  "quota-nonatomic:QuotaNeverExceeded" \
-  "aliasgc-norecheck:NoDanglingAlias" \
-  "funcdispatch-miss:LivePreserved" \
-  "funcdispatch-retry:RetryPossible" \
-  "funcdispatch-switch:ReleasedClean" \
-  "funcdispatch-uid:ReplacementProtected" \
-  "funcdispatch-drain:DrainSafe" \
-  "poolselector-mutable:Immutable" \
-  "poolselector-overlap:Isolated" \
-  "poolselector-legacy:Immutable" \
-  "poolselector-hash:Routing" \
-  "pooldeployment-adopt:P1KeepReplacement" \
-  "pooldeployment-delete:P1KeepReplacement" \
-  "pooldeployment-blind:P2NoLostWrite" \
-  "pooldeployment-cached:P3CurrentRead" \
-  "pooldeployment-error:P4PublishOnSuccess" \
-  "poolenv-reload:E1OneEnvironment" \
-  "poolenv-alias:E2NoTemplateWrites" \
-  "asyncpin-miss:Pinned" \
-  "asyncpin-error:Pinned" \
-  "asyncpin-marker:SingleCall" \
-  "imageadoption-orphan:ReclaimIdle" \
-  "imageadoption-lost:ReclaimIdle" \
-  "imageadoption-attached:KeepAttached" \
-  "imageadoption-blind:KeepForeign" \
-  "imageadoption-drop:ReclaimIdle" \
-  "streamstart-splittimeout:StreamProgress" \
-  "streamstart-honorparent:ParentBound" \
-  "streamstart-boundclassic:ClassicBound" \
-  "endpointadmission-reset:A1PodLimit" \
-  "endpointreplay-store:I1ReplayBeforeReady" \
-  "endpointreplay-stale:I2SliceOwner" \
-  "slicehandoff-detached:H1PublishedSliceReachable" \
-  "aliasresult-record:Recovered" \
-  "aliasresult-fence:Isolated" \
-  "aliasresult-waitforstatus:Visible" \
-  "canarystep-reuse:CurrentDecision" \
-  "canarystep-edit:CurrentDecision" \
-  "canarystep-policy:CurrentDecision" \
-  "canarystep-blind:CurrentDecision" \
-  "addressowner-reuse:NoReuse" \
-  "addressowner-evict:PreserveNew" \
-  "addressowner-join:PinnedResult" \
-  "addressowner-stale:PublishedUnderTarget" \
-  "poolreplay-blind:ReplaySafe" \
-  "aliasdrift-name:NameMapped" \
-  "aliasdrift-target:Converged" \
-  "aliasdrift-patch:CurrentWrite" \
-  "aliasrefresh-cascade:StickyCurrent" \
-  "aliasrefresh-sticky:StickyCurrent" \
-  "aliasrefresh-internal:SplitCurrent" \
-  "aliasrefresh-public:PublicCurrent" \
-  "aliasowner-name:Owned" \
-  "aliasowner-digest:Owned" \
-  "aliasowner-watch:Owned" \
-  "routeowner-public:PublicCurrent" \
-  "routeowner-internal:InternalCurrent" \
-  "routeowner-pin:DropPin" \
-  "routeowner-suffix:DropSuffix" \
-  "routeowner-fresh:KeepFresh"; do
+# Each negative control must fail on the named invariant.
+for pair in "${negative_controls[@]}"; do
   cfg="${pair%%:*}.cfg"
   spec="${pair%%-*}.tla"
   invariant="${pair##*:}"
   echo "=== TLC (must FAIL): ${cfg} ==="
-  neg_out="${WORK_DIR}/${cfg}.out"
+  neg_out="${trace_dir}/${cfg}.out"
+  if [[ -e "${neg_out}" ]]; then
+    echo "FAIL: duplicate control for ${cfg}" >&2
+    exit 1
+  fi
   if tlc "${cfg}" "${spec}" >"${neg_out}" 2>&1; then
     echo "FAIL: ${cfg} passed but MUST fail (its guard is not being exercised)" >&2
     cat "${neg_out}" >&2
@@ -153,6 +162,17 @@ for pair in "queue-unguarded:NoOrphanedCurrentDelivery" \
   else
     echo "FAIL: ${cfg} did not violate ${invariant}" >&2
     cat "${neg_out}" >&2
+    fail=1
+  fi
+  summarize_violation "${neg_out}"
+done
+
+# The trace directory is new for each run. A missing log means a config
+# was never executed, for example a negative control missing from the list.
+for config in "${WORK_DIR}"/*.cfg; do
+  cfg="${config##*/}"
+  if [[ ! -s "${trace_dir}/${cfg}.out" ]]; then
+    echo "FAIL: no TLC result for ${cfg}" >&2
     fail=1
   fi
 done

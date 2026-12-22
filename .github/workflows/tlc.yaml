@@ -9,6 +9,10 @@ on:
       - 'pkg/executor/funcreconciler/**'
       - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/versioning/aliascontroller*.go'
+      - 'pkg/router/endpointcache/**'
+      - 'pkg/router/incremental.go'
+      - 'pkg/router/stream.go'
+      - 'pkg/canaryconfigmgr/**'
       - 'pkg/router/functionServiceMap.go'
       - 'pkg/router/resolver_executor.go'
       - 'pkg/router/async.go'
@@ -25,6 +29,10 @@ on:
       - 'pkg/executor/funcreconciler/**'
       - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/versioning/aliascontroller*.go'
+      - 'pkg/router/endpointcache/**'
+      - 'pkg/router/incremental.go'
+      - 'pkg/router/stream.go'
+      - 'pkg/canaryconfigmgr/**'
       - 'pkg/router/functionServiceMap.go'
       - 'pkg/router/resolver_executor.go'
       - 'pkg/router/async.go'
@@ -59,5 +67,5 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Model-check the RFC protocol specs (queue + workflow fold)
+      - name: Check all protocol models and expected invariant violations
         run: ./hack/run-tlc.sh
