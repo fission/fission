@@ -83,7 +83,14 @@ func makeBuilderClient(logger logr.Logger, builderUrl string, sign func(base htt
 	// a fresh timestamp (replaces hashicorp/go-retryablehttp; the prior
 	// PassthroughErrorHandler is moot — this transport returns the final
 	// response/error as-is).
-	rt = httpretry.New(rt, httpretry.DefaultOptions())
+	opts := httpretry.DefaultOptions()
+	// Released builders return HTTP 500 with build logs when the command
+	// exits unsuccessfully. Replaying the POST runs user code again and
+	// hides the first failure. Keep retries for 429, 503 and cleanup.
+	opts.StopRetry = func(req *http.Request, resp *http.Response) bool {
+		return req.Method == http.MethodPost && resp.StatusCode == http.StatusInternalServerError
+	}
+	rt = httpretry.New(rt, opts)
 	return &client{
 		logger:     logger.WithName("builder_client"),
 		url:        strings.TrimSuffix(builderUrl, "/"),
