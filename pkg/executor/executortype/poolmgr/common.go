@@ -101,7 +101,7 @@ func effectiveRuntimeClass(env *fv1.Environment) string {
 // A missing hash label means the object was born under a release that did not
 // stamp it — treated as a MATCH, because recycling every pre-label object
 // would defeat the upgrade these guards exist to smooth. (The RS path layers
-// one extra check on top for that case; see shouldCleanupForRS.)
+// one extra check on top for that case; see cleanupScopeForRS.)
 func envLabelsMatchLiveEnv(labels map[string]string, env *fv1.Environment) bool {
 	if uid := labels[fv1.ENVIRONMENT_UID]; uid != "" && uid != string(env.UID) {
 		return false
