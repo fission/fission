@@ -114,4 +114,4 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           flags: unittests
-          file: ./coverage.txt
+          files: ./coverage.txt
