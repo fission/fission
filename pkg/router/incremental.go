@@ -512,12 +512,9 @@ func (ts *HTTPTriggerSet) deleteAliasIncremental(ctx context.Context, key types.
 	return errors.Join(err, cascadeErr)
 }
 
-// applyVersionIncremental upserts (or, if the live function is gone, drops)
-// the materialized `:<version>` internal route for one FunctionVersion. No
-// trigger cascade: a trigger pinned directly to a Version resolves through
-// the live-function index (see referencedFunctions), so a FunctionVersion
-// create event is picked up by the periodic resync — `:<version>` routes
-// exist for direct/rollback-warm invocation, not to gate trigger admission.
+// applyVersionIncremental updates the internal version route. Report a missing
+// dependency after removing the stale route so the event reconciler can
+// distinguish informer lag from an orphaned version.
 func (ts *HTTPTriggerSet) applyVersionIncremental(ctx context.Context, v *fv1.FunctionVersion) (routetable.ApplyResult, error) {
 	key := internalKeyForVersion(v)
 	fn, err := ts.resolver.resolveVersion(ctx, v.Namespace, v.Spec.FunctionName, v.Name)
@@ -529,7 +526,7 @@ func (ts *HTTPTriggerSet) applyVersionIncremental(ctx context.Context, v *fv1.Fu
 				ts.signalMaterialize()
 			}
 			ts.updateRoutesGauge()
-			return res, nil
+			return res, err
 		}
 		return routetable.NoChange, err
 	}
@@ -876,7 +873,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 		v := &versionList.Items[i]
 		liveVersionKeys[internalKeyForVersion(v)] = struct{}{}
 		res, err := ts.applyVersionIncremental(ctx, v)
-		if err != nil {
+		if err != nil && !errors.Is(err, errFunctionNotFound) {
 			errs = errors.Join(errs, err)
 			continue
 		}
