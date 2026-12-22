@@ -21,6 +21,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `pooldeployment.tla` | Pool Deployment updates, adoption and deletion | Pool manager |
 | `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
+| `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
 
 ## RFC-0024 async dispatcher
 
@@ -224,3 +225,21 @@ It excludes ambiguous network failures after execution.
 - `asyncpin-miss.cfg` treats a route miss as deletion and violates `Pinned`.
 - `asyncpin-error.cfg` falls back after a failed read and violates `Pinned`.
 - `asyncpin-marker.cfg` retries a function-generated 404 on v2 and violates `SingleCall`.
+
+## Idle image pools after restart
+
+The `imageadoption` model starts after an executor adopts one OCI Deployment
+or fails to delete an idle one.
+A failed deletion closes the old queue and leaves the Deployment eligible for a later scan.
+The first request can attach it to a live pool before or after registration for cleanup.
+The pool manager serializes attachment and idle scans.
+A concurrent writer can still replace the Deployment or change its owner during a scan.
+The model checks ownership and the outcome of a completed scan with at most one transient failure.
+It assumes a successful pod list and excludes API outages, missed ticks and pod cache lag.
+See `TestImageDeploymentAdoption`, `TestImagePoolDeleteRetry` and `TestPoolDeploymentTerminating`.
+
+- `imageadoption-orphan.cfg` discards an idle Deployment after a failed delete and violates `ReclaimIdle`.
+- `imageadoption-lost.cfg` omits registration after restart and violates `ReclaimIdle`.
+- `imageadoption-attached.cfg` ignores the first request and violates `KeepAttached`.
+- `imageadoption-blind.cfg` deletes after replacement or ownership change and violates `KeepForeign`.
+- `imageadoption-drop.cfg` abandons cleanup after one failure and violates `ReclaimIdle`.
