@@ -67,6 +67,8 @@ func functionHeaders(meta metav1.ObjectMeta) []string {
 type localRuntime interface {
 	// PullImage fetches the image if not present locally (best-effort).
 	PullImage(ctx context.Context, image string) error
+	// InspectImage returns the immutable image ID and its configured environment.
+	InspectImage(ctx context.Context, image string) (string, []string, error)
 	// StartContainer creates and starts the env runtime container and returns its id.
 	StartContainer(ctx context.Context, spec containerSpec) (string, error)
 	// Logs returns the container's recent (multiplexed) log stream.
@@ -167,6 +169,17 @@ func newDockerRuntime(logger logr.Logger) (*dockerRuntime, error) {
 		return nil, fmt.Errorf("connecting to the Docker engine (is it running?): %w", err)
 	}
 	return &dockerRuntime{cli: cli, logger: logger, progress: os.Stderr}, nil
+}
+
+func (d *dockerRuntime) InspectImage(ctx context.Context, image string) (string, []string, error) {
+	info, err := d.cli.ImageInspect(ctx, image)
+	if err != nil {
+		return "", nil, err
+	}
+	if info.Config == nil {
+		return "", nil, fmt.Errorf("missing image configuration")
+	}
+	return info.ID, info.Config.Env, nil
 }
 
 func (d *dockerRuntime) PullImage(ctx context.Context, image string) error {

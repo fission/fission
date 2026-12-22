@@ -1,0 +1,4 @@
+buildpipe-serial:CanFinish
+buildpipe-line:Joined
+buildpipe-cancel:Stopped
+buildpipe-wait:Joined

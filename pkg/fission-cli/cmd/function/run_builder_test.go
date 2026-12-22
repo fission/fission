@@ -88,6 +88,39 @@ func TestCopyTreeStripsSpecialModeBits(t *testing.T) {
 	assert.Equal(t, os.FileMode(0o755), fi.Mode().Perm())
 }
 
+func TestLocalBuilderImage(t *testing.T) {
+	const wrapper = "/opt/build"
+	const approval = "FISSION_BUILDER_COMMAND=" + wrapper
+	t.Setenv("FISSION_BUILDER_COMMAND", wrapper)
+	for _, command := range []string{"", "build", "/build", "/usr/local/bin/build", "./build.sh", "sh build.sh"} {
+		image, err := localBuilderImage(t.Context(), &fakeRuntime{}, "builder:test", command)
+		require.NoError(t, err)
+		assert.Equal(t, "builder:test", image)
+	}
+	for _, tc := range []struct {
+		name, command, id string
+		env               []string
+	}{
+		{"host approval only", wrapper, "id", nil},
+		{"different image command", "/opt/other", "id", []string{approval}},
+		{"ambiguous approval", wrapper, "id", []string{approval, "FISSION_BUILDER_COMMAND="}},
+		{"missing ID", wrapper, "", []string{approval}},
+		{"arguments", "go build", "id", []string{"FISSION_BUILDER_COMMAND=go build"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRuntime{imageID: tc.id, imageEnv: tc.env}
+			cfg := runConfig{builderImage: "builder:test", codePath: t.TempDir(), buildCommand: tc.command}
+			err := runBuilder(t.Context(), f, cfg, filepath.Join(t.TempDir(), "deploy"), &bytes.Buffer{})
+			require.Error(t, err)
+			assert.Empty(t, f.lastSpec.Image)
+		})
+	}
+	f := &fakeRuntime{imageID: "sha256:verified", imageEnv: []string{"PATH=/bin", approval}, builderArtifact: "src-out"}
+	cfg := runConfig{builderImage: "builder:test", codePath: t.TempDir(), buildCommand: wrapper}
+	require.NoError(t, runBuilder(t.Context(), f, cfg, filepath.Join(t.TempDir(), "deploy"), &bytes.Buffer{}))
+	assert.Equal(t, f.imageID, f.lastSpec.Image)
+}
+
 func TestRunBuilderRunsBuilderServerCommand(t *testing.T) {
 	// The builder image's default CMD does not start the server; runBuilder must
 	// run it as "/builder /packages" (like buildermgr) and collect the artifact.
@@ -116,12 +149,12 @@ func TestPostBuild(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		resp, err := postBuild(t.Context(), srvPort(t, srv), buildRequest{SrcPkgFilename: "src", BuildCommand: "build.sh"})
+		resp, err := postBuild(t.Context(), srvPort(t, srv), buildRequest{SrcPkgFilename: "src", BuildCommand: "sh build.sh"})
 		require.NoError(t, err)
 		assert.Equal(t, "src-abc123", resp.ArtifactFilename)
 		assert.Equal(t, "built ok", resp.BuildLogs)
 		assert.Equal(t, "src", gotReq.SrcPkgFilename)
-		assert.Equal(t, "build.sh", gotReq.BuildCommand)
+		assert.Equal(t, "sh build.sh", gotReq.BuildCommand)
 	})
 
 	t.Run("non-2xx surfaces the build error", func(t *testing.T) {

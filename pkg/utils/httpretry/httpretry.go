@@ -49,6 +49,9 @@ type Options struct {
 	// RetryWaitMin and RetryWaitMax bound the exponential backoff.
 	RetryWaitMin time.Duration
 	RetryWaitMax time.Duration
+	// StopRetry can return an otherwise retryable HTTP response to the
+	// caller immediately. It must leave the response body untouched.
+	StopRetry func(*http.Request, *http.Response) bool
 }
 
 // DefaultOptions returns the retryablehttp-equivalent defaults.
@@ -108,7 +111,8 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 
 		resp, err = rt.base.RoundTrip(attemptReq)
 
-		if attempt >= rt.opts.RetryMax || !retryable(resp, err) {
+		if attempt >= rt.opts.RetryMax || !retryable(resp, err) ||
+			(resp != nil && rt.opts.StopRetry != nil && rt.opts.StopRetry(req, resp)) {
 			return resp, err
 		}
 

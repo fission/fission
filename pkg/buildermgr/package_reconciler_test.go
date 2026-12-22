@@ -5,6 +5,7 @@
 package buildermgr
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -511,4 +512,57 @@ func TestReconcileContentChange(t *testing.T) {
 		assert.EqualValues(t, fv1.BuildStatusPending, got.Status.BuildStatus,
 			"a source package whose content changed must re-enter the build queue")
 	})
+}
+
+func TestPackageStatusBoundsLegacyBuildLog(t *testing.T) {
+	t.Parallel()
+	for _, status := range []fv1.BuildStatus{fv1.BuildStatusSucceeded, fv1.BuildStatusFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
+			pkg := sourcePkg("large", fv1.BuildStatusRunning)
+			fc := newFissionFake(pkg)
+			// Older builder images return the entire log. The manager may also
+			// append a final diagnostic after the builder response.
+			log := strings.Repeat("x", 2<<20) + "final diagnostic\n"
+			got, err := updatePackage(t.Context(), loggerfactory.GetLogger(), fc, pkg, status, log, nil)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, status, got.Status.BuildStatus)
+			assert.LessOrEqual(t, len(got.Status.BuildLog), 128<<10)
+			assert.True(t, strings.HasSuffix(got.Status.BuildLog, "final diagnostic\n"))
+			assert.Contains(t, got.Status.BuildLog, "Earlier output omitted")
+		})
+	}
+}
+
+func TestBuildPackageRejectsUnapprovedCommandBeforeFetch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, envCommand, packageCommand string }{
+		{"package override", "build", "/opt/other"},
+		{"extra arguments", "/opt/wrapper", "/opt/wrapper extra"},
+		{"environment arguments", "sh -c id", ""},
+		{"legacy whitespace", "/opt/wrapper\vextra", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pkg := sourcePkg("pkg", fv1.BuildStatusRunning)
+			pkg.Spec.BuildCommand = tc.packageCommand
+			env := &fv1.Environment{Name: "go", Namespace: pkg.Namespace}
+			env.Spec.Builder.Command = tc.envCommand
+			client := newFissionFake(env)
+			resp, logs, err := buildPackage(t.Context(), loggerfactory.GetLogger(), client, "builders", "", "", nil, pkg)
+			require.ErrorContains(t, err, "unsupported build command")
+			assert.Nil(t, resp)
+			assert.Contains(t, logs, "unsupported build command")
+		})
+	}
+}
+
+func TestSourceFilename(t *testing.T) {
+	t.Parallel()
+	longName := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+	name := sourceFilename(longName)
+	assert.LessOrEqual(t, len(name)+len("-abcdef"), 255)
+	assert.LessOrEqual(t, len(name)+len(".tmp"), 255)
+	assert.NotEqual(t, name, sourceFilename(longName))
 }
