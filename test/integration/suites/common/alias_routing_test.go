@@ -29,9 +29,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/router/asyncinvoke"
@@ -560,16 +563,17 @@ func TestAliasRollbackWarmth(t *testing.T) {
 
 	// --- subtest 7: internal-route repoint after rollback ---
 	t.Run("internal_route_reflects_rollback", func(t *testing.T) {
-		internalPath := "/fission-function/" + af.FnName + ":" + af.AliasName
+		internalPath := utils.UrlForFunctionRef(af.FnName, af.ns.Name, af.AliasName)
 		start := time.Now()
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			status, body, err := f.Router(t).Get(ctx, internalPath)
-			if !assert.NoError(c, err) {
-				return
-			}
-			assert.Equal(c, http.StatusOK, status)
-			assert.Contains(c, body, "rollback-marker-v1")
-		}, 10*time.Second, 50*time.Millisecond)
+		router := f.Router(t)
+		var status int
+		var body string
+		var requestErr error
+		err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(pollCtx context.Context) (bool, error) {
+			status, body, requestErr = router.Get(pollCtx, internalPath)
+			return requestErr == nil && status == http.StatusOK && strings.Contains(body, "rollback-marker-v1"), nil
+		})
+		require.NoErrorf(t, err, "rollback GET %q last status=%d body=%.200q error=%v", internalPath, status, body, requestErr)
 		t.Logf("internal :%s route reflected the rollback within %s of the check starting (the `fn rollback --wait` above already blocked for CRD-level resolution)", af.AliasName, time.Since(start))
 	})
 }
@@ -599,7 +603,7 @@ func TestAliasRollbackWarmth(t *testing.T) {
 func TestAliasStickyStability(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -646,16 +650,32 @@ func TestAliasStickyStability(t *testing.T) {
 		// 0.0018 -- a <0.2% false-negative rate, generous for CI.
 		const nKeys = 60
 		seenVersions := map[string]int{}
+		keys := map[string]string{}
 		for i := 0; i < nKeys; i++ {
 			key := fmt.Sprintf("sticky-distinct-key-%d", i)
 			status, body, err := f.Router(t).Get(ctx, af.RoutePath+"?sid="+key)
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, status)
 			seenVersions[markerFor(body)]++
+			keys[markerFor(body)] = key
 		}
 		t.Logf("%d distinct keys over a 90/10 split: %v", nKeys, seenVersions)
-		assert.Contains(t, seenVersions, "v1", "the 90%% primary must be reachable")
-		assert.Contains(t, seenVersions, "v2", "the 10%% secondary must be reachable for at least one of %d distinct keys", nKeys)
+		require.Contains(t, seenVersions, "v1", "the 90%% primary must be reachable")
+		require.Contains(t, seenVersions, "v2", "the 10%% secondary must be reachable for at least one of %d distinct keys", nKeys)
+
+		// Use two keys that select opposite versions. Both listeners must
+		// switch after changing only the live Function's sticky parameter.
+		internal := utils.UrlForFunctionRef(af.FnName, af.ns.Name, af.AliasName)
+		query := "?sid=" + keys["v1"] + "&next=" + keys["v2"]
+		matches := func(want string) func(int, string) bool {
+			return func(status int, body string) bool { return status == http.StatusOK && markerFor(body) == want }
+		}
+		f.Router(t).GetEventually(t, ctx, internal+query, matches("v1"))
+		patch := []byte(`{"spec":{"state":{"sticky":{"name":"next"}}}}`)
+		_, err := f.FissionClient().CoreV1().Functions(af.ns.Name).Patch(ctx, af.FnName, types.MergePatchType, patch, metav1.PatchOptions{})
+		require.NoError(t, err)
+		f.Router(t).GetEventually(t, ctx, af.RoutePath+query, matches("v2"))
+		f.Router(t).GetEventually(t, ctx, internal+query, matches("v2"))
 	})
 }
 
@@ -910,4 +930,60 @@ func TestAliasAsyncGCFallback(t *testing.T) {
 	fallbackAfter := scrapeCounterSum(t, ctx, f, "router", "fission_async_version_fallback_total")
 	assert.Greaterf(t, fallbackAfter, fallbackBefore,
 		"fission_async_version_fallback_total must increment when a version-pinned async delivery 404s and falls back")
+}
+
+// A version can outlive its Function while Kubernetes collects dependents.
+// Keep the version explicitly to exercise that window without racing GC.
+// The fixture deletes it during teardown.
+func TestRouteFunctionRecreation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+	f := framework.Connect(t)
+	af := newAliasFixture(t, f, "routeuid", "prod")
+	af.publishTwoVersions(t, ctx, f.Images().RequireNode(t), framework.FunctionOptions{Code: writeNodeReturning(t, "a", "old version")}, "--code", writeNodeReturning(t, "b", "old live"))
+	fc := f.FissionClient().CoreV1()
+	versions := fc.FunctionVersions(af.ns.Name)
+	functions := fc.Functions(af.ns.Name)
+	v, err := versions.Get(ctx, af.V1Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	v.OwnerReferences = nil
+	_, err = versions.Update(ctx, v, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	path := utils.UrlForFunction(af.FnName, af.ns.Name)
+	pinned := utils.UrlForFunctionRef(af.FnName, af.ns.Name, v.Name)
+	r := f.Router(t)
+	r.GetEventually(t, ctx, pinned, framework.BodyContains("old version"))
+	require.NoError(t, functions.Delete(ctx, af.FnName, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := functions.Get(ctx, af.FnName, metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	}, time.Minute, time.Second)
+	af.ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: af.FnName, Env: af.EnvName, Code: writeNodeReturning(t, "replacement", "new live")})
+	r.GetEventually(t, ctx, path, framework.BodyContains("new live"))
+	_, err = versions.Get(ctx, v.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	status, _, err := r.Get(ctx, pinned)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNotFound, status)
+
+	// A digest match from the previous Function must not resolve either.
+	aliases := fc.FunctionAliases(af.ns.Name)
+	_, err = aliases.Create(ctx, &fv1.FunctionAlias{
+		ObjectMeta: metav1.ObjectMeta{Name: af.AliasName, Namespace: af.ns.Name},
+		Spec:       fv1.FunctionAliasSpec{FunctionName: af.FnName, PackageDigest: v.Spec.PackageDigest},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		alias, err := aliases.Get(ctx, af.AliasName, metav1.GetOptions{})
+		if !assert.NoError(c, err) {
+			return
+		}
+		cond := meta.FindStatusCondition(alias.Status.Conditions, fv1.FunctionAliasConditionResolved)
+		if assert.NotNil(c, cond) {
+			assert.Equal(c, metav1.ConditionFalse, cond.Status)
+			assert.Equal(c, fv1.FunctionAliasReasonDigestUnmatched, cond.Reason)
+			assert.Empty(c, alias.Status.ResolvedVersion)
+		}
+	}, time.Minute, time.Second)
 }

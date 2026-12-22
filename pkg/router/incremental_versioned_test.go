@@ -118,3 +118,74 @@ func TestIncrementalVersionedTriggerFnGensUsesBackendKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, routetable.NoChange, res, "identical versioned re-apply must be a no-op")
 }
+
+// A work queue can combine delete and create into a single event for the
+// replacement. Both objects start at generation one.
+func TestRouteFunctionRecreation(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"resync", "event", "delete"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			old := incrFn("hello", "default", 1)
+			live := incrTrigger("live", "default", 1, "/live", "hello")
+			v := incrVersion("hello-v1", "default", "hello", old.UID, 1, 1)
+			a := incrAlias("prod", "default", "hello", v.Name, 1)
+			pin := incrVersionedTrigger("pin", "default", 1, "/pin", "hello", v.Name)
+			alias := incrAliasTrigger("alias", "default", 1, "/alias", "hello", a.Name)
+			ts, cl := newIncrementalTS(t, old, live, v, a, pin, alias)
+			_, err := ts.resync(ctx, true)
+			require.NoError(t, err)
+			pub, internal := ts.routeTable.Sizes()
+			require.Equal(t, 3, pub)
+			require.Equal(t, 3, internal)
+			require.NoError(t, cl.Delete(ctx, old))
+			if path == "delete" {
+				require.NoError(t, ts.deleteFunctionIncremental(ctx, types.NamespacedName{Namespace: old.Namespace, Name: old.Name}))
+				pub, internal = ts.routeTable.Sizes()
+				assert.Zero(t, pub)
+				assert.Zero(t, internal)
+				return
+			}
+			next := incrFn(old.Name, old.Namespace, 1)
+			next.UID = "replacement"
+			next.ResourceVersion = ""
+			require.NoError(t, cl.Create(ctx, next))
+			if path == "resync" {
+				drift, err := ts.resync(ctx, false)
+				require.NoError(t, err)
+				assert.Positive(t, drift)
+			} else {
+				_, err = ts.applyFunctionIncremental(ctx, next)
+				require.NoError(t, err)
+			}
+			pub, internal = ts.routeTable.Sizes()
+			assert.Equal(t, 1, pub, "only the live trigger can resolve")
+			assert.Equal(t, 1, internal, "both suffixes belonged to the old UID")
+			drift, err := ts.resync(ctx, false)
+			require.NoError(t, err)
+			assert.Zero(t, drift, "the event and resync must agree")
+		})
+	}
+}
+
+func TestReplaceSameGenerationHandlers(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fn := incrFn("hello", "default", 1)
+	tr := incrTrigger("t", "default", 1, "/hello", "hello")
+	ts, cl := newIncrementalTS(t, fn, tr)
+	_, err := ts.resync(ctx, true)
+	require.NoError(t, err)
+	require.NoError(t, cl.Delete(ctx, fn))
+	replacement := incrFn(fn.Name, fn.Namespace, 1)
+	replacement.UID = "replacement"
+	replacement.ResourceVersion = ""
+	require.NoError(t, cl.Create(ctx, replacement))
+	public, err := ts.applyTriggerIncremental(ctx, tr)
+	require.NoError(t, err)
+	assert.Equal(t, routetable.HandlerSwapped, public)
+	internal, err := ts.applyFunctionIncremental(ctx, replacement)
+	require.NoError(t, err)
+	assert.Equal(t, routetable.HandlerSwapped, internal)
+}

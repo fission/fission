@@ -25,8 +25,8 @@ import (
 // Many concurrent shape changes collapse into one mux rebuild via the
 // syncDebouncer behind signalMaterialize — the single-key coalescing pattern.
 //
-// Both are registered with GenerationChangedPredicate (via controller.Register),
-// so status-only writes are dropped: the router's own HTTPTrigger condition
+// Both drop status-only writes. Function updates also compare UIDs to
+// detect replacement at the same generation. The router's HTTPTrigger condition
 // writes and the executor's Function readiness writes do not trigger spurious
 // rebuilds, matching the old generation-based informer filters.
 
