@@ -63,7 +63,7 @@ tlc() {
 
 fail=0
 
-for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg routeowner.cfg aliasowner.cfg aliasrefresh.cfg funcdispatch.cfg poolreplay.cfg; do
+for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg routeowner.cfg aliasowner.cfg aliasrefresh.cfg funcdispatch.cfg poolreplay.cfg aliasdrift.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}"; then
@@ -85,6 +85,9 @@ for pair in "queue-unguarded:NoOrphanedCurrentDelivery" \
   "funcdispatch-uid:ReplacementProtected" \
   "funcdispatch-drain:DrainSafe" \
   "poolreplay-blind:ReplaySafe" \
+  "aliasdrift-name:NameMapped" \
+  "aliasdrift-target:Converged" \
+  "aliasdrift-patch:CurrentWrite" \
   "aliasrefresh-cascade:StickyCurrent" \
   "aliasrefresh-sticky:StickyCurrent" \
   "aliasrefresh-internal:SplitCurrent" \

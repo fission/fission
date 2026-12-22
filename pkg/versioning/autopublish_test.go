@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -309,4 +310,25 @@ func TestAutoPublishReconcile_NotFoundIsNotAnError(t *testing.T) {
 
 	_, err := r.Reconcile(t.Context(), reconcile.Request{Namespace: "default", Name: "missing"})
 	assert.NoError(t, err)
+}
+
+func TestVersioningReplacementTriggers(t *testing.T) {
+	t.Parallel()
+	pkg := &fv1.Package{Name: "p", UID: "old", Status: fv1.PackageStatus{BuildStatus: fv1.BuildStatusSucceeded}}
+	next := pkg.DeepCopy()
+	next.ResourceVersion = "2"
+	update := event.UpdateEvent{ObjectOld: pkg, ObjectNew: next}
+	assert.False(t, packageBuildReadyPredicate().Update(update))
+	next.UID = "new"
+	assert.True(t, packageBuildReadyPredicate().Update(update), "replacement is already ready")
+	next.Status.BuildStatus = fv1.BuildStatusPending
+	assert.False(t, packageBuildReadyPredicate().Update(update), "replacement is still building")
+
+	version := &fv1.FunctionVersion{Name: "v", UID: "old"}
+	replacement := version.DeepCopy()
+	replacement.ResourceVersion = "2"
+	update = event.UpdateEvent{ObjectOld: version, ObjectNew: replacement}
+	assert.False(t, versionCreatePredicate().Update(update))
+	replacement.UID = "new"
+	assert.True(t, versionCreatePredicate().Update(update), "replacement must trigger retention")
 }
