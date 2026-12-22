@@ -17,7 +17,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/crd"
 	ferror "github.com/fission/fission/pkg/error"
 	eclient "github.com/fission/fission/pkg/executor/client"
 	"github.com/fission/fission/pkg/throttler"
@@ -156,27 +155,16 @@ func (r *executorResolver) resolveUncached(ctx context.Context, fn *fv1.Function
 // that arrive while it is in flight read the leader's result back out of the
 // cache instead of issuing their own RPC.
 //
-// Dedup key is UID+Generation, not ResourceVersion (see #3596):
-// ResourceVersion moves on status-only writes, and this component's
-// informer cache can lag another component's view, so an RV-keyed
-// throttler key could split one function's in-flight specialization
-// across concurrent callers observing different RVs of the same spec.
-//
-// Minor pre-existing gap (unrelated to the RV->Generation swap, noted
-// here for a future revisit): the key is derived from the resolved fn
-// snapshot passed in, but fromExecutor() re-reads the live Function via
-// currentFunction() before calling GetServiceForFunction. A spec update
-// landing between the two reads means the throttler key (old Generation)
-// and the object actually specialized (new Generation) can diverge for
-// that one race window; a follower joining on the old key would get an
-// entry keyed under a Generation that doesn't match what was specialized.
-// Pre-existing shape (predates this migration). Version-pinned projections
-// (fv1.FUNCTION_VERSION label) are exempt from this race: currentFunction
-// passes them through without a re-read, so the throttler key and the
-// specialized object always agree.
+// Refresh once before choosing a leader. The RPC and the cache must use
+// the same snapshot, even if the Function changes while followers wait.
 func (r *executorResolver) coalescedResolve(ctx context.Context, fn *fv1.Function) (svcEntryRecord, error) {
+	fn = r.currentFunction(ctx, fn)
+	if fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
+		// Pool requests require per-request accounting and cannot share an RPC.
+		return svcEntryRecord{}, fmt.Errorf("function %s/%s switched to poolmgr during address resolution", fn.Namespace, fn.Name)
+	}
 	return r.throttler.RunOnce(
-		crd.CacheKeyUGFromMeta(&fn.ObjectMeta).String(),
+		keyFromMetadata(&fn.ObjectMeta).flightKey(),
 		func(firstToTheLock bool) (svcEntryRecord, error) {
 			if !firstToTheLock {
 				svcURL, err := r.fromCache(fn)
@@ -185,7 +173,7 @@ func (r *executorResolver) coalescedResolve(ctx context.Context, fn *fv1.Functio
 				}
 				return svcEntryRecord{svcURL: svcURL, cacheHit: true}, nil
 			}
-			svcURL, err := r.fromExecutor(ctx, fn)
+			svcURL, err := r.requestAddress(ctx, fn)
 			if err != nil {
 				return svcEntryRecord{}, err
 			}
@@ -198,9 +186,12 @@ func (r *executorResolver) coalescedResolve(ctx context.Context, fn *fv1.Functio
 // fromExecutor asks the executor for the function's service address
 // (specializing a pod / scaling up as needed).
 func (r *executorResolver) fromExecutor(ctx context.Context, fn *fv1.Function) (serviceUrl *url.URL, err error) {
-	logger := otelUtils.LoggerWithTraceID(ctx, r.logger)
+	return r.requestAddress(ctx, r.currentFunction(ctx, fn))
+}
 
-	fn = r.currentFunction(ctx, fn)
+// requestAddress sends exactly the snapshot selected by the caller.
+func (r *executorResolver) requestAddress(ctx context.Context, fn *fv1.Function) (serviceUrl *url.URL, err error) {
+	logger := otelUtils.LoggerWithTraceID(ctx, r.logger)
 
 	// send a request to executor to specialize a new pod
 	r.logger.V(1).Info("function timeout specified", "timeout", fn.Spec.FunctionTimeout)
