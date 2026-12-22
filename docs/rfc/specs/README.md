@@ -20,6 +20,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `poolenv.tla` | Consistent environment reads during specialization and deployment updates | Pool manager |
 | `pooldeployment.tla` | Pool Deployment updates, adoption and deletion | Pool manager |
 | `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
+| `asyncpin.tla` | Async delivery during a version route miss | Router |
 
 ## RFC-0024 async dispatcher
 
@@ -210,3 +211,16 @@ See `TestPoolSelector`, `TestLegacyPoolSelector`, and the Kubernetes test `TestE
 - `poolselector-overlap.cfg` lets a new plain pool select image pods and violates `Isolated`.
 - `poolselector-legacy.cfg` replaces a legacy selector during an update and violates `Immutable`.
 - `poolselector-hash.cfg` copies an Environment image hash into a plain pod and violates `Routing`.
+
+## Async version pins
+
+`asyncpin` models one queued call to v1 after the live function moves to v2.
+A router can miss the v1 route while v1 still exists.
+Only a marked route miss and a direct API read that confirms deletion permit a call to v2.
+A live version or a failed read keeps the pin for retry.
+The model checks one retry after recovery and assumes version names are stable.
+It excludes ambiguous network failures after execution.
+
+- `asyncpin-miss.cfg` treats a route miss as deletion and violates `Pinned`.
+- `asyncpin-error.cfg` falls back after a failed read and violates `Pinned`.
+- `asyncpin-marker.cfg` retries a function-generated 404 on v2 and violates `SingleCall`.

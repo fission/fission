@@ -64,7 +64,7 @@ tlc() {
 fail=0
 
 for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg routeowner.cfg aliasowner.cfg aliasrefresh.cfg funcdispatch.cfg poolreplay.cfg aliasdrift.cfg \
-  poolenv.cfg pooldeployment.cfg poolselector.cfg; do
+  poolenv.cfg pooldeployment.cfg poolselector.cfg asyncpin.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}"; then
@@ -96,6 +96,9 @@ for pair in "queue-unguarded:NoOrphanedCurrentDelivery" \
   "pooldeployment-error:P4PublishOnSuccess" \
   "poolenv-reload:E1OneEnvironment" \
   "poolenv-alias:E2NoTemplateWrites" \
+  "asyncpin-miss:Pinned" \
+  "asyncpin-error:Pinned" \
+  "asyncpin-marker:SingleCall" \
   "poolreplay-blind:ReplaySafe" \
   "aliasdrift-name:NameMapped" \
   "aliasdrift-target:Converged" \
