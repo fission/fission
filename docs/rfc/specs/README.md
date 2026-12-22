@@ -23,6 +23,7 @@ The specs are the design source of truth for these protocols: change the protoco
 | `asyncpin.tla` | Async delivery during a version route miss | Router |
 | `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
 | `addressowner.tla` | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
+| `streamstart.tla` | Cold start deadlines for streaming requests | Router |
 
 ## RFC-0024 async dispatcher
 
@@ -261,3 +262,15 @@ The model assumes successful RPCs and excludes cache expiry, pool admission and 
 - `addressowner-evict.cfg` lets a late invalidation erase the replacement and violates `PreserveNew`.
 - `addressowner-join.cfg` combines live and pinned lookups and violates `PinnedResult`.
 - `addressowner-stale.cfg` refreshes after selecting the cache key and violates `PublishedUnderTarget`.
+
+## Streaming cold starts
+
+`streamstart` models a three-tick cold start and a two-tick classic function timeout.
+Canceling specialization discards its progress, so a second attempt with the same deadline also fails.
+A streaming request can wait for the pod while the stream watchdog and caller still bound the wait.
+Idle expiry, maximum duration and disconnect each occur at tick one in separate scenarios.
+The model stops at address resolution and assumes the executor can finish within its own specialization limit.
+
+- `streamstart-splittimeout.cfg` applies the classic timeout to both streaming attempts and violates `StreamProgress`.
+- `streamstart-honorparent.cfg` ignores stream cancellation and violates `ParentBound`.
+- `streamstart-boundclassic.cfg` drops the classic deadline and violates `ClassicBound`.

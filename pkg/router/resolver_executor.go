@@ -193,17 +193,15 @@ func (r *executorResolver) fromExecutor(ctx context.Context, fn *fv1.Function) (
 func (r *executorResolver) requestAddress(ctx context.Context, fn *fv1.Function) (serviceUrl *url.URL, err error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, r.logger)
 
-	// send a request to executor to specialize a new pod
-	r.logger.V(1).Info("function timeout specified", "timeout", fn.Spec.FunctionTimeout)
-
-	var fContext context.Context
-	if fn.Spec.FunctionTimeout > 0 {
+	// The stream watchdog is already armed before address resolution.
+	// Preserve its idle, max-duration and caller cancellation signals.
+	// Applying the classic timeout here can cancel every cold start.
+	fContext := ctx
+	if ctx.Value(streamWatchdogKey{}) == nil && fn.Spec.FunctionTimeout > 0 {
 		timeout := time.Second * time.Duration(fn.Spec.FunctionTimeout)
-		f, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("function service entry timeout (%f)s exceeded", timeout.Seconds()))
-		fContext = f
+		var cancel context.CancelFunc
+		fContext, cancel = context.WithTimeoutCause(ctx, timeout, fmt.Errorf("function service entry timeout (%f)s exceeded", timeout.Seconds()))
 		defer cancel()
-	} else {
-		fContext = ctx
 	}
 
 	service, err := r.executor.GetServiceForFunction(fContext, fn)
