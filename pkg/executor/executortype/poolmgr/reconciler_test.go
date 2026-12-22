@@ -95,9 +95,20 @@ func TestReconcilePoolmgrFunc(t *testing.T) {
 		assert.Empty(t, m.istioCreated)
 	})
 
-	t.Run("update (old != nil) refreshes pods, leaving the stable istio service", func(t *testing.T) {
+	t.Run("same generation replay preserves adopted pods", func(t *testing.T) {
+		t.Parallel()
 		m := &fakeFuncMgr{}
-		require.NoError(t, reconcilePoolmgrFunc(t.Context(), m, true, fn, fn))
+		old := fn.DeepCopy()
+		old.ResourceVersion = "8"
+		require.NoError(t, reconcilePoolmgrFunc(t.Context(), m, false, old, fn))
+		assert.Empty(t, m.refreshed)
+	})
+
+	t.Run("generation change refreshes pods, leaving the stable istio service", func(t *testing.T) {
+		m := &fakeFuncMgr{}
+		old := fn.DeepCopy()
+		old.Generation--
+		require.NoError(t, reconcilePoolmgrFunc(t.Context(), m, true, old, fn))
 		assert.Equal(t, []string{"fn"}, m.refreshed, "package/config change must re-specialize pods")
 		assert.Empty(t, m.istioCreated, "istio service is stable across spec updates")
 	})

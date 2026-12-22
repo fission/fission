@@ -6,6 +6,8 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'pkg/executor/funcreconciler/**'
+      - 'pkg/executor/executortype/poolmgr/reconciler*.go'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
       - 'hack/run-tlc.sh'
@@ -15,6 +17,8 @@ on:
       - main
     paths:
       - 'docs/rfc/specs/**'
+      - 'pkg/executor/funcreconciler/**'
+      - 'pkg/executor/executortype/poolmgr/reconciler*.go'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
       - 'hack/run-tlc.sh'

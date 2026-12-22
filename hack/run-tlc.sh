@@ -63,7 +63,7 @@ tlc() {
 
 fail=0
 
-for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg routeowner.cfg aliasowner.cfg aliasrefresh.cfg; do
+for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg routeowner.cfg aliasowner.cfg aliasrefresh.cfg funcdispatch.cfg poolreplay.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}"; then
@@ -79,6 +79,12 @@ for pair in "queue-unguarded:NoOrphanedCurrentDelivery" \
   "eventlogsub-blindwrite:CursorMonotonic" \
   "quota-nonatomic:QuotaNeverExceeded" \
   "aliasgc-norecheck:NoDanglingAlias" \
+  "funcdispatch-miss:LivePreserved" \
+  "funcdispatch-retry:RetryPossible" \
+  "funcdispatch-switch:ReleasedClean" \
+  "funcdispatch-uid:ReplacementProtected" \
+  "funcdispatch-drain:DrainSafe" \
+  "poolreplay-blind:ReplaySafe" \
   "aliasrefresh-cascade:StickyCurrent" \
   "aliasrefresh-sticky:StickyCurrent" \
   "aliasrefresh-internal:SplitCurrent" \
