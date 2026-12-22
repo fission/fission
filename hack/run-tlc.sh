@@ -64,7 +64,7 @@ tlc() {
 fail=0
 
 for cfg in queue.cfg workflowfold.cfg workflowbranch.cfg eventlogsub.cfg quota.cfg aliasgc.cfg routeowner.cfg aliasowner.cfg aliasrefresh.cfg funcdispatch.cfg poolreplay.cfg aliasdrift.cfg \
-  poolenv.cfg pooldeployment.cfg poolselector.cfg asyncpin.cfg; do
+  poolenv.cfg pooldeployment.cfg poolselector.cfg asyncpin.cfg imageadoption.cfg; do
   spec="$(basename "${cfg}" .cfg).tla"
   echo "=== TLC (must pass): ${cfg} ==="
   if tlc "${cfg}" "${spec}"; then
@@ -99,6 +99,11 @@ for pair in "queue-unguarded:NoOrphanedCurrentDelivery" \
   "asyncpin-miss:Pinned" \
   "asyncpin-error:Pinned" \
   "asyncpin-marker:SingleCall" \
+  "imageadoption-orphan:ReclaimIdle" \
+  "imageadoption-lost:ReclaimIdle" \
+  "imageadoption-attached:KeepAttached" \
+  "imageadoption-blind:KeepForeign" \
+  "imageadoption-drop:ReclaimIdle" \
   "poolreplay-blind:ReplaySafe" \
   "aliasdrift-name:NameMapped" \
   "aliasdrift-target:Converged" \
