@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -828,4 +829,23 @@ func TestNewDeployWaitTimeoutClassification(t *testing.T) {
 				"a create-path timeout must still trigger cleanup")
 		})
 	})
+}
+
+func TestNewDeployResourceIsolation(t *testing.T) {
+	t.Parallel()
+	mgr := newTestNewDeploy(t)
+	env := newTestNewDeployEnv()
+	env.Spec.Resources.Requests = apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("100m")}
+	env.Spec.Resources.Limits = apiv1.ResourceList{apiv1.ResourceMemory: resource.MustParse("128Mi")}
+	before := env.DeepCopy()
+	first := newTestNewDeployFunction()
+	first.Spec.Resources.Requests = apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("500m")}
+	first.Spec.Resources.Limits = apiv1.ResourceList{apiv1.ResourceMemory: resource.MustParse("512Mi")}
+	got := mgr.getResources(env, first)
+	assert.Equal(t, first.Spec.Resources, got)
+	assert.Equal(t, before.Spec.Resources, env.Spec.Resources)
+	second := newTestNewDeployFunction()
+	assert.Equal(t, before.Spec.Resources, mgr.getResources(env, second))
+	delete(got.Requests, apiv1.ResourceCPU)
+	assert.Equal(t, before.Spec.Resources, env.Spec.Resources)
 }
