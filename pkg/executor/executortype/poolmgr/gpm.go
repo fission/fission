@@ -323,7 +323,7 @@ func (gpm *GenericPoolManager) GetFuncSvc(ctx context.Context, fn *fv1.Function)
 	// from GenericPool -> get one function container
 	// (this also adds to the cache)
 	logger.V(1).Info("getting function service from pool", "function", fn.Name)
-	fnSvc, fErr = pool.getFuncSvc(ctx, fn)
+	fnSvc, fErr = pool.snapshot().getFuncSvc(ctx, fn)
 	if fErr == nil {
 		// Ensure the function's headless Service (RFC-0002) strictly off the
 		// cold-start path: the pod address has already been produced; the
@@ -538,7 +538,7 @@ func (gpm *GenericPoolManager) refreshFuncPodsFiltered(ctx context.Context, logg
 		gp.fsCache.DeleteEntry(funcSvc)
 	}
 
-	funcLabels := gp.labelsForFunction(&f.ObjectMeta)
+	funcLabels := gp.snapshot().labelsForFunction(&f.ObjectMeta)
 
 	podList, err := gpm.kubernetesClient.CoreV1().Pods(f.Spec.Environment.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: labels.Set(funcLabels).AsSelector().String(),

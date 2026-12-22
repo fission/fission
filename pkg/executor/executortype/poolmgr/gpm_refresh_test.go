@@ -37,7 +37,7 @@ type refreshTestFixture struct {
 // shape choosePod's relabel stamps via specializedPodLabels; empty simulates a
 // pre-RFC-0002 legacy pod).
 func refreshTestPod(gp *GenericPool, fn *fv1.Function, name, generation string) *apiv1.Pod {
-	labels := gp.labelsForFunction(&fn.ObjectMeta)
+	labels := gp.snapshot().labelsForFunction(&fn.ObjectMeta)
 	if generation != "" {
 		labels[fv1.FUNCTION_GENERATION] = generation
 	}

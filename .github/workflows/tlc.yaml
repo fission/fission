@@ -7,8 +7,10 @@ on:
     paths:
       - 'docs/rfc/specs/**'
       - 'pkg/executor/funcreconciler/**'
-      - 'pkg/executor/executortype/poolmgr/reconciler*.go'
+      - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/versioning/aliascontroller*.go'
+      - 'pkg/router/async.go'
+      - 'pkg/router/asyncinvoke/deliverer*.go'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
       - 'hack/run-tlc.sh'
@@ -19,8 +21,10 @@ on:
     paths:
       - 'docs/rfc/specs/**'
       - 'pkg/executor/funcreconciler/**'
-      - 'pkg/executor/executortype/poolmgr/reconciler*.go'
+      - 'pkg/executor/executortype/poolmgr/**'
       - 'pkg/versioning/aliascontroller*.go'
+      - 'pkg/router/async.go'
+      - 'pkg/router/asyncinvoke/deliverer*.go'
       - 'pkg/statestore/**'
       - 'pkg/workflow/**'
       - 'hack/run-tlc.sh'

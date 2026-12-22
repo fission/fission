@@ -25,10 +25,10 @@ import (
 // refuse connections right after the pod turns Ready). Path B pods only exist
 // for v2+ environments (the eligibility check falls v1 back to the fetcher
 // path), so the v1 text endpoint is not handled here.
-func (gp *GenericPool) loadOnlySpecialize(ctx context.Context, podIP string, fn *fv1.Function) error {
+func (gp poolSnapshot) loadOnlySpecialize(ctx context.Context, podIP string, fn *fv1.Function) error {
 	logger := otelUtils.LoggerWithTraceID(ctx, gp.logger)
 
-	specializeReq := gp.fetcherConfig.NewSpecializeRequest(fn, gp.env)
+	specializeReq := gp.fetcherConfig.NewSpecializeRequest(fn, gp.environment)
 	// This POST goes straight to the env runtime container (a per-language
 	// server, possibly an old env image, non-Go) rather than through the
 	// fetcher — same non-Go-reader contract as run.go's local /v2/specialize
