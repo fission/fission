@@ -128,7 +128,7 @@ func TestArchiveAuthzHandlers(t *testing.T) {
 	seed := func(ns, content string) string {
 		name, err := storage.getUploadFileName(ns)
 		require.NoError(t, err)
-		id, err := sc.backend.put(name, strings.NewReader(content), int64(len(content)))
+		id, err := sc.backend.put(t.Context(), name, strings.NewReader(content), int64(len(content)))
 		require.NoError(t, err)
 		return id
 	}
@@ -189,7 +189,7 @@ func TestArchiveAuthzHandlers(t *testing.T) {
 	// Guard the local nested-dir put: a scoped id round-trips on disk.
 	t.Run("scoped archive is retrievable by exact id", func(t *testing.T) {
 		require.Equal(t, "team-a", archiveNamespace(idA))
-		_, statErr := sc.backend.size(idA)
+		_, statErr := sc.backend.size(t.Context(), idA)
 		require.NoError(t, statErr)
 		require.True(t, strings.Contains(filepath.ToSlash(idA), "/"+archiveTenantMarker+"/team-a/"))
 	})

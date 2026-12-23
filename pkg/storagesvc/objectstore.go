@@ -30,17 +30,17 @@ type objectInfo struct {
 type objectStore interface {
 	// put stores the object under name (relative to the backend's container)
 	// and returns its opaque id.
-	put(name string, r io.Reader, size int64) (id string, err error)
+	put(ctx context.Context, name string, r io.Reader, size int64) (id string, err error)
 	// open returns a reader for the object with the given id. It returns
 	// ErrNotFound if the object does not exist.
-	open(id string) (io.ReadCloser, error)
+	open(ctx context.Context, id string) (io.ReadCloser, error)
 	// size returns the byte size of the object with the given id. It returns
 	// ErrNotFound if the object does not exist.
-	size(id string) (int64, error)
+	size(ctx context.Context, id string) (int64, error)
 	// remove deletes the object with the given id.
 	remove(ctx context.Context, id string) error
 	// list returns metadata for every object under prefix.
 	list(ctx context.Context, prefix string) ([]objectInfo, error)
 	// exists reports whether an object with the given id is present.
-	exists(id string) (bool, error)
+	exists(ctx context.Context, id string) (bool, error)
 }
