@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/fission/fission/pkg/storagesvc/internal/transfer"
 	"github.com/fission/fission/pkg/utils/uuid"
 )
 
@@ -73,7 +74,10 @@ func (s *localObjectStore) relName(id string) (string, error) {
 	return name, nil
 }
 
-func (s *localObjectStore) put(name string, r io.Reader, size int64) (string, error) {
+func (s *localObjectStore) put(ctx context.Context, name string, r io.Reader, size int64) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	root, err := os.OpenRoot(s.containerPath)
 	if err != nil {
 		return "", err
@@ -107,9 +111,9 @@ func (s *localObjectStore) put(name string, r io.Reader, size int64) (string, er
 			_ = root.Remove(tmp)
 		}
 	}()
-	n, copyErr := io.Copy(f, r)
+	n, copyErr := transfer.Copy(ctx, f, r)
 	closeErr := f.Close()
-	if err := errors.Join(copyErr, closeErr); err != nil {
+	if err := errors.Join(copyErr, closeErr, ctx.Err()); err != nil {
 		return "", err
 	}
 	if n != size {
@@ -123,7 +127,10 @@ func (s *localObjectStore) put(name string, r io.Reader, size int64) (string, er
 	return filepath.Join(s.containerPath, rel), nil
 }
 
-func (s *localObjectStore) open(id string) (io.ReadCloser, error) {
+func (s *localObjectStore) open(ctx context.Context, id string) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	name, err := s.relName(id)
 	if err != nil {
 		return nil, err
@@ -144,7 +151,10 @@ func (s *localObjectStore) open(id string) (io.ReadCloser, error) {
 	return f, nil
 }
 
-func (s *localObjectStore) size(id string) (int64, error) {
+func (s *localObjectStore) size(ctx context.Context, id string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	name, err := s.relName(id)
 	if err != nil {
 		return 0, err
@@ -232,7 +242,10 @@ func (s *localObjectStore) list(ctx context.Context, prefix string) ([]objectInf
 	return infos, nil
 }
 
-func (s *localObjectStore) exists(id string) (bool, error) {
+func (s *localObjectStore) exists(ctx context.Context, id string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	name, err := s.relName(id)
 	if err != nil {
 		// An id that escapes the container (or is otherwise unresolvable) is
