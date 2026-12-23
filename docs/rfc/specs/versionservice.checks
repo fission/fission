@@ -1,0 +1,5 @@
+versionservice-skip:NoLeak
+versionservice-late:NoLeak
+versionservice-reuse:KeepReplacement
+versionservice-scope:KeepOther
+versionservice-debounce:AllowRepublish

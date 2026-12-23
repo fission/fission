@@ -6,6 +6,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +16,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -146,7 +149,7 @@ func TestScaleDeployment(t *testing.T) {
 	const ns, name = "default", "dep1"
 	replicas := int32(1)
 	dep := &appsv1.Deployment{
-		Namespace: ns, Name: name,
+		Namespace: ns, Name: name, UID: "original", ResourceVersion: "17",
 		Spec: appsv1.DeploymentSpec{Replicas: &replicas},
 	}
 	client := fake.NewClientset(dep)
@@ -170,6 +173,8 @@ func TestScaleDeployment(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, captured)
 	assert.Equal(t, int32(3), captured.Spec.Replicas)
+	assert.Equal(t, dep.ResourceVersion, captured.ResourceVersion)
+	assert.Equal(t, dep.UID, captured.UID)
 }
 
 func TestWaitForDeployment(t *testing.T) {
@@ -295,4 +300,192 @@ func TestNextWaitPollDelay(t *testing.T) {
 		require.Less(t, elapsed, 6*time.Second)
 	}
 	assert.LessOrEqual(t, polls, 10)
+}
+
+func TestRefreshDeploymentConflict(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"status", "replacement", "spec", "ownership", "missing runtime"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			fn := &fv1.Function{Name: "fn", Namespace: "tenant", UID: "function"}
+			fn.Spec.ConfigMaps = []fv1.ConfigMapReference{configMapRef(fn.Namespace, "options")}
+			identity := map[string]string{fv1.FUNCTION_UID: string(fn.UID)}
+			dep := &appsv1.Deployment{Name: "fn", Namespace: "tenant", Labels: identity, UID: "original", ResourceVersion: "7", Generation: 1}
+			dep.Spec.Template.Spec.Containers = []apiv1.Container{{Name: "worker", Image: "selected"}}
+			kube := fake.NewSimpleClientset(dep, configMap(fn.Namespace, "options", "13"))
+			attempts := 0
+			kube.PrependReactor("patch", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				attempts++
+				patch, ok := a.(k8stesting.PatchAction)
+				require.True(t, ok)
+				if attempts == 1 {
+					assert.Contains(t, string(patch.GetPatch()), `"resourceVersion":"7"`)
+					assert.Contains(t, string(patch.GetPatch()), `"uid":"original"`)
+					return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), dep.Name, errors.New("concurrent update"))
+				}
+				assert.Contains(t, string(patch.GetPatch()), `"resourceVersion":"8"`)
+				return true, dep.DeepCopy(), nil
+			})
+			kube.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+				next := dep.DeepCopy()
+				next.ResourceVersion = "8"
+				switch change {
+				case "replacement":
+					next.UID = "replacement"
+				case "spec":
+					next.Generation++
+				case "ownership":
+					next.Labels[fv1.FUNCTION_UID] = "other"
+				}
+				return true, next, nil
+			})
+			main := "worker"
+			if change == "missing runtime" {
+				main = "absent"
+			}
+			err := RefreshDeploymentConfig(ctx, kube, fn.Namespace, fn, identity, main)
+			if change == "missing runtime" {
+				require.ErrorContains(t, err, "runtime container")
+				assert.Zero(t, attempts)
+				return
+			}
+			require.NoError(t, err)
+			if change == "status" {
+				assert.Equal(t, 2, attempts)
+			} else {
+				assert.Equal(t, 1, attempts)
+			}
+		})
+	}
+}
+
+func TestRefreshRevisionCollision(t *testing.T) {
+	t.Parallel()
+	const ns = "tenant"
+	for _, tc := range []struct {
+		name          string
+		before, after []runtime.Object
+	}{
+		{"opaque", []runtime.Object{secret(ns, "s", "rv-a")}, []runtime.Object{secret(ns, "s", "rv-b")}},
+		{"equal numeric sum", []runtime.Object{secret(ns, "s", "10"), configMap(ns, "c", "20")}, []runtime.Object{secret(ns, "s", "30")}},
+		{"outside int64", []runtime.Object{secret(ns, "s", "9223372036854775808")}, []runtime.Object{secret(ns, "s", "9223372036854775809")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := &fv1.Function{Name: "fn", Namespace: ns, UID: "owner"}
+			fn.Spec.EnvFrom = []apiv1.EnvFromSource{
+				{SecretRef: &apiv1.SecretEnvSource{Name: "s"}},
+				{ConfigMapRef: &apiv1.ConfigMapEnvSource{Name: "c", Optional: new(true)}},
+			}
+			identity := map[string]string{fv1.FUNCTION_UID: string(fn.UID)}
+			dep := &appsv1.Deployment{Name: "fn", Namespace: ns, UID: "worker", Labels: identity, ResourceVersion: "1"}
+			dep.Spec.Template.Annotations = map[string]string{"keep": "yes"}
+			dep.Spec.Template.Spec.Containers = []apiv1.Container{{Name: "worker"}}
+			refresh := func(objects []runtime.Object) *apiv1.PodTemplateSpec {
+				kube := fake.NewSimpleClientset(append([]runtime.Object{dep}, objects...)...)
+				require.NoError(t, RefreshDeploymentConfig(t.Context(), kube, ns, fn, identity, "worker"))
+				var err error
+				dep, err = kube.AppsV1().Deployments(ns).Get(t.Context(), "fn", metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, "yes", dep.Spec.Template.Annotations["keep"])
+				return &dep.Spec.Template
+			}
+			first := refresh(tc.before)
+			second := refresh(tc.after)
+			assert.Equal(t, first.Spec.Containers[0].Env, second.Spec.Containers[0].Env)
+			assert.NotEqual(t, first.Annotations, second.Annotations)
+			assert.Equal(t, second, refresh(tc.after))
+		})
+	}
+}
+
+func TestDeploymentWaitIdentity(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"replacement", "terminating", "gone"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			observed := &appsv1.Deployment{Namespace: "team", Name: "worker", UID: "original"}
+			current := observed.DeepCopy()
+			current.Status.AvailableReplicas = 1
+			switch change {
+			case "replacement":
+				current.UID = "replacement"
+			case "terminating":
+				now := metav1.Now()
+				current.DeletionTimestamp = &now
+				assert.False(t, DeploymentAvailable(current, 1))
+			case "gone":
+				current.Name = "unrelated"
+			}
+			got, err := WaitForDeployment(t.Context(), fake.NewClientset(current), loggerfactory.GetLogger(), observed, 1, 1)
+			assert.Nil(t, got)
+			assert.True(t, apierrors.IsConflict(err), "must prevent cleanup by name: %v", err)
+		})
+	}
+}
+
+func TestEnsureDeploymentMinScale(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		change       string
+		wantVersions []string
+		conflict     bool
+	}{
+		{"status", []string{"17", "18"}, false},
+		{"scaled higher", []string{"17"}, false},
+		{"replacement", []string{"17"}, true},
+		{"deleted", []string{"17"}, true},
+		{"terminating", []string{"17"}, true},
+		{"already large", nil, false},
+		{"default replicas", nil, false},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			t.Parallel()
+			observed := &appsv1.Deployment{Namespace: "team", Name: "worker", UID: "original", ResourceVersion: "17"}
+			observed.Spec.Replicas = new(int32(0))
+			live := observed.DeepCopy()
+			live.ResourceVersion = "18"
+			switch tc.change {
+			case "scaled higher":
+				live.Spec.Replicas = new(int32(7))
+			case "replacement":
+				live.UID = "new"
+			case "deleted":
+				live.Name = "other"
+			case "terminating":
+				now := metav1.Now()
+				live.DeletionTimestamp = &now
+			case "already large":
+				observed.Spec.Replicas = new(int32(7))
+			case "default replicas":
+				observed.Spec.Replicas = nil
+			}
+			client := fake.NewClientset(live)
+			var versions []string
+			client.PrependReactor("update", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				require.Equal(t, "scale", a.GetSubresource())
+				update, ok := a.(k8stesting.UpdateAction)
+				require.True(t, ok)
+				scale, ok := update.GetObject().(*autoscalingv1.Scale)
+				require.True(t, ok)
+				assert.Equal(t, observed.UID, scale.UID)
+				assert.Equal(t, int32(1), scale.Spec.Replicas)
+				versions = append(versions, scale.ResourceVersion)
+				if scale.ResourceVersion != live.ResourceVersion {
+					return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), observed.Name, errors.New("concurrent update"))
+				}
+				return true, scale, nil
+			})
+			synctest.Test(t, func(t *testing.T) {
+				err := EnsureDeploymentMinScale(t.Context(), client, loggerfactory.GetLogger(), observed, 1)
+				if tc.conflict {
+					require.True(t, apierrors.IsConflict(err), "got %v", err)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+			assert.Equal(t, tc.wantVersions, versions)
+		})
+	}
 }

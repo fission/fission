@@ -6,6 +6,8 @@ package util
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strconv"
@@ -16,16 +18,145 @@ import (
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
 
-// ScaleDeployment scales the named deployment to replicas via the scale
-// subresource. Shared by the newdeploy and container managers, which both
-// scale a per-function deployment up to MinScale on (re)specialization.
+// CreateOrGetDeployment waits for a new Deployment or reconciles the current one.
+// A successful Create returns its UID even when the subsequent wait fails.
+func CreateOrGetDeployment(ctx context.Context, kube kubernetes.Interface, logger logr.Logger, instanceID, namespace string, desired *appsv1.Deployment, timeout int) (*appsv1.Deployment, types.UID, error) {
+	deployments := kube.AppsV1().Deployments(namespace)
+	minScale := desiredReplicas(desired)
+	current, err := deployments.Get(ctx, desired.Name, metav1.GetOptions{})
+	var raceErr error
+	if k8serrors.IsNotFound(err) {
+		current, err = deployments.Create(ctx, desired, metav1.CreateOptions{})
+		if err == nil {
+			otelUtils.SpanTrackEvent(ctx, "deploymentCreated", otelUtils.GetAttributesForDeployment(current)...)
+			latest, waitErr := WaitForDeployment(ctx, kube, logger, current, minScale, timeout)
+			return latest, current.UID, waitErr
+		}
+		if k8serrors.IsAlreadyExists(err) {
+			raceErr = err
+			current, err = deployments.Get(ctx, desired.Name, metav1.GetOptions{})
+		}
+	}
+	if err == nil {
+		current, err = reconcileDeployment(ctx, kube, logger, instanceID, current, desired, minScale, timeout)
+	}
+	if err != nil {
+		// Preserve AlreadyExists so a failed read or update cannot trigger deletion by name.
+		if raceErr != nil {
+			return nil, "", fmt.Errorf("%w: reconciling deployment: %w", raceErr, err)
+		}
+		return nil, "", err
+	}
+	return current, "", nil
+}
+
+func reconcileDeployment(ctx context.Context, kube kubernetes.Interface, logger logr.Logger, instanceID string, current, desired *appsv1.Deployment, minScale int32, timeout int) (*appsv1.Deployment, error) {
+	if current.DeletionTimestamp != nil {
+		return nil, DeploymentConflict(current)
+	}
+	if current.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != instanceID {
+		// Adopt without waiting for the rollout during executor bootstrap.
+		current.Annotations = desired.Annotations
+		current.Labels = desired.Labels
+		current.OwnerReferences = desired.OwnerReferences
+		AdoptConfigRevision(current, desired)
+		spec := &current.Spec.Template.Spec
+		spec.Containers = desired.Spec.Template.Spec.Containers
+		spec.ServiceAccountName = desired.Spec.Template.Spec.ServiceAccountName
+		spec.TerminationGracePeriodSeconds = desired.Spec.Template.Spec.TerminationGracePeriodSeconds
+		updated, err := kube.AppsV1().Deployments(current.Namespace).Update(ctx, current, metav1.UpdateOptions{})
+		if k8serrors.IsNotFound(err) {
+			return nil, DeploymentConflict(current)
+		}
+		return updated, err
+	}
+	if err := EnsureDeploymentMinScale(ctx, kube, logger, current, minScale); err != nil {
+		return nil, err
+	}
+	// Status may still count a pod that the idle reaper is removing.
+	if DeploymentAvailable(current, minScale) {
+		return current, nil
+	}
+	latest, err := WaitForDeployment(ctx, kube, logger, current, minScale, timeout)
+	if errors.Is(err, ErrDeploymentNotAvailable) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("%w: %w", ErrDeploymentWaitTimeout, err)
+	}
+	return latest, err
+}
+
+// ScaleDeployment requests an exact count for the named deployment. A concurrent
+// change is returned to the caller as a conflict.
 func ScaleDeployment(ctx context.Context, kubeClient kubernetes.Interface, logger logr.Logger, ns, name string, replicas int32) error {
+	dep, err := kubeClient.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if dep.DeletionTimestamp != nil {
+		return DeploymentConflict(dep)
+	}
+	return updateScale(ctx, kubeClient, logger, dep, replicas)
+}
+
+// EnsureDeploymentMinScale raises a deployment to the specialization minimum.
+// Retry only a rejected write. The HPA may have already scaled above the
+// minimum by the time we read again.
+func EnsureDeploymentMinScale(ctx context.Context, kubeClient kubernetes.Interface, logger logr.Logger, observed *appsv1.Deployment, minimum int32) error {
+	retryWrite := false
+	return retry.OnError(retry.DefaultRetry, func(error) bool { return retryWrite }, func() error {
+		current := observed
+		if retryWrite {
+			retryWrite = false
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			fresh, err := readDeployment(ctx, kubeClient, observed)
+			if err != nil {
+				return err
+			}
+			current = fresh
+		}
+		if current.DeletionTimestamp != nil {
+			return DeploymentConflict(current)
+		}
+		if desiredReplicas(current) >= minimum {
+			return nil
+		}
+		err := updateScale(ctx, kubeClient, logger, current, minimum)
+		retryWrite = k8serrors.IsConflict(err)
+		return err
+	})
+}
+
+// DeploymentConflict prevents both executors from cleaning up a replacement by name.
+func DeploymentConflict(dep *appsv1.Deployment) error {
+	return k8serrors.NewConflict(appsv1.Resource("deployments"), dep.Name, errors.New("deployment disappeared, changed identity or is terminating"))
+}
+
+func readDeployment(ctx context.Context, kube kubernetes.Interface, observed *appsv1.Deployment) (*appsv1.Deployment, error) {
+	dep, err := kube.AppsV1().Deployments(observed.Namespace).Get(ctx, observed.Name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil, DeploymentConflict(observed)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if dep.UID != observed.UID || dep.DeletionTimestamp != nil {
+		return nil, DeploymentConflict(observed)
+	}
+	return dep, nil
+}
+
+func updateScale(ctx context.Context, kubeClient kubernetes.Interface, logger logr.Logger, dep *appsv1.Deployment, replicas int32) error {
+	ns, name := dep.Namespace, dep.Name
 	otelUtils.SpanTrackEvent(ctx, "scaleDeployment", otelUtils.MapToAttributes(map[string]string{
 		"deployment-name":      name,
 		"deployment-namespace": ns,
@@ -38,13 +169,18 @@ func ScaleDeployment(ctx context.Context, kubeClient kubernetes.Interface, logge
 		"replicas", replicas)
 	_, err := kubeClient.AppsV1().Deployments(ns).UpdateScale(ctx, name, &autoscalingv1.Scale{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
+			Name:            name,
+			Namespace:       ns,
+			UID:             dep.UID,
+			ResourceVersion: dep.ResourceVersion,
 		},
 		Spec: autoscalingv1.ScaleSpec{
 			Replicas: replicas,
 		},
 	}, metav1.UpdateOptions{})
+	if k8serrors.IsNotFound(err) {
+		return DeploymentConflict(dep)
+	}
 	return err
 }
 
@@ -79,6 +215,13 @@ var ErrDeploymentNotAvailable = errors.New("deployment did not become available"
 // tears down the half-created objects.
 var ErrDeploymentWaitTimeout = errors.New("wait on an existing deployment timed out")
 
+func desiredReplicas(dep *appsv1.Deployment) int32 {
+	if dep.Spec.Replicas == nil {
+		return 1
+	}
+	return *dep.Spec.Replicas
+}
+
 // DeploymentAvailable reports whether depl has at least replicas available,
 // as observed by the deployment controller for the spec currently stored.
 //
@@ -96,11 +239,7 @@ var ErrDeploymentWaitTimeout = errors.New("wait on an existing deployment timed 
 // the pod that is going away, which would keep a cached function service
 // looking valid.
 func DeploymentAvailable(depl *appsv1.Deployment, replicas int32) bool {
-	specReplicas := int32(1)
-	if depl.Spec.Replicas != nil {
-		specReplicas = *depl.Spec.Replicas
-	}
-	return specReplicas >= replicas &&
+	return depl.DeletionTimestamp == nil && desiredReplicas(depl) >= replicas &&
 		depl.Status.ObservedGeneration >= depl.Generation &&
 		depl.Status.AvailableReplicas >= replicas
 }
@@ -131,7 +270,7 @@ func WaitForDeployment(ctx context.Context, kubeClient kubernetes.Interface, log
 	defer timer.Stop()
 
 	for {
-		latestDepl, err = kubeClient.AppsV1().Deployments(depl.ObjectMeta.Namespace).Get(ctx, depl.Name, metav1.GetOptions{})
+		latestDepl, err = readDeployment(ctx, kubeClient, depl)
 		if err != nil {
 			return nil, err
 		}
@@ -164,33 +303,110 @@ func WaitForDeployment(ctx context.Context, kubeClient kubernetes.Interface, log
 	return nil, timeoutError
 }
 
-// ReferencedResourcesRVSum returns the sum of the resource versions of the
-// secrets and configmaps the function references. Shared by the newdeploy and
-// container managers.
-//
-// We used to update a timestamp in the deployment environment field in order to
-// trigger a rolling update when the function's referenced resources changed.
-// But a timestamp also changes when the executor merely adopts an orphaned
-// deployment, triggering an unwanted rolling update. The sum of the referenced
-// resources' resource versions reflects content changes without depending on
-// time, so adoption alone does not perturb it.
-//
-// Each reference is fetched by name (rather than listing every secret/configmap
-// in the namespace) to minimise API traffic. Behaviour is preserved: only
-// references resolvable within the deployment namespace contribute, and a
-// missing referenced object contributes nothing rather than erroring.
-//
-// The sum is returned as int64: resource versions are int64 etcd revisions and
-// can exceed 2^31-1 on long-running clusters, so narrowing to int would risk
-// truncation (and collisions that mask a genuine change).
-// The signature takes the whole FunctionSpec because the reference surface is
-// wider than Spec.Secrets/ConfigMaps: objects referenced only via
-// Env[].valueFrom / EnvFrom (RFC-0030) must contribute too — Kubernetes never
-// refreshes env in a running container, so a rotation the sum misses would
-// propagate to nothing (silently stale credentials).
-func ReferencedResourcesRVSum(ctx context.Context, client kubernetes.Interface, namespace string, spec fv1.FunctionSpec) (int64, error) {
-	var rvCount int64
+// RefreshDeploymentConfig uses the same reference namespace and main
+// container as deployment creation. Never synthesize a missing container
+// or overwrite its image during a configuration-only rollout.
+func RefreshDeploymentConfig(ctx context.Context, kube kubernetes.Interface, workloadNS string, fn *fv1.Function, identity labels.Set, main string) error {
+	if fn.UID == "" || identity[fv1.FUNCTION_UID] != string(fn.UID) {
+		return fmt.Errorf("missing function identity for %s/%s", fn.Namespace, fn.Name)
+	}
+	deployments := kube.AppsV1().Deployments(workloadNS)
+	selector := identity.AsSelector()
+	list, err := deployments.List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for i := range list.Items {
+		observed := &list.Items[i]
+		current := observed
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			// Status writes also advance resourceVersion. Retry those against a
+			// fresh read, but never carry a decision across a spec or owner change.
+			if current == nil {
+				fresh, err := deployments.Get(ctx, observed.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				if fresh.UID != observed.UID || fresh.Generation != observed.Generation || !selector.Matches(labels.Set(fresh.Labels)) {
+					return nil
+				}
+				current = fresh
+			}
+			if current.DeletionTimestamp != nil {
+				return nil
+			}
+			if !DoesContainerExistInPodSpec(main, &current.Spec.Template.Spec) {
+				return fmt.Errorf("runtime container %q missing from deployment %s/%s", main, workloadNS, current.Name)
+			}
+			count, digest, err := DeploymentConfigRevision(ctx, kube, fn.Namespace, fn.Spec)
+			if err != nil {
+				return err
+			}
+			patch := fmt.Sprintf(`{"metadata":{"uid":%q,"resourceVersion":%q},"spec":{"template":{"metadata":{"annotations":{"%s":%q}},"spec":{"containers":[{"name":%q,"env":[{"name":%q,"value":"%d"}]}]}}}}`, current.UID, current.ResourceVersion, ConfigRevisionAnnotation, digest, main, fv1.ResourceVersionCount, count)
+			_, err = deployments.Patch(ctx, current.Name, types.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
+			current = nil
+			return err
+		})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
 
+// ConfigRevisionAnnotation identifies the configuration used by the pod.
+const ConfigRevisionAnnotation = "fission.io/config-revision"
+
+// AdoptConfigRevision copies only the platform marker. Other pod annotations
+// may have been added by admission or by the deployment operator.
+func AdoptConfigRevision(existing, desired *appsv1.Deployment) {
+	revision := desired.Spec.Template.Annotations[ConfigRevisionAnnotation]
+	if revision == "" {
+		delete(existing.Spec.Template.Annotations, ConfigRevisionAnnotation)
+		return
+	}
+	metav1.SetMetaDataAnnotation(&existing.Spec.Template.ObjectMeta, ConfigRevisionAnnotation, revision)
+}
+
+// ConfigRevisions maps kind/name to UID and opaque resource version.
+// Missing references have an empty pair. No Secret values are included.
+type ConfigRevisions map[string][2]string
+
+// Digest returns a stable rollout marker independent of enumeration order.
+func (revisions ConfigRevisions) Digest() (string, error) {
+	if len(revisions) == 0 {
+		return "", nil
+	}
+	// JSON sorts the map keys. Keep resource versions opaque.
+	data, err := json.Marshal(revisions, json.Deterministic(true))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+// DeploymentConfigRevision computes both markers from the same API reads.
+// Keep RESOURCE_VERSION_COUNT for existing runtimes. Distinct sets can have
+// equal sums, so the pod template also needs the full revision digest.
+func DeploymentConfigRevision(ctx context.Context, client kubernetes.Interface, namespace string, spec fv1.FunctionSpec) (int64, string, error) {
+	count, revisions, err := referencedResources(ctx, client, namespace, spec)
+	if err != nil {
+		return 0, "", err
+	}
+	digest, err := revisions.Digest()
+	return count, digest, err
+}
+
+// ReferencedResourcesRVSum returns the legacy numeric environment value.
+func ReferencedResourcesRVSum(ctx context.Context, client kubernetes.Interface, namespace string, spec fv1.FunctionSpec) (int64, error) {
+	count, _, err := referencedResources(ctx, client, namespace, spec)
+	return count, err
+}
+
+func referencedResources(ctx context.Context, client kubernetes.Interface, namespace string, spec fv1.FunctionSpec) (int64, ConfigRevisions, error) {
+	var rvCount int64
+	revisions := make(ConfigRevisions)
 	// Deduplicate: the same object referenced via Spec.Secrets AND an env
 	// field must contribute once, or removing one of two references would
 	// change the sum and roll pods for a content-identical state.
@@ -218,10 +434,12 @@ func ReferencedResourcesRVSum(ctx context.Context, client kubernetes.Interface, 
 		s, err := client.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
+				revisions["secret/"+name] = [2]string{}
 				continue
 			}
-			return 0, err
+			return 0, nil, err
 		}
+		revisions["secret/"+name] = [2]string{string(s.UID), s.ResourceVersion}
 		rv, _ := strconv.ParseInt(s.ResourceVersion, 10, 64)
 		rvCount += rv
 	}
@@ -230,13 +448,15 @@ func ReferencedResourcesRVSum(ctx context.Context, client kubernetes.Interface, 
 		cfg, err := client.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
+				revisions["configmap/"+name] = [2]string{}
 				continue
 			}
-			return 0, err
+			return 0, nil, err
 		}
+		revisions["configmap/"+name] = [2]string{string(cfg.UID), cfg.ResourceVersion}
 		rv, _ := strconv.ParseInt(cfg.ResourceVersion, 10, 64)
 		rvCount += rv
 	}
 
-	return rvCount, nil
+	return rvCount, revisions, nil
 }
