@@ -7,32 +7,53 @@ package httpmux
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"strings"
 )
 
 type ctxKey int
 
-const varsKey ctxKey = iota
+const matchKey ctxKey = iota
 
-// withVars returns a shallow copy of r carrying the matched route's extracted
-// path variables, so downstream handlers can read them via Vars. When the route
-// captured no variables it returns r UNCHANGED — the common case (every static
-// route, including all internal /fission-function/... invocations) then pays no
-// per-request context allocation. Metrics do not flow through here: each route
-// is instrumented with its registered pattern as a closure-captured constant
-// (see instrument), so there is no need to carry the pattern per request.
-func withVars(r *http.Request, vars map[string]string) *http.Request {
-	if len(vars) == 0 {
-		return r
-	}
-	return r.WithContext(context.WithValue(r.Context(), varsKey, vars))
+type pathMatch struct {
+	vars    map[string]string
+	pattern string
+	path    string
 }
 
-// Vars returns the path variables extracted from the matched route template
-// (e.g. {id} → "id"), or nil if the route had none. Replaces gorilla's
-// mux.Vars.
-func Vars(r *http.Request) map[string]string {
-	if v, ok := r.Context().Value(varsKey).(map[string]string); ok {
-		return v
+// withMatch carries the concrete match when a template or escaped literal
+// can differ from the decoded request path. Ordinary static routes still
+// dispatch without a context allocation.
+func withMatch(r *http.Request, match pathMatch, pattern string, encoded bool) *http.Request {
+	if match.vars == nil {
+		if !encoded || !strings.Contains(pattern, "%") {
+			return r
+		}
+		match.path = pattern
 	}
-	return nil
+	if encoded {
+		decoded, err := url.PathUnescape(match.path)
+		if err != nil {
+			// A partial escape cannot identify a decoded prefix.
+			decoded = ""
+		}
+		match.path = decoded
+	}
+	match.pattern = pattern
+	return r.WithContext(context.WithValue(r.Context(), matchKey, match))
+}
+
+// MatchedPath returns the registered pattern and the decoded portion it
+// consumed for templates and escaped literals. Ordinary literal routes
+// return empty strings because their pattern is already the matched path.
+func MatchedPath(r *http.Request) (pattern, path string) {
+	match, _ := r.Context().Value(matchKey).(pathMatch)
+	return match.pattern, match.path
+}
+
+// Vars returns the original path variables, including their escapes when
+// matching with WithEncodedPath.
+func Vars(r *http.Request) map[string]string {
+	match, _ := r.Context().Value(matchKey).(pathMatch)
+	return match.vars
 }

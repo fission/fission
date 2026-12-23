@@ -5,12 +5,16 @@
 package router
 
 import (
+	"context"
+	"net"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -201,4 +205,32 @@ func TestDynamicCachePersistentSARErrorsEventuallyExcludeAndRecover(t *testing.T
 		go func() { nsManager.Close() }()
 		synctest.Wait()
 	})
+}
+
+func TestRouterListenerFailure(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"router", "router-internal"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			peer, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = peer.Close() })
+			opts := Options{Port: 65536, InternalPort: 65536}
+			if name == "router" {
+				opts.InternalListener = peer
+			} else {
+				opts.Listener = peer
+			}
+			ts, _ := newIncrementalTS(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err = runListeners(ctx, logr.Discard(), opts, ts, func(ctx context.Context) bool {
+				<-ctx.Done()
+				return false
+			})
+			assert.NoError(t, ctx.Err(), "listener failure must interrupt cache sync")
+			assert.ErrorContains(t, err, name+" listener :65536")
+			assert.ErrorIs(t, peer.Close(), net.ErrClosed, "sibling listener must have drained")
+		})
+	}
 }

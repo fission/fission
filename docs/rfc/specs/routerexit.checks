@@ -1,0 +1,7 @@
+routerexit-restart:RestartRecovered
+routerexit-process:NoForeignRelease
+routerexit-empty:NoForeignRelease
+routerexit-disabled:TerminalRecovered
+routerexit-uid:NoForeignRelease
+routerexit-unknown:NoForeignRelease
+routerexit-reuse:NoForeignRelease

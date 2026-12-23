@@ -382,6 +382,22 @@ func TestFallbackStickyKeyReachesAdmit(t *testing.T) {
 	first.Release()
 }
 
+func TestDefaultPoolAdmission(t *testing.T) {
+	t.Parallel()
+	ix := endpointcache.NewIndex()
+	ix.ApplySlice(fnSlice("s1", "fn-a", "default", "10.0.0.1"))
+	exec := &stubExecutor{addr: "10.9.9.9:8888"}
+	f := newFallbackForTest(t, ix, exec, nil)
+	fn := poolFn("fn-a")
+	fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = ""
+	entry, err := f.Resolve(t.Context(), fn, "")
+	require.NoError(t, err)
+	require.NotNil(t, entry.Release)
+	entry.Release()
+	assert.Zero(t, exec.calls)
+	assert.Empty(t, fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType)
+}
+
 type coldStartExecutor struct{ stubExecutor }
 
 func (*coldStartExecutor) GetServiceForFunction(ctx context.Context, _ *fv1.Function) (string, error) {

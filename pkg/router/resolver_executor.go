@@ -54,9 +54,8 @@ type svcEntryRecord struct {
 // endpoint choice to make (documented — legacy mode does not support
 // stickiness).
 func (r *executorResolver) Resolve(ctx context.Context, fn *fv1.Function, _ string) (ResolvedEntry, error) {
-	if fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
-		svcURL, err := r.fromExecutor(ctx, fn)
-		return ResolvedEntry{SvcURL: svcURL}, err
+	if fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
+		return r.fromExecutor(ctx, fn)
 	}
 	// Check if service URL present in cache
 	svcURL, err := r.fromCache(fn)
@@ -159,7 +158,7 @@ func (r *executorResolver) resolveUncached(ctx context.Context, fn *fv1.Function
 // the same snapshot, even if the Function changes while followers wait.
 func (r *executorResolver) coalescedResolve(ctx context.Context, fn *fv1.Function) (svcEntryRecord, error) {
 	fn = r.currentFunction(ctx, fn)
-	if fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
+	if fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
 		// Pool requests require per-request accounting and cannot share an RPC.
 		return svcEntryRecord{}, fmt.Errorf("function %s/%s switched to poolmgr during address resolution", fn.Namespace, fn.Name)
 	}
@@ -185,8 +184,14 @@ func (r *executorResolver) coalescedResolve(ctx context.Context, fn *fv1.Functio
 
 // fromExecutor asks the executor for the function's service address
 // (specializing a pod / scaling up as needed).
-func (r *executorResolver) fromExecutor(ctx context.Context, fn *fv1.Function) (serviceUrl *url.URL, err error) {
-	return r.requestAddress(ctx, r.currentFunction(ctx, fn))
+func (r *executorResolver) fromExecutor(ctx context.Context, fn *fv1.Function) (ResolvedEntry, error) {
+	current := r.currentFunction(ctx, fn)
+	var id string
+	svcURL, err := r.requestAddress(eclient.WithAdmission(ctx, &id), current)
+	if err != nil {
+		return ResolvedEntry{}, err
+	}
+	return ResolvedEntry{SvcURL: svcURL, executorFunction: current, admissionID: id}, nil
 }
 
 // requestAddress sends exactly the snapshot selected by the caller.

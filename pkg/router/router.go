@@ -649,8 +649,10 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 
 	metricsBind := httpserver.BindAddrFromEnv("METRICS_ADDR", svcinfo.PortMetrics)
 
+	shutdownTimeout := routerManagerTimeout()
 	crMgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme: routerScheme,
+		GracefulShutdownTimeout: &shutdownTimeout,
+		Scheme:                  routerScheme,
 		// Scope the shared cache to the Fission-watched namespaces. The
 		// reconcilers and the incremental resync read HTTPTriggers + Functions
 		// through it, and the router's RBAC is per-namespace Roles (not a ClusterRole) — a
@@ -667,6 +669,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	}
 
 	triggers, err := makeHTTPTriggerSet(logger.WithName("triggerset"), fmap, fissionClient, kubeClient, crMgr.GetClient(), executor, &tsRoundTripperParams{
+		releases:            eclient.ReleasesFor(executor),
 		timeout:             cfg.roundTripTimeout,
 		timeoutExponent:     cfg.timeoutExponent,
 		disableKeepAlive:    cfg.disableKeepAlive,
@@ -687,7 +690,11 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// Incremental route updates (RFC-0013) are the only production path:
 	// per-event route-table diffs + handler indirection; muxes rebuild only on
 	// shape changes.
-	triggers.initIncrementalRoutes()
+	var isTenant func(string) bool
+	if utils.CrdWatchClusterWide() {
+		isTenant = utils.DefaultNSResolver().IsTenant
+	}
+	triggers.initIncrementalRoutes(isTenant)
 
 	// resolverSyncHooks collects hooks for the tenant resolver-sync reconciler.
 	// The EndpointSlice block below may append one so per-namespace informers
@@ -696,6 +703,9 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// reconciler requeue (no FissionTenant event fires when the missing piece
 	// is a RoleBinding provisioned asynchronously by the tenant controller).
 	var resolverSyncHooks []func() (pending bool)
+	if isTenant != nil {
+		resolverSyncHooks = append(resolverSyncHooks, triggers.pruneInactiveRoutes)
+	}
 
 	if cfg.endpointSliceCacheMode != endpointSliceCacheOff {
 		index := endpointcache.NewIndex()
@@ -765,11 +775,11 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	}
 
 	// Register the trigger + function reconcilers. Each signals a debounced mux
-	// rebuild; GenerationChangedPredicate drops status-only writes so the
+	// rebuild. The UID and generation filter drops status-only writes so the
 	// router's own HTTPTrigger condition writes don't loop.
-	if err := controller.RegisterTenantScoped(crMgr, &fv1.HTTPTrigger{},
+	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.HTTPTrigger{},
 		&httpTriggerReconciler{logger: logger.WithName("httptrigger_reconciler"), client: crMgr.GetClient(), ts: triggers, providers: providers},
-		"router-httptrigger"); err != nil {
+		"router-httptrigger", 0, controller.GenerationOrUIDChanged()); err != nil {
 		return fmt.Errorf("error registering httptrigger reconciler: %w", err)
 	}
 	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.Function{},
@@ -897,38 +907,61 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// The public/internal listeners run on an internal GroupManager, hosted by a
 	// single Manager runnable.
 	err = crMgr.Add(runnableFunc(func(rctx context.Context) error {
-		gm := &errgroup.Group{}
-		tracer := otel.Tracer("router")
-		rctx, span := tracer.Start(rctx, "router/serve")
-		defer span.End()
-		if err := serve(rctx, logger, gm, opts, triggers); err != nil {
-			return err
-		}
-		// Kick the initial mux build once the cache has synced, so router-owned
-		// routes (healthz/version/auth) are installed even with zero triggers.
-		// The reconcilers also fire for every existing object; the debouncer
-		// coalesces these into a single rebuild.
-		if crMgr.GetCache().WaitForCacheSync(rctx) {
-			// Initial table population; idempotent against the reconciler
-			// replay that is happening concurrently. The explicit signal
-			// covers the zero-object install (router-owned routes must
-			// still materialize) and the resync loop is the drift guard.
-			if _, err := triggers.resync(rctx, true); err != nil {
-				logger.Error(err, "initial route table resync failed; reconciler replay will converge the table")
-			}
-			triggers.signalMaterialize()
-			gm.Go(func() error {
-				triggers.resyncLoop(rctx)
-				return nil
-			})
-		}
-		<-rctx.Done()
-		_ = gm.Wait()
-		return nil
+		return runListeners(rctx, logger, opts, triggers, crMgr.GetCache().WaitForCacheSync)
 	}))
 	if err != nil {
 		return fmt.Errorf("unable to add router runnable: %w", err)
 	}
 
 	return crMgr.Start(ctx)
+}
+
+// controller-runtime otherwise returns after 30s even when the HTTP
+// listeners have a longer drain. Reserve five seconds for the manager
+// to stop its other runnables, without shortening its default timeout.
+func routerManagerTimeout() time.Duration {
+	const margin = 5 * time.Second
+	const longest = time.Duration(1<<63 - 1)
+	return max(30*time.Second, min(httpserver.DrainTimeout(), longest-margin)+margin)
+}
+
+func runListeners(rctx context.Context, logger logr.Logger, opts Options, triggers *HTTPTriggerSet, waitForSync func(context.Context) bool) error {
+	// A failed listener must interrupt cache sync and drain its sibling.
+	gm, rctx := errgroup.WithContext(rctx)
+	tracer := otel.Tracer("router")
+	rctx, span := tracer.Start(rctx, "router/serve")
+	defer span.End()
+	if err := serve(rctx, logger, gm, opts, triggers); err != nil {
+		return err
+	}
+	// Kick the initial mux build once the cache has synced, so router-owned
+	// routes (healthz/version/auth) are installed even with zero triggers.
+	// The reconcilers also fire for every existing object; the debouncer
+	// coalesces these into a single rebuild.
+	if waitForSync(rctx) {
+		// Initial table population; idempotent against the reconciler
+		// replay that is happening concurrently. The explicit signal
+		// covers the zero-object install (router-owned routes must
+		// still materialize) and the resync loop is the drift guard.
+		if _, err := triggers.resync(rctx, true); err != nil {
+			logger.Error(err, "initial route table resync failed; reconciler replay will converge the table")
+		}
+		triggers.signalMaterialize()
+		gm.Go(func() error {
+			triggers.resyncLoop(rctx)
+			return nil
+		})
+	}
+	<-rctx.Done()
+	// The two listener drains run concurrently. Give releases only the
+	// remaining HTTP budget, starting the clock before joining handlers.
+	drain, cancel := context.WithTimeout(context.WithoutCancel(rctx), httpserver.DrainTimeout())
+	defer cancel()
+	err := gm.Wait()
+	if params := triggers.tsRoundTripperParams; params != nil {
+		if waitErr := params.releases.Wait(drain); waitErr != nil {
+			logger.Error(waitErr, "router drain expired with upgrades or executor releases outstanding")
+		}
+	}
+	return err
 }

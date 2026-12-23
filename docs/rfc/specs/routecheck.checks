@@ -1,0 +1,3 @@
+routecheck-deadline:NoStale
+routecheck-parallel:Isolated
+routecheck-retry:RetryScheduled
