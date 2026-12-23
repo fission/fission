@@ -41,8 +41,8 @@ func NewWebhookOptions() (*envtest.WebhookInstallOptions, error) {
 	root := filepath.Dir(filename)
 
 	// LocalServingPort deliberately unset: PrepWithoutInstalling assigns it
-	// via controller-runtime's addr.Suggest, whose lock-file reservation is
-	// collision-safe even across test processes (unlike a FindFreePort).
+	// via controller-runtime's addr.Suggest, whose lock file coordinates other
+	// envtest processes but does not reserve a socket with the kernel.
 	options := &envtest.WebhookInstallOptions{
 		LocalServingHost: "localhost",
 		Paths:            []string{filepath.Join(root, "webhook-manifest.yaml")},

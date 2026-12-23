@@ -131,10 +131,6 @@ func (f *FetcherTestSuite) SetupSuite() {
 	err = services.StartServices(ctx, f.framework, f.mgr)
 	require.NoError(f.T(), err)
 
-	// Capped by the route's ready timeout (WaitReady doc).
-	err = f.framework.WaitReady(ctx, "webhook")
-	require.NoError(f.T(), err)
-
 	defer func() {
 		if err != nil {
 			f.TearDownSuite()
