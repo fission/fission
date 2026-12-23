@@ -61,6 +61,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SPECS_DIR="${REPO_ROOT}/docs/rfc/specs"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
+# TLC extracts standard modules such as Naturals.tla into java.io.tmpdir.
+# Concurrent runs can otherwise read another JVM's partially written module.
+mkdir "${WORK_DIR}/java-tmp"
 JAR="${WORK_DIR}/tla2tools.jar"
 if [[ -n "${trace_dir}" ]]; then
   mkdir -m 700 -- "${trace_dir}"
@@ -97,7 +100,7 @@ cp "${SPECS_DIR}"/*.tla "${SPECS_DIR}"/*.cfg "${WORK_DIR}/"
 # timestamp directory behind. Give each config its own state directory so
 # the next check can start even in the same second.
 tlc() {
-  ( cd "${WORK_DIR}" && java -XX:+UseParallelGC -jar "${JAR}" -deadlock -metadir "states-${1%.cfg}" -config "$1" "$2" )
+  ( cd "${WORK_DIR}" && java -Djava.io.tmpdir="${WORK_DIR}/java-tmp" -XX:+UseParallelGC -jar "${JAR}" -deadlock -metadir "states-${1%.cfg}" -config "$1" "$2" )
 }
 
 fail=0
