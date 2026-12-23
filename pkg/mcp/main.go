@@ -22,9 +22,14 @@ import (
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/controller"
@@ -32,6 +37,8 @@ import (
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 	"github.com/fission/fission/pkg/router/streaming"
 	storagesvcClient "github.com/fission/fission/pkg/storagesvc/client"
+	"github.com/fission/fission/pkg/tenant"
+	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/crmanager"
 	"github.com/fission/fission/pkg/utils/httpserver"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
@@ -132,7 +139,34 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		reg:    registry,
 		server: server,
 	}
-	if err := controller.RegisterTenantScoped(crMgr, &fv1.Function{}, r, "mcp-function"); err != nil {
+	// Both watches feed one worker. Even different Functions can compete for
+	// a tool name, so registry changes and SDK publication must stay ordered.
+	changes := make(chan event.GenericEvent, 1)
+	if utils.CrdWatchClusterWide() {
+		r.isTenant = utils.DefaultNSResolver().IsTenant
+		// Enqueue cleanup after resolver updates. An empty key cannot identify
+		// a Function. Retry a busy channel via the resolver's hook backoff.
+		if err := tenant.AddResolverSync(crMgr, func() bool {
+			select {
+			case changes <- event.GenericEvent{Object: &fv1.Function{}}:
+				return false
+			default:
+				return true
+			}
+		}); err != nil {
+			return fmt.Errorf("registering MCP tenant sync: %w", err)
+		}
+	}
+	sources := []source.TypedSource[reconcile.Request]{
+		source.Channel(changes, &handler.EnqueueRequestForObject{}),
+		// Sources start before the worker. Use the same deduplicating queue for
+		// names released by the worker, without blocking it on a channel send.
+		source.Func(func(_ context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+			r.enqueue = q.Add
+			return nil
+		}),
+	}
+	if err := controller.RegisterTenantScopedWithRawSources(crMgr, &fv1.Function{}, r, "mcp-function", 1, sources, controller.GenerationOrUIDChanged()); err != nil {
 		return fmt.Errorf("error registering mcp function reconciler: %w", err)
 	}
 
@@ -141,9 +175,8 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// FunctionAliasToolReconciler's doc comment on why the default
 	// GenerationChangedPredicate would drop every resolver repoint.
 	aliasR := &FunctionAliasToolReconciler{
-		logger: logger.WithName("function_alias_tool_reconciler"),
-		client: crMgr.GetClient(),
-		tool:   r,
+		client:  crMgr.GetClient(),
+		changes: changes,
 	}
 	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.FunctionAlias{}, aliasR, "mcp-functionalias", 0); err != nil {
 		return fmt.Errorf("error registering mcp functionalias reconciler: %w", err)
