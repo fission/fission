@@ -14,12 +14,14 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	hmacauth "github.com/fission/fission/pkg/auth/hmac"
@@ -33,6 +35,8 @@ import (
 // tapFailureEscalation is the consecutive-failure count at which flushTaps
 // switches from a V(1) note to an error log (3 failures = ~15s of lost taps).
 const tapFailureEscalation = 3
+
+const tapInterval = 5 * time.Second
 
 // executorIdleConnsPerHost sizes the RPC client's idle connection pool. The
 // router fires many concurrent RPCs (getServiceForFunction, ensureCapacity,
@@ -77,13 +81,15 @@ type (
 	client struct {
 		logger      logr.Logger
 		executorURL string
+		router      RouterIdentity
 		tappedByURL map[string]TapServiceRequest
-		requestChan chan TapServiceRequest
+		tapMu       sync.Mutex // protects tappedByURL, nil when the worker is idle
 		httpClient  *http.Client
 		// consecutive flushTaps failures; with the RFC-0002 warm path these
 		// batched taps are the only liveness signal for index-admitted pods,
 		// so persistent failure must escalate (see flushTaps).
 		tapFailures atomic.Int64
+		releases    ReleaseGroup
 	}
 
 	// TapServiceRequest represents
@@ -91,6 +97,10 @@ type (
 		FnMetadata     metav1.ObjectMeta
 		FnExecutorType fv1.ExecutorType
 		ServiceURL     string
+		AdmissionID    string    `json:"AdmissionID,omitempty"`
+		RouterName     string    `json:"RouterName,omitempty"`
+		RouterUID      types.UID `json:"RouterUID,omitempty"`
+		RouterProcess  string    `json:"RouterProcess,omitempty"`
 	}
 
 	// EnsureCapacityRequest is the body of POST /v2/ensureCapacity (RFC-0002):
@@ -119,6 +129,12 @@ type (
 // storagesvcClient.HMACSecretFromEnv(); the same env var
 // (FISSION_INTERNAL_AUTH_SECRET) backs every internal channel.
 func MakeClient(logger logr.Logger, executorURL string, masterSecret []byte) ClientInterface {
+	return MakeRouterClient(logger, executorURL, masterSecret, RouterIdentity{})
+}
+
+// MakeRouterClient identifies the router pod in confirmation requests.
+// Empty ownership fields preserve the legacy client behavior.
+func MakeRouterClient(logger logr.Logger, executorURL string, masterSecret []byte, router RouterIdentity) ClientInterface {
 	var rt http.RoundTripper = otelhttp.NewTransport(httpx.PooledTransport(executorIdleConnsPerHost))
 	if len(masterSecret) > 0 {
 		rt = hmacauth.ServiceSigner(masterSecret, hmacauth.ServiceExecutor, rt, time.Now)
@@ -130,11 +146,9 @@ func MakeClient(logger logr.Logger, executorURL string, masterSecret []byte) Cli
 	c := &client{
 		logger:      logger.WithName("executor_client"),
 		executorURL: strings.TrimSuffix(executorURL, "/"),
-		tappedByURL: make(map[string]TapServiceRequest),
-		requestChan: make(chan TapServiceRequest, 100),
+		router:      router,
 		httpClient:  hc,
 	}
-	go c.service()
 	return c
 }
 
@@ -146,6 +160,39 @@ func MakeClient(logger logr.Logger, executorURL string, masterSecret []byte) Cli
 // (duplicate keys / invalid UTF-8 that predate admission validation), with
 // verbatim raw passthrough instead of U+FFFD substitution.
 var executorWireOpts = jsonv1.DefaultOptionsV1()
+
+// AdmissionHeader negotiates per-request release IDs without changing
+// the address body that older routers parse as a host.
+const AdmissionHeader = "X-Fission-Admission"
+
+// ConfirmAdmissionHeader opts into a pending slot that expires if
+// delivery fails before the router can acknowledge it.
+const ConfirmAdmissionHeader = "X-Fission-Confirm-Admission"
+
+// PendingAdmission keeps the address and ID together. Losing a response
+// header cannot silently turn a pending slot into a legacy address.
+type PendingAdmission struct {
+	Address string
+	ID      string
+}
+
+type admissionKey struct{}
+
+// WithAdmission opts one address RPC into identified release. The client
+// fills id synchronously on success. Pass the same value to UnTapService
+// in its independent timeout context. An older executor leaves id empty.
+func WithAdmission(ctx context.Context, id *string) context.Context {
+	return context.WithValue(ctx, admissionKey{}, id)
+}
+
+func requestAdmission(req *http.Request) *string {
+	id, _ := req.Context().Value(admissionKey{}).(*string)
+	if id != nil {
+		req.Header.Set(AdmissionHeader, "1")
+		req.Header.Set(ConfirmAdmissionHeader, "1")
+	}
+	return id
+}
 
 // GetServiceForFunction returns the service name for a given function.
 func (c *client) GetServiceForFunction(ctx context.Context, fn *fv1.Function) (string, error) {
@@ -162,6 +209,7 @@ func (c *client) GetServiceForFunction(ctx context.Context, fn *fv1.Function) (s
 	}
 	req.Header.Set("Content-Type", "application/json")
 	correlation.SetRequestIDHeader(ctx, req)
+	id := requestAdmission(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -178,7 +226,7 @@ func (c *client) GetServiceForFunction(ctx context.Context, fn *fv1.Function) (s
 		return "", fmt.Errorf("error reading response body from getting service for function: %w", err)
 	}
 
-	return string(svcName), nil
+	return c.acceptAddress(ctx, fn, id, resp.Header.Get(AdmissionHeader), string(svcName))
 }
 
 // EnsureCapacity asks the executor to specialize one more pod for the
@@ -204,6 +252,7 @@ func (c *client) EnsureCapacity(ctx context.Context, fn *fv1.Function, observedR
 	}
 	req.Header.Set("Content-Type", "application/json")
 	correlation.SetRequestIDHeader(ctx, req)
+	id := requestAdmission(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -220,31 +269,79 @@ func (c *client) EnsureCapacity(ctx context.Context, fn *fv1.Function, observedR
 		return "", fmt.Errorf("error reading response body from ensuring capacity for function: %w", err)
 	}
 
-	return string(svcName), nil
+	return c.acceptAddress(ctx, fn, id, resp.Header.Get(AdmissionHeader), string(svcName))
+}
+
+// A successful write to the executor's HTTP buffer does not prove that
+// the router received an address. Confirm before exposing it to a dial.
+func (c *client) acceptAddress(ctx context.Context, fn *fv1.Function, id *string, legacyID, addr string) (string, error) {
+	if !strings.HasPrefix(addr, "{") {
+		if id != nil {
+			*id = legacyID
+		}
+		return addr, nil
+	}
+	var offer PendingAdmission
+	if id == nil || json.Unmarshal([]byte(addr), &offer) != nil || offer.ID == "" || offer.Address == "" {
+		return "", fmt.Errorf("invalid pending pool admission")
+	}
+	target, err := url.Parse("http://" + offer.Address)
+	if err != nil || target.Host != offer.Address {
+		return "", fmt.Errorf("invalid pending pool address")
+	}
+	req := TapServiceRequest{
+		FnMetadata:     metav1.ObjectMeta{UID: fn.UID, Generation: fn.Generation},
+		FnExecutorType: fv1.ExecutorTypePoolmgr, ServiceURL: offer.Address, AdmissionID: offer.ID,
+		RouterName:    c.router.Name,
+		RouterUID:     c.router.UID,
+		RouterProcess: c.router.Process,
+	}
+	if err := c.postAdmission(ctx, "confirmAdmission", req); err != nil {
+		// Confirmation may have succeeded even if the reply was lost.
+		// Never dial after an ambiguous result. Return the ID independently
+		// of the canceled request. A duplicate release is harmless.
+		c.releases.Go(func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if releaseErr := c.postAdmission(cleanup, "unTapService", req); releaseErr != nil {
+				c.logger.Error(releaseErr, "failed to return unconfirmed admission")
+			}
+		})
+		return "", fmt.Errorf("confirming pool admission: %w", err)
+	}
+	*id = offer.ID
+	return offer.Address, nil
 }
 
 // UnTapService sends a request to /v2/unTapService.
 func (c *client) UnTapService(ctx context.Context, fnMeta metav1.ObjectMeta, executorType fv1.ExecutorType, serviceURL *url.URL) error {
-	url := c.executorURL + "/v2/unTapService"
 	tapSvc := TapServiceRequest{
 		FnMetadata:     fnMeta,
 		FnExecutorType: executorType,
 		ServiceURL:     strings.TrimPrefix(serviceURL.String(), "http://"),
 	}
 
+	if id, _ := ctx.Value(admissionKey{}).(*string); id != nil {
+		tapSvc.AdmissionID = *id
+	}
+	return c.postAdmission(ctx, "unTapService", tapSvc)
+}
+
+func (c *client) postAdmission(ctx context.Context, operation string, tapSvc TapServiceRequest) error {
+	url := c.executorURL + "/v2/" + operation
 	body, err := json.Marshal(tapSvc, executorWireOpts)
 	if err != nil {
-		return fmt.Errorf("could not marshal request body for getting service for function: %w", err)
+		return fmt.Errorf("marshal %s: %w", operation, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("could not create request for untap service for function: %w", err)
+		return fmt.Errorf("create %s request: %w", operation, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("error posting to getting service for function: %w", err)
+		return fmt.Errorf("post %s: %w", operation, err)
 	}
 	defer resp.Body.Close()
 
@@ -255,26 +352,28 @@ func (c *client) UnTapService(ctx context.Context, fnMeta metav1.ObjectMeta, exe
 	return nil
 }
 
-// service accumulates TapService requests and flushes them to the executor in
-// a batch every 5 seconds, so taps cost one RPC per interval regardless of
-// request rate.
-func (c *client) service() {
-	ticker := time.NewTicker(time.Second * 5)
+// Drain one batch per interval. Producers fill the next map during the
+// RPC. Serial delivery keeps failure accounting in order and bounds the
+// number of outstanding requests even if the executor stops responding.
+func (c *client) service(ticker *time.Ticker) {
 	defer ticker.Stop()
-	for {
-		select {
-		case svcReq := <-c.requestChan:
-			c.tappedByURL[svcReq.ServiceURL] = svcReq
-		case <-ticker.C:
-			if len(c.tappedByURL) == 0 {
-				continue
-			}
+	for range ticker.C {
+		c.tapMu.Lock()
+		batch := c.tappedByURL
+		c.tappedByURL = make(map[string]TapServiceRequest)
+		c.tapMu.Unlock()
 
-			urls := c.tappedByURL
-			c.tappedByURL = make(map[string]TapServiceRequest)
+		c.flushTaps(batch)
 
-			go c.flushTaps(urls)
+		c.tapMu.Lock()
+		if len(c.tappedByURL) == 0 {
+			// Retire under the producer lock so a new tap either keeps this
+			// worker alive or starts another. No permanent client goroutine.
+			c.tappedByURL = nil
+			c.tapMu.Unlock()
+			return
 		}
+		c.tapMu.Unlock()
 	}
 }
 
@@ -292,7 +391,9 @@ func (c *client) flushTaps(urls map[string]TapServiceRequest) {
 		svcReqs = append(svcReqs, req)
 	}
 	c.logger.V(1).Info("tapped services in batch", "service_count", len(urls))
-	err := c._tapService(context.Background(), svcReqs)
+	ctx, cancel := context.WithTimeout(context.Background(), tapInterval)
+	defer cancel()
+	err := c._tapService(ctx, svcReqs)
 	if err == nil {
 		c.tapFailures.Store(0)
 		return
@@ -319,9 +420,9 @@ func (c *client) flushTaps(urls map[string]TapServiceRequest) {
 	}
 }
 
-// TapService sends a TapServiceRequest over the request channel.
+// TapService coalesces liveness updates by address without waiting for HTTP.
 func (c *client) TapService(fnMeta metav1.ObjectMeta, executorType fv1.ExecutorType, serviceURL url.URL) {
-	c.requestChan <- TapServiceRequest{
+	tap := TapServiceRequest{
 		FnMetadata: metav1.ObjectMeta{
 			Name:            fnMeta.Name,
 			Namespace:       fnMeta.Namespace,
@@ -333,6 +434,13 @@ func (c *client) TapService(fnMeta metav1.ObjectMeta, executorType fv1.ExecutorT
 		// pod/service is currently used to serve user function.
 		ServiceURL: serviceURL.String(),
 	}
+	c.tapMu.Lock()
+	defer c.tapMu.Unlock()
+	if c.tappedByURL == nil {
+		c.tappedByURL = make(map[string]TapServiceRequest)
+		go c.service(time.NewTicker(tapInterval))
+	}
+	c.tappedByURL[tap.ServiceURL] = tap
 }
 
 func (c *client) _tapService(ctx context.Context, tapSvcReqs []TapServiceRequest) error {
