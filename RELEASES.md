@@ -67,9 +67,29 @@ The overlap-free rollout exists because the executor is a single-writer control 
 It is expressed within `RollingUpdate` rather than as `type: Recreate` because a live Deployment carries a defaulted `rollingUpdate` block that the API forbids alongside `Recreate` — flipping the type fails validation on every existing install.
 The cost is a bounded executor-down window per upgrade (≲60s): warm poolmgr and newdeploy traffic keep serving throughout (neither needs a live executor); only cold starts wait for the new one.
 Adoption means the executor re-stamps the previous instance's pods and Deployments in place (same UID) instead of recreating them.
+With adoption enabled, a failed adoption pass skips the startup orphan sweep for the affected executor type.
+This preserves live resources that still carry the previous instance ID.
+Orphans can remain until a later successful startup.
+Other executor types can complete their own sweeps.
 Opt-outs: `executor.strategy` and `executor.adoptExistingResources`.
-The same default serves HA installs (replicas > 1 with leaderElection): pods roll one at a time and a dying leader releases its lease — never set `maxUnavailable: 0` with leader election, which deadlocks against the leadership-gated readiness probe.
+For a single executor with leader election enabled, keep `maxUnavailable: 1` so the old leader can release the Lease.
 One caveat rides the first upgrade to this release: pods born under the previous release carry no environment-generation label, so an environment updated during that same upgrade window keeps its old pods until the idle reaper or a function update recycles them.
+
+- **Multiple executor replicas now require `executor.leaderElection.enabled=true`.**
+Upgrade the chart and executor image together.
+The chart grants Lease access in the release namespace.
+Standbys can pass the Deployment probe at `/replica-readyz` while `/readyz` stays restricted to the synced leader.
+The leader publishes its address in the Service's IPv4 or IPv6 EndpointSlice.
+The Service selector deliberately matches no pods in this mode.
+Each reconciliation reads the executor Service and checks only the address families in its `spec.ipFamilies`.
+The chart grants the executor permission to read this named Service.
+Dual-stack checks run concurrently with a shared three-second deadline.
+A timeout makes the replica fail its Deployment probe until a subsequent check succeeds.
+The executor can update the two named EndpointSlices but cannot create replacements.
+If a slice is deleted, restore the missing `executor-leader-ipv4` or `executor-leader-ipv6` object from the installed Helm release manifest.
+The leader resumes publication on the next successful check.
+For debugging, port-forward directly to the pod named in the `fission-executor` Lease holder identity before the underscore.
+A leader change can briefly interrupt executor requests even after the Deployment reports a successful rollout.
 
 - **In-cluster service names are dialed as absolute FQDNs (`<name>.<ns>.svc.<clusterDomain>.`), with a new `clusterDomain` value defaulting to `cluster.local`.**
 The router's executor URL and the executor/buildermgr-built function and builder addresses no longer use the short `<name>.<namespace>` form, whose resolv.conf search-path expansion multiplied every resolution into the extra DNS queries that drop under parallel load.
