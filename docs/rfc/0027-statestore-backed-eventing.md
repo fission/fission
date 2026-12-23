@@ -104,11 +104,26 @@ The classic head is one-deployment-per-MQ-type (`MESSAGE_QUEUE_TYPE` selects the
 2. For each event: POST the payload to the router internal listener at `utils.UrlForFunction(...)` with the `ServiceRouterInternal` HMAC signature and the trigger's `ContentType` — byte-identical to how the kafka provider delivers, so executor admission, EndpointSlice resolution, and poolmgr accounting apply unchanged.
 3. 2xx → if `ResponseTopic` is set, `Publish` the response body to it; advance the in-memory cursor.
 4. Failure → retry up to `MaxRetries` with backoff; still failing → `Publish` the original payload to `ErrorTopic` (existing mqtrigger semantics) and advance anyway — **poison isolation (E5)**: one bad event cannot wedge the subscription.
-5. Persist the cursor with a CAS `KVStore.Set` after each batch, under the house Scope convention: `Scope{Namespace: ns, Owner: "messagequeuetrigger/<name>", Keyspace: "cursor"}`, value = seq, `IfVersion` for the CAS.
+5. Persist the cursor with a CAS `KVStore.Set` after each batch, under the house Scope convention: `Scope{Namespace: ns, Owner: "messagequeuetrigger/<name>", Keyspace: "cursor"}`.
+   The key is `cursor/<trigger UID>/<topic>`, the value is the sequence number, and `IfVersion` protects the update.
+   Changing the topic or recreating the trigger starts a separate subscription.
+   Returning to a previous topic on the same trigger resumes its saved position.
+   If the write fails, retry the unconfirmed cursor on the next poll, even if the topic is idle.
+   If the response was lost, the version check detects the committed write and the subscriber reloads the durable cursor.
+   Retention uses only confirmed progress.
 
 A crash between delivery and cursor persist redelivers the tail of the batch — at-least-once (E2), the same contract as every other provider.
 The CAS write makes a split-brain double-consumer (e.g. during a leadership transition) safe: both deliver (at-least-once permits it), but the cursor never regresses.
 A new subscriber starts at the current head (`Head(stream)`); replay-from-beginning is a possible later spec knob, kept out of v1.
+
+Older releases stored one numeric `cursor` per trigger name without a UID or topic.
+The first subscription after upgrade claims this value by creating `legacy-owner` with a version check.
+If the legacy value exceeds the current head, the subscription starts at the head.
+Other identities start at their own heads.
+Keep trigger identities and topics stable through the first upgraded subscription.
+The old value cannot identify its original stream.
+A rollback to older binaries can replay events because new commits update only the scoped key.
+The store retains previous cursor records.
 
 ### Topic destinations (closing RFC-0024 D1)
 
