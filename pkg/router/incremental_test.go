@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/bep/debounce"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -48,9 +48,19 @@ func newIncrementalTSWithClient(t testing.TB, cl client.Client) *HTTPTriggerSet 
 	ts := &HTTPTriggerSet{
 		logger:                     logger.WithName("incremental_test"),
 		client:                     cl,
-		updateRouterRequestChannel: make(chan struct{}, 10),
-		syncDebouncer:              debounce.New(time.Millisecond),
+		updateRouterRequestChannel: make(chan struct{}, 1),
 		resolver:                   makeFunctionReferenceResolver(logger, cl),
+	}
+	// Reconciliation tests check whether a rebuild was requested. Run the
+	// callback inline so a timer from initial setup cannot fire in the next
+	// assertion. Coalesce pending requests even during concurrent updates.
+	var mu sync.Mutex
+	ts.syncDebouncer = func(send func()) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(ts.updateRouterRequestChannel) == 0 {
+			send()
+		}
 	}
 	ts.initIncrementalRoutes()
 	ts.mutableRouter = newMutableRouter(logger, httpmux.New().Handler())
@@ -70,34 +80,19 @@ func muxes(ts *HTTPTriggerSet) (public, internal *httpmux.Mux) {
 	return ts.buildIncrementalMuxes(fc, ts.routeTable.Materialization())
 }
 
-// requireSignal / requireNoSignal assert on the debounced materializer
-// channel. The debouncer fires after 1ms in tests; 250ms is comfortably past
-// it without slowing the suite on the negative path more than necessary.
 func requireSignal(t *testing.T, ts *HTTPTriggerSet) {
 	t.Helper()
 	select {
 	case <-ts.updateRouterRequestChannel:
-	case <-time.After(500 * time.Millisecond):
+	default:
 		t.Fatal("expected a materialize signal, got none")
 	}
-	// A batch of shape changes may emit more than one send: the debouncer
-	// coalesces calls within its window, but two changes spaced just over the
-	// (1ms test) window — easy under -race load — each fire onto the buffered
-	// channel. The test cares only that a materialize was signalled, not how
-	// many times, so drain the stragglers; otherwise a later requireNoSignal is
-	// tripped by a leftover from this batch.
-	drainSignals(ts)
 }
 
-// drainSignals empties the materializer channel, settling briefly so a
-// debounced send still in flight (≤ the 1ms test window) is also consumed.
 func drainSignals(ts *HTTPTriggerSet) {
-	for {
-		select {
-		case <-ts.updateRouterRequestChannel:
-		case <-time.After(10 * time.Millisecond):
-			return
-		}
+	select {
+	case <-ts.updateRouterRequestChannel:
+	default:
 	}
 }
 
@@ -106,7 +101,7 @@ func requireNoSignal(t *testing.T, ts *HTTPTriggerSet) {
 	select {
 	case <-ts.updateRouterRequestChannel:
 		t.Fatal("got a materialize signal for a handler-only change")
-	case <-time.After(250 * time.Millisecond):
+	default:
 	}
 }
 
