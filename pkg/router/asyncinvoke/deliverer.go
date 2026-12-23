@@ -84,7 +84,12 @@ func NewHTTPDelivererWithVersionCheck(baseURL string, master []byte, transport h
 		transport = hmacauth.ServiceSigner(master, hmacauth.ServiceRouterInternal, transport, time.Now)
 	}
 	return &httpDeliverer{
-		client:      &http.Client{Transport: transport},
+		client: &http.Client{
+			Transport: transport,
+			// The dispatcher must classify the selected function's response.
+			// A redirect cannot select another target within this attempt.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 		baseURL:     strings.TrimRight(baseURL, "/"),
 		logger:      logger,
 		versionGone: versionGone,
