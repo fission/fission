@@ -35,14 +35,13 @@ func (opts *DeleteSubCommand) do(input cli.Input) (err error) {
 	envName := input.String(flagkey.EnvName)
 
 	if !input.Bool(flagkey.EnvForce) {
-		fns, err := opts.Client().FissionClientSet.CoreV1().Functions(metav1.NamespaceAll).List(input.Context(), metav1.ListOptions{})
+		fns, err := opts.Client().FissionClientSet.CoreV1().Functions(currentContextNS).List(input.Context(), metav1.ListOptions{})
 		if err != nil {
 			return fmt.Errorf("error getting functions wrt environment: %w", err)
 		}
 
-		for _, fn := range fns.Items {
-			if fn.Spec.Environment.Name == envName &&
-				fn.Spec.Environment.Namespace == currentContextNS {
+		for i := range fns.Items {
+			if fns.Items[i].ReferencesEnvironment(currentContextNS, envName) {
 				return errors.New("environment is used by at least one function")
 			}
 		}

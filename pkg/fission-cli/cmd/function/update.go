@@ -259,7 +259,7 @@ func (opts *UpdateSubCommand) complete(input cli.Input) error {
 	//     content behind it, which mints an RFC-0025 version for an update
 	//     that changed nothing about the code. A Git-applied content change
 	//     needs no help from here: buildermgr re-stamps for it (RFC-0029 §3).
-	ref := function.Spec.Package.PackageRef
+	ref := function.ResolvedPackageRef()
 	repointing := ref.Name != newPkgMeta.Name || ref.Namespace != newPkgMeta.Namespace
 	if repointing || pkg.ResourceVersion != newPkgMeta.ResourceVersion {
 		function.Spec.Package.PackageRef = fv1.PackageRef{
