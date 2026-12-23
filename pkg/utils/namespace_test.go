@@ -362,3 +362,55 @@ func TestTenancyMode(t *testing.T) {
 		})
 	}
 }
+
+// Record the values observed by each cache reader. A full refresh that
+// starts after an onboarding read must see that publication before reading
+// the next snapshot. Reads of the live set remain available during refresh.
+func TestTenantRefreshOrder(t *testing.T) {
+	t.Parallel()
+	for _, onboard := range []bool{true, false} {
+		t.Run(fmt.Sprintf("onboard=%t", onboard), func(t *testing.T) {
+			t.Parallel()
+			r := &NamespaceResolver{}
+			started := make(chan struct{})
+			release := make(chan struct{})
+			first := make(chan error, 1)
+			go func() {
+				if onboard {
+					_, err := r.AddTenantIfCurrent("team", func() (bool, error) {
+						close(started)
+						<-release
+						return true, nil
+					})
+					first <- err
+					return
+				}
+				first <- r.RefreshTenants(func() (map[string]string, error) {
+					close(started)
+					<-release
+					return map[string]string{"team": "team"}, nil
+				})
+			}()
+			<-started
+			assert.False(t, r.IsTenant("team"))
+			second := make(chan error, 1)
+			ready := make(chan struct{})
+			go func() {
+				close(ready)
+				second <- r.RefreshTenants(func() (map[string]string, error) {
+					assert.True(t, r.IsTenant("team"), "first publication must precede the second read")
+					return map[string]string{"other": "other"}, nil
+				})
+			}()
+			<-ready
+			close(release)
+			require.NoError(t, <-first)
+			require.NoError(t, <-second)
+			assert.False(t, r.IsTenant("team"))
+			assert.True(t, r.IsTenant("other"))
+			err := r.RefreshTenants(func() (map[string]string, error) { return nil, assert.AnError })
+			assert.ErrorIs(t, err, assert.AnError)
+			assert.True(t, r.IsTenant("other"), "a failed refresh must preserve the last good set")
+		})
+	}
+}

@@ -12,9 +12,11 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/controller"
 	"github.com/fission/fission/pkg/utils"
 )
 
@@ -41,25 +43,27 @@ const (
 )
 
 // SyncResolverFromTenants sets the resolver's live tenant set to the env seed
-// plus every FissionTenant's namespace. It is shared by the tenant controller
+// plus every non-terminating FissionTenant's namespace. It is shared by the tenant controller
 // (which also provisions RBAC/keys) and the data-plane resolver-sync (read-only),
 // so the live set is computed identically in every process. The env seed
 // (utils.GetNamespaces) keeps the static FISSION_RESOURCE_NAMESPACES entries as a
 // base, so dynamic onboarding is additive and removing a FissionTenant never
 // drops an env-configured namespace.
 func SyncResolverFromTenants(ctx context.Context, c client.Client, resolver *utils.NamespaceResolver) error {
-	list := &fv1.FissionTenantList{}
-	if err := c.List(ctx, list); err != nil {
-		return err
-	}
-	set := utils.GetNamespaces()
-	for i := range list.Items {
-		if ns := list.Items[i].Spec.Namespace; ns != "" {
-			set[ns] = ns
+	return resolver.RefreshTenants(func() (map[string]string, error) {
+		list := &fv1.FissionTenantList{}
+		if err := c.List(ctx, list); err != nil {
+			return nil, err
 		}
-	}
-	resolver.SetTenants(set)
-	return nil
+		set := utils.GetNamespaces()
+		for i := range list.Items {
+			ft := &list.Items[i]
+			if ns := ft.Spec.Namespace; ns != "" && ft.DeletionTimestamp.IsZero() {
+				set[ns] = ns
+			}
+		}
+		return set, nil
+	})
 }
 
 // ResolverSyncReconciler keeps a data-plane manager's in-process resolver in step
@@ -111,6 +115,15 @@ func (r *ResolverSyncReconciler) nextRetryDelay() time.Duration {
 	return min(delay, hookRetryMaxDelay)
 }
 
+// A finalizer can delay deletion without changing generation. A new UID
+// can also replace a terminating object at the same generation.
+func resolverSyncPredicate() predicate.Predicate {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		return controller.GenerationOrUIDChanged().Update(e) ||
+			(e.ObjectOld != nil && e.ObjectNew != nil && e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero())
+	}}
+}
+
 // AddResolverSync registers the resolver-sync reconciler on mgr, watching
 // FissionTenant. It is a no-op unless the Fission-CRD cache is cluster-wide
 // (dynamic OR cluster mode), so every data-plane Start can call it
@@ -133,7 +146,7 @@ func AddResolverSync(mgr ctrl.Manager, hooks ...func() (pending bool)) error {
 	}
 	r := &ResolverSyncReconciler{client: mgr.GetClient(), resolver: utils.DefaultNSResolver(), hooks: hooks}
 	return builder.ControllerManagedBy(mgr).
-		For(&fv1.FissionTenant{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&fv1.FissionTenant{}, builder.WithPredicates(resolverSyncPredicate())).
 		Named("fission-resolver-sync").
 		Complete(r)
 }

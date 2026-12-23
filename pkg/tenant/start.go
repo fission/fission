@@ -101,7 +101,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// condition and the resolver entry depend on whether the target namespace
 	// exists, which the FissionTenant watch alone cannot observe.
 	if err := builder.ControllerManagedBy(crMgr).
-		For(&fv1.FissionTenant{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&fv1.FissionTenant{}, builder.WithPredicates(resolverSyncPredicate())).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(tenantR.namespaceToRequests),
 			builder.WithPredicates(namespaceExistencePredicate())).
 		Named("fission-tenant").
