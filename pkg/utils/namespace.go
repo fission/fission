@@ -55,6 +55,10 @@ type (
 		BuilderNamespace  string
 		DefaultNamespace  string
 
+		// Serialize cache reads through publication. Keep this separate from
+		// mu so IsTenant remains available while a cache read is pending.
+		refreshMu sync.Mutex
+
 		// mu guards fissionResourceNS, making the resource-namespace set safe to
 		// mutate at runtime for multi-namespace tenancy (Phase 0; see
 		// docs/multiple-namespace/prd.md §4.2). The three scalar namespaces above
@@ -163,6 +167,32 @@ func (nsr *NamespaceResolver) IsTenant(ns string) bool {
 	defer nsr.mu.RUnlock()
 	_, ok := nsr.fissionResourceNS[ns]
 	return ok
+}
+
+// RefreshTenants publishes a complete cache snapshot in read order.
+// A failed read leaves the last successful snapshot intact.
+func (nsr *NamespaceResolver) RefreshTenants(load func() (map[string]string, error)) error {
+	nsr.refreshMu.Lock()
+	defer nsr.refreshMu.Unlock()
+	set, err := load()
+	if err != nil {
+		return err
+	}
+	nsr.SetTenants(set)
+	return nil
+}
+
+// AddTenantIfCurrent verifies an onboarding event against the same cache
+// used by RefreshTenants. A removal cannot commit between check and add.
+func (nsr *NamespaceResolver) AddTenantIfCurrent(ns string, current func() (bool, error)) (bool, error) {
+	nsr.refreshMu.Lock()
+	defer nsr.refreshMu.Unlock()
+	ok, err := current()
+	if err != nil || !ok {
+		return false, err
+	}
+	nsr.AddTenant(ns)
+	return true, nil
 }
 
 // SetTenants replaces the live resource-namespace set. The tenant-lifecycle
