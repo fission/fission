@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
+	"regexp"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -89,8 +91,8 @@ func (s *s3ObjectStore) ensureBucket(ctx context.Context, region string) error {
 	return nil
 }
 
-func (s *s3ObjectStore) put(name string, r io.Reader, size int64) (string, error) {
-	_, err := s.client.PutObject(context.Background(), s.bucket, name, r, size, minio.PutObjectOptions{})
+func (s *s3ObjectStore) put(ctx context.Context, name string, r io.Reader, size int64) (string, error) {
+	_, err := s.client.PutObject(ctx, s.bucket, name, r, size, minio.PutObjectOptions{})
 	if err != nil {
 		return "", err
 	}
@@ -98,34 +100,54 @@ func (s *s3ObjectStore) put(name string, r io.Reader, size int64) (string, error
 	return name, nil
 }
 
-func (s *s3ObjectStore) open(id string) (io.ReadCloser, error) {
+func (s *s3ObjectStore) open(ctx context.Context, id string) (io.ReadCloser, error) {
 	// minio's *Object is lazy: errors (including not-found) surface on the
 	// first read or Stat. Stat here so callers get ErrNotFound up front,
 	// matching the previous Item()-then-Open() flow.
-	if _, err := s.size(id); err != nil {
+	if _, err := s.size(ctx, id); err != nil {
 		return nil, err
 	}
-	obj, err := s.client.GetObject(context.Background(), s.bucket, id, minio.GetObjectOptions{})
+	obj, err := s.client.GetObject(ctx, s.bucket, id, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, mapS3NotFound(err)
 	}
 	return obj, nil
 }
 
-func (s *s3ObjectStore) size(id string) (int64, error) {
-	info, err := s.client.StatObject(context.Background(), s.bucket, id, minio.StatObjectOptions{})
+func (s *s3ObjectStore) size(ctx context.Context, id string) (int64, error) {
+	info, err := s.client.StatObject(ctx, s.bucket, id, minio.StatObjectOptions{})
 	if err != nil {
 		return 0, mapS3NotFound(err)
 	}
 	return info.Size, nil
 }
 
-func (s *s3ObjectStore) remove(id string) error {
-	return s.client.RemoveObject(context.Background(), s.bucket, id, minio.RemoveObjectOptions{})
+func (s *s3ObjectStore) remove(ctx context.Context, id string) error {
+	return s.client.RemoveObject(ctx, s.bucket, id, minio.RemoveObjectOptions{})
 }
 
-func (s *s3ObjectStore) list(prefix string) ([]objectInfo, error) {
-	ctx := context.Background()
+// getUploadFileName writes a lowercase UUIDv4, optionally scoped to a tenant.
+// S3 prefixes alone also select directory markers and unrelated objects.
+var archiveUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func isS3Archive(prefix, key string) bool {
+	relative, ok := strings.CutPrefix(key, prefix)
+	if !ok {
+		return false
+	}
+	if scoped, ok := strings.CutPrefix(relative, archiveTenantMarker+"/"); ok {
+		ns, id, found := strings.Cut(scoped, "/")
+		return found && validNamespaceLabel(ns) && archiveUUID.MatchString(id)
+	}
+	return archiveUUID.MatchString(relative)
+}
+
+func (s *s3ObjectStore) list(ctx context.Context, prefix string) ([]objectInfo, error) {
+	// Match path.Join on upload, including empty, dot and root directories.
+	// The trailing slash keeps a scan of "prod" out of "prod-backup".
+	prefix, _ = path.Split(path.Join(prefix, "id"))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	infos := make([]objectInfo, 0)
 	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{
 		Prefix:    prefix,
@@ -134,13 +156,18 @@ func (s *s3ObjectStore) list(prefix string) ([]objectInfo, error) {
 		if obj.Err != nil {
 			return nil, obj.Err
 		}
-		infos = append(infos, objectInfo{id: obj.Key, lastMod: obj.LastModified})
+		if isS3Archive(prefix, obj.Key) {
+			infos = append(infos, objectInfo{id: obj.Key, lastMod: obj.LastModified})
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return infos, nil
 }
 
-func (s *s3ObjectStore) exists(id string) (bool, error) {
-	_, err := s.client.StatObject(context.Background(), s.bucket, id, minio.StatObjectOptions{})
+func (s *s3ObjectStore) exists(ctx context.Context, id string) (bool, error) {
+	_, err := s.client.StatObject(ctx, s.bucket, id, minio.StatObjectOptions{})
 	if err != nil {
 		if isS3NotFound(err) {
 			return false, nil

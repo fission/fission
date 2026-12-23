@@ -5,14 +5,20 @@
 package utils
 
 import (
+	"archive/zip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mholt/archives"
+
+	"github.com/fission/fission/pkg/utils/uuid"
 )
 
 // isZipStream sniffs whether the stream (named filename, used only for the
@@ -46,90 +52,186 @@ func IsZipInRoot(ctx context.Context, base, filename string) (bool, error) {
 	return isZipStream(ctx, filename, f)
 }
 
-// writeZipArchive compresses the files matched by globs into out. It only reads
-// the glob inputs and writes to the provided writer, so it performs no
-// destination-path filesystem access of its own.
-func writeZipArchive(ctx context.Context, out io.Writer, globs ...string) error {
-	globFiles, err := FindAllGlobs(globs...)
+// WriteZip writes the selected entries, including the ZIP central directory.
+// The caller owns out and must also check its Close result.
+func WriteZip(ctx context.Context, out io.Writer, entries []archives.FileInfo) error {
+	if len(entries) == 0 {
+		return errors.New("no files to archive")
+	}
+	zw := zip.NewWriter(out)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := writeZipEntry(zw, entry); err != nil {
+			return fmt.Errorf("archive %q: %w", entry.NameInArchive, err)
+		}
+	}
+	// Small ZIPs can remain entirely buffered until this call.
+	return errors.Join(zw.Close(), ctx.Err())
+}
+
+func writeZipEntry(zw *zip.Writer, entry archives.FileInfo) error {
+	header, err := zip.FileInfoHeader(entry)
 	if err != nil {
 		return err
 	}
-	if len(globFiles) == 0 {
-		return fmt.Errorf("no files found for globs: %v", globs)
+	header.Name = entry.NameInArchive
+	if entry.IsDir() {
+		header.Name = strings.TrimSuffix(header.Name, "/") + "/"
 	}
-	files := make(map[string]string, len(globFiles))
-	for _, file := range globFiles {
-		files[file] = ""
-	}
-
-	archiveFiles, err := archives.FilesFromDisk(ctx, nil, files)
+	dst, err := zw.CreateHeader(header)
 	if err != nil {
-		return fmt.Errorf("failed to read files from disk: %w", err)
+		return err
 	}
-	zip := archives.CompressedArchive{
-		Archival: archives.Zip{},
+	switch {
+	case entry.IsDir():
+		return nil
+	case entry.Mode()&os.ModeSymlink != 0:
+		_, err = io.WriteString(dst, entry.LinkTarget)
+		return err
+	case !entry.Mode().IsRegular():
+		return fmt.Errorf("unsupported file mode %s", entry.Mode())
 	}
-	if err := zip.Archive(ctx, out, archiveFiles); err != nil {
-		return fmt.Errorf("failed to create archive: %w", err)
+	src, err := entry.Open()
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(dst, src)
+	if err == nil && n != entry.Size() {
+		err = errors.New("file size changed while archiving")
+	}
+	return errors.Join(err, src.Close())
+}
+
+// publishZip stages the complete archive in the destination directory.
+// Enumerate sources before creating this file so it cannot include itself.
+func publishZip(ctx context.Context, root *os.Root, dst string, entries []archives.FileInfo) error {
+	tmp := filepath.Join(filepath.Dir(dst), ".fission-"+uuid.NewString()+".tmp")
+	out, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	err = errors.Join(WriteZip(ctx, out, entries), out.Close(), ctx.Err())
+	if err == nil {
+		err = root.Rename(tmp, dst)
+	}
+	if err != nil {
+		return errors.Join(err, root.Remove(tmp))
 	}
 	return nil
 }
 
 func MakeZipArchiveWithGlobs(ctx context.Context, targetName string, globs ...string) (string, error) {
-	out, err := os.OpenFile(targetName, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	paths, err := FindAllGlobs(globs...)
 	if err != nil {
-		return "", fmt.Errorf("failed to create archive file: %w", err)
-	}
-	defer out.Close()
-	if err := writeZipArchive(ctx, out, globs...); err != nil {
-		// Don't leave a partial/empty archive behind on failure, matching the
-		// pre-refactor contract where the output was created only after the
-		// glob inputs resolved successfully.
-		os.Remove(targetName)
 		return "", err
 	}
-	return filepath.Abs(targetName)
+	if len(paths) == 0 {
+		return "", fmt.Errorf("no files found for globs: %v", globs)
+	}
+	files := make(map[string]string, len(paths))
+	for _, file := range paths {
+		files[file] = ""
+	}
+	entries, err := archives.FilesFromDisk(ctx, nil, files)
+	if err != nil {
+		return "", fmt.Errorf("failed to read files from disk: %w", err)
+	}
+	slices.SortStableFunc(entries, func(a, b archives.FileInfo) int { return strings.Compare(a.NameInArchive, b.NameInArchive) })
+	target, err := filepath.Abs(targetName)
+	if err != nil {
+		return "", err
+	}
+	if err := publishZipPath(ctx, target, entries); err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
-// Archive zips the contents of directory at src into a new zip file
-// at dst (note that the contents are zipped, not the directory itself).
-func Archive(ctx context.Context, src string, dst string) error {
-	srcInfo, err := os.Stat(src)
+func publishZipPath(ctx context.Context, dst string, entries []archives.FileInfo) error {
+	root, err := os.OpenRoot(filepath.Dir(dst))
 	if err != nil {
-		return fmt.Errorf("failed to get source directory info: %w", err)
-	}
-	if srcInfo.IsDir() {
-		src = src + "/*"
-	}
-	_, err = MakeZipArchiveWithGlobs(ctx, dst, src)
-	return err
-}
-
-// ArchiveInRoot is Archive with src stat and dst creation confined to base
-// through an os.Root, so request-derived paths cannot stat or write outside
-// base (CWE-22). The glob expansion of src is unchanged from Archive.
-func ArchiveInRoot(ctx context.Context, base, src, dst string) error {
-	srcInfo, err := RootStat(base, src)
-	if err != nil {
-		return fmt.Errorf("failed to get source directory info: %w", err)
-	}
-	if srcInfo.IsDir() {
-		src = src + "/*"
-	}
-	out, err := RootOpenFile(base, dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("failed to create archive file: %w", err)
-	}
-	err = writeZipArchive(ctx, out, src)
-	out.Close()
-	if err != nil {
-		// Don't leave a partial/empty archive behind on failure, mirroring
-		// MakeZipArchiveWithGlobs. dst is request-derived, so remove it through
-		// the same os.Root rather than a bare os.Remove.
-		_ = RootRemove(base, dst)
 		return err
 	}
-	return nil
+	defer root.Close()
+	return publishZip(ctx, root, filepath.Base(dst), entries)
+}
+
+// Archive zips one literal file or the contents of a directory.
+func Archive(ctx context.Context, src, dst string) error {
+	src, err := filepath.Abs(src)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(filepath.Dir(src))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	entries, err := zipSource(ctx, root, filepath.Base(src))
+	if err != nil {
+		return err
+	}
+	return publishZipPath(ctx, dst, entries)
+}
+
+// ArchiveInRoot resolves both paths within base and holds the root open
+// through enumeration, file reads and publication.
+func ArchiveInRoot(ctx context.Context, base, src, dst string) error {
+	src, err := relUnderRoot(base, src)
+	if err != nil {
+		return err
+	}
+	dst, err = relUnderRoot(base, dst)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	entries, err := zipSource(ctx, root, src)
+	if err != nil {
+		return err
+	}
+	return publishZip(ctx, root, dst, entries)
+}
+
+func zipSource(ctx context.Context, root *os.Root, src string) ([]archives.FileInfo, error) {
+	tree := root.FS()
+	start := filepath.ToSlash(src)
+	var entries []archives.FileInfo
+	err := fs.WalkDir(tree, start, func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if name == start && d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		relative := strings.TrimPrefix(name, start+"/")
+		if name == start {
+			relative = d.Name()
+		}
+		entry := archives.FileInfo{FileInfo: info, NameInArchive: relative, Open: func() (fs.File, error) { return tree.Open(name) }}
+		if info.Mode()&os.ModeSymlink != 0 {
+			entry.LinkTarget, err = root.Readlink(filepath.FromSlash(name))
+			if err != nil {
+				return err
+			}
+		}
+		entries = append(entries, entry)
+		return nil
+	})
+	return entries, err
 }
 
 // Unarchive unzips the zip file at src into dst.

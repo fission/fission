@@ -7,6 +7,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -27,6 +30,7 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	hmacauth "github.com/fission/fission/pkg/auth/hmac"
 	"github.com/fission/fission/pkg/storagesvc"
+	"github.com/fission/fission/pkg/storagesvc/internal/transfer"
 	"github.com/fission/fission/pkg/utils/httpx"
 )
 
@@ -245,6 +249,17 @@ func (c *client) Upload(ctx context.Context, filePath string, metadata *map[stri
 	return c.UploadReader(ctx, filePath, f, fi.Size(), metadata)
 }
 
+// UploadWithChecksum hashes the exact bytes consumed by UploadReader.
+// Reopening a path after the response could hash a replacement file.
+func UploadWithChecksum(ctx context.Context, c ClientInterface, name string, r io.Reader, size int64) (string, fv1.Checksum, error) {
+	h := sha256.New()
+	id, err := c.UploadReader(ctx, name, io.TeeReader(r, h), size, nil)
+	if err != nil {
+		return "", fv1.Checksum{}, err
+	}
+	return id, fv1.Checksum{Type: fv1.ChecksumTypeSHA256, Sum: hex.EncodeToString(h.Sum(nil))}, nil
+}
+
 // UploadReader sends the contents of r (of length fileSize, named fileName in
 // the multipart form) to the storage service and returns the file ID. It is the
 // reader-based form of Upload: a caller that has already opened the file — for
@@ -258,13 +273,19 @@ func (c *client) UploadReader(ctx context.Context, fileName string, r io.Reader,
 		return "", err
 	}
 
-	_, err = io.Copy(fileWriter, r)
+	n, err := transfer.Copy(ctx, fileWriter, r)
 	if err != nil {
 		return "", err
 	}
 
+	if n != fileSize {
+		return "", fmt.Errorf("archive size changed: read %d bytes, expected %d", n, fileSize)
+	}
+
 	contentType := bodyWriter.FormDataContentType()
-	bodyWriter.Close()
+	if err := bodyWriter.Close(); err != nil {
+		return "", err
+	}
 
 	req, err := http.NewRequest(http.MethodPost, c.url+"/archive", buf)
 	if err != nil {
@@ -295,12 +316,23 @@ func (c *client) UploadReader(ctx context.Context, fileName string, r io.Reader,
 		return "", err
 	}
 
+	if ur.ID == "" {
+		return "", errors.New("storage response missing archive ID")
+	}
 	return ur.ID, nil
 }
 
 // GetUrl returns an HTTP URL that can be used to download the file pointed to by ID
 func (c *client) GetUrl(id string) string {
-	return fmt.Sprintf("%v/archive?id=%v", c.url, url.PathEscape(id))
+	return fmt.Sprintf("%v/archive?id=%v", c.url, url.QueryEscape(id))
+}
+
+// S3ArchiveURL returns a direct bucket URL with the object key encoded as
+// a path. Encode literal plus signs because S3 can interpret them as spaces.
+func S3ArchiveURL(bucket, key string) string {
+	u := url.URL{Scheme: "https", Host: bucket + ".s3.amazonaws.com", Path: "/" + key}
+	u.RawPath = strings.ReplaceAll(u.EscapedPath(), "+", "%2B")
+	return u.String()
 }
 
 func (c *client) List(ctx context.Context) ([]string, error) {
@@ -337,41 +369,34 @@ func (c *client) List(ctx context.Context) ([]string, error) {
 // Download fetches the file identified by ID to the local file path.
 // filePath must not exist.
 func (c *client) Download(ctx context.Context, id string, filePath string) error {
-	// url for id
-	url := c.GetUrl(id)
-
-	// O_EXCL atomically requires that the file does not already exist —
-	// no separate Stat-then-Create that an attacker could race against by
-	// creating filePath in between.
-	f, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		if os.IsExist(err) {
-			return fmt.Errorf("file already exists: %v", filePath)
-		}
+	// Avoid fetching an existing file. Link below enforces this even if
+	// another writer creates the destination during the download.
+	if _, err := os.Lstat(filePath); err == nil {
+		return fmt.Errorf("file already exists: %v", filePath)
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	defer f.Close()
-
-	// make request
-	resp, err := ctxhttp.Get(ctx, c.httpClient, url)
+	resp, err := c.GetFile(ctx, id)
 	if err != nil {
-		os.Remove(filePath)
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		msg := fmt.Sprintf("HTTP error %v", resp.StatusCode)
-		os.Remove(filePath)
-		return errors.New(msg)
+		return fmt.Errorf("HTTP error %v", resp.StatusCode)
 	}
 
-	// download and write data
-	_, err = io.Copy(f, resp.Body)
+	f, err := os.CreateTemp(filepath.Dir(filePath), ".fission-download-*")
 	if err != nil {
 		return err
 	}
-
-	return nil
+	defer os.Remove(f.Name())
+	_, copyErr := io.Copy(f, resp.Body)
+	if err := errors.Join(copyErr, f.Close(), ctx.Err()); err != nil {
+		return err
+	}
+	// A same-directory hard link publishes the complete file atomically
+	// and fails if the destination already exists.
+	return os.Link(f.Name(), filePath)
 }
 
 // Info issues a HEAD request for the archive identified by id. The
@@ -386,8 +411,7 @@ func (c *client) Info(ctx context.Context, id string) (*http.Response, error) {
 	return ctxhttp.Do(ctx, c.httpClient, req)
 }
 
-// Download fetches the file identified by ID to the local file path.
-// filePath must not exist.
+// GetFile returns the HTTP response. The caller must close its body.
 func (c *client) GetFile(ctx context.Context, id string) (resp *http.Response, err error) {
 	// url for id
 	url := c.GetUrl(id)

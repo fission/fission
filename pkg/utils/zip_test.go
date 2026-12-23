@@ -6,6 +6,7 @@ package utils
 
 import (
 	"archive/zip"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -480,6 +481,109 @@ func TestArchiveInRootCleansUpOnFailure(t *testing.T) {
 
 	dst := filepath.Join(base, "out.zip")
 	err := ArchiveInRoot(ctx, base, emptyDir, dst)
-	require.Error(t, err) // "no files found for globs"
+	require.Error(t, err)
 	assert.NoFileExists(t, dst)
+}
+
+type failingZipWriter struct{ err error }
+
+func (w failingZipWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestZipFinalWriteError(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join(t.TempDir(), "tiny")
+	require.NoError(t, os.WriteFile(src, []byte("x"), 0600))
+	// The entire archive fits in the ZIP writer's buffer until Close.
+	root, err := os.OpenRoot(filepath.Dir(src))
+	require.NoError(t, err)
+	defer root.Close()
+	files, err := zipSource(t.Context(), root, filepath.Base(src))
+	require.NoError(t, err)
+	require.ErrorIs(t, WriteZip(t.Context(), failingZipWriter{os.ErrPermission}, files), os.ErrPermission)
+}
+
+func TestZipPublication(t *testing.T) {
+	t.Parallel()
+	for _, rooted := range []bool{false, true} {
+		name := "plain"
+		if rooted {
+			name = "rooted"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			dst := filepath.Join(base, "saved.zip")
+			src := filepath.Join(base, "empty")
+			require.NoError(t, os.Mkdir(src, 0700))
+			require.NoError(t, os.WriteFile(dst, []byte("previous"), 0600))
+			if rooted {
+				require.Error(t, ArchiveInRoot(t.Context(), base, src, dst))
+			} else {
+				require.Error(t, Archive(t.Context(), src, dst))
+			}
+			data, err := os.ReadFile(dst)
+			require.NoError(t, err)
+			assert.Equal(t, "previous", string(data))
+			entries, err := os.ReadDir(base)
+			require.NoError(t, err)
+			assert.Len(t, entries, 2)
+		})
+	}
+}
+
+func TestZipLiteralSource(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	for _, name := range []string{"data[1]", "data1"} {
+		require.NoError(t, os.WriteFile(filepath.Join(base, name), []byte(name), 0600))
+	}
+	dst := filepath.Join(base, "out.zip")
+	require.NoError(t, ArchiveInRoot(t.Context(), base, filepath.Join(base, "data[1]"), dst))
+	z, err := zip.OpenReader(dst)
+	require.NoError(t, err)
+	defer z.Close()
+	require.Len(t, z.File, 1)
+	assert.Equal(t, "data[1]", z.File[0].Name)
+}
+
+func TestZipInRootRelative(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(base, "src"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "src", "data"), []byte("value"), 0600))
+	require.NoError(t, ArchiveInRoot(t.Context(), base, "src", "out.zip"))
+	z, err := zip.OpenReader(filepath.Join(base, "out.zip"))
+	require.NoError(t, err)
+	defer z.Close()
+	require.Len(t, z.File, 1)
+	assert.Equal(t, "data", z.File[0].Name)
+}
+
+func TestZipPublicationFailures(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	require.NoError(t, os.WriteFile(src, []byte("source"), 0600))
+	dst := filepath.Join(base, "out.zip")
+	require.NoError(t, os.WriteFile(dst, []byte("previous"), 0600))
+	root, err := os.OpenRoot(base)
+	require.NoError(t, err)
+	defer root.Close()
+	files, err := zipSource(t.Context(), root, "src")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, publishZip(ctx, root, "out.zip", files), context.Canceled)
+	require.NoError(t, os.Mkdir(filepath.Join(base, "dir"), 0700))
+	require.Error(t, publishZip(t.Context(), root, "dir", files))
+	require.NoError(t, os.WriteFile(src, []byte("changed"), 0600))
+	require.ErrorContains(t, publishZip(t.Context(), root, "out.zip", files), "size changed")
+	_, err = MakeZipArchiveWithGlobs(t.Context(), dst, filepath.Join(base, "absent*"))
+	require.Error(t, err)
+	data, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	assert.Equal(t, "previous", string(data))
+	entries, err := os.ReadDir(base)
+	require.NoError(t, err)
+	assert.Len(t, entries, 3)
 }
