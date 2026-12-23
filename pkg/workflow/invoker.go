@@ -198,8 +198,8 @@ func (inv *Invoker) run(iv invocation) {
 }
 
 // attemptKey identifies one attempt of one step for the inflight and done
-// sets. Dispatch, markDone and the tests must all build it here: two spellings
-// that drift apart would make the completed-attempt guard silently miss.
+// sets and the function-facing attempt header. Use one spelling throughout.
+// Changing this encoding across releases would break replay deduplication.
 //
 // The region instance is part of the key: every Parallel/Map region starts
 // fresh branch mini-runs, so successive regions (or one region re-entered by
@@ -286,14 +286,22 @@ func (inv *Invoker) execute(iv invocation) outcome {
 		return outcome{errorType: fv1.WorkflowErrFunctionError, cause: causeOf(err)}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	// Idempotency contract: functions dedup on (run, attempt).
+	// An attempt number is local to a state and branch instance. Send
+	// the stable identity used by Dispatch, including the region.
+	req.Header.Set("X-Fission-Workflow-Attempt-Key", attemptKey(iv))
 	req.Header.Set("X-Fission-Workflow-Run", iv.runUID)
 	req.Header.Set("X-Fission-Workflow-Attempt", strconv.Itoa(int(iv.attempt)))
 	if iv.branch != "" {
 		req.Header.Set("X-Fission-Workflow-Branch", iv.branch)
 	}
 
+	// The step deadline and shutdown context cover the entire exchange,
+	// including reads after the function has flushed its headers.
 	resp, err := inv.client.Do(req)
+	if err == nil {
+		defer resp.Body.Close()
+		body, err = io.ReadAll(io.LimitReader(resp.Body, maxResultBytes+1))
+	}
 	if err != nil {
 		if inv.baseCtx.Err() != nil {
 			// Process shutdown, not a step timeout: a pod restart must never
@@ -303,11 +311,6 @@ func (inv *Invoker) execute(iv invocation) outcome {
 		if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			return outcome{errorType: fv1.WorkflowErrTimeout, cause: causeOf(err)}
 		}
-		return outcome{errorType: fv1.WorkflowErrFunctionError, cause: causeOf(err)}
-	}
-	defer resp.Body.Close()
-	body, err = io.ReadAll(io.LimitReader(resp.Body, maxResultBytes+1))
-	if err != nil {
 		return outcome{errorType: fv1.WorkflowErrFunctionError, cause: causeOf(err)}
 	}
 	if len(body) > maxResultBytes {
@@ -395,7 +398,7 @@ func (inv *Invoker) appendResult(iv invocation, res outcome) (int64, error) {
 				return 0, err
 			}
 		} else if len(nextDoc) > spillThreshold {
-			ref, err := spill(inv.baseCtx, inv.kv, iv.namespace, iv.runKey.Name, spillKeyPrefix(iv.branch, iv.state), iv.attempt, nextDoc)
+			ref, err := runWriter{inv.kv, inv.el, inv.logger}.spill(inv.baseCtx, iv.namespace, iv.runKey.Name, iv.runUID, nextDoc)
 			if err != nil {
 				return 0, err
 			}
@@ -449,15 +452,6 @@ func resultGuard(region, branch, state string, attempt int32) func(Event) bool {
 	}
 }
 
-// spillKeyPrefix scopes spill keys per branch; the main flow keeps the
-// phase-2 key shape.
-func spillKeyPrefix(branch, state string) string {
-	if branch == "" {
-		return state
-	}
-	return branch + "/" + state
-}
-
 // appendGuarded CAS-appends ev at expectedSeq; on conflict it re-reads the
 // tail and drops silently if any event matches the guard (the race was
 // decided by someone else — expected, not an error), otherwise retries at
@@ -465,6 +459,9 @@ func spillKeyPrefix(branch, state string) string {
 // own seq when appended, the deciding event's seq when dropped, or the head
 // of a trimmed stream — a fold that reaches it has seen the outcome.
 func appendGuarded(ctx context.Context, el statestore.EventLog, stream string, expectedSeq int64, ev Event, dropIf func(Event) bool) (int64, error) {
+	if expectedSeq < 0 {
+		return 0, fmt.Errorf("invalid guarded append sequence %d", expectedSeq)
+	}
 	se, err := encodeEvent(ev)
 	if err != nil {
 		return 0, err
@@ -478,17 +475,25 @@ func appendGuarded(ctx context.Context, el statestore.EventLog, stream string, e
 			return 0, err
 		}
 		// Walk the events we lost to; drop if the race is already decided.
-		sawAny := false
+		if head < expectedSeq {
+			return 0, fmt.Errorf("stream head %d behind expected sequence %d", head, expectedSeq)
+		}
 		for seq := expectedSeq; seq < head; {
 			events, err := el.Read(ctx, stream, seq, readBatch)
 			if err != nil {
 				return 0, err
 			}
 			if len(events) == 0 {
-				break
+				// Cleanup can trim the tail between any two pages.
+				// Never append to a stream with missing events.
+				return head, nil
 			}
-			sawAny = true
 			for _, raced := range events {
+				if raced.Seq != seq+1 {
+					// A partial trim can hide a terminal or the winning
+					// result even when a later event is still readable.
+					return head, nil
+				}
 				decoded, err := decodeEvent(raced)
 				if err != nil {
 					return 0, err
@@ -498,13 +503,6 @@ func appendGuarded(ctx context.Context, el statestore.EventLog, stream string, e
 				}
 				seq = raced.Seq
 			}
-		}
-		if !sawAny && head > 0 {
-			// head > 0 with an empty walk means the stream was TRIMMED —
-			// the run is deleted and cleanup already ran. Appending would
-			// recreate rows in a reclaimed stream with no CR to ever clean
-			// them; drop instead.
-			return head, nil
 		}
 		expectedSeq = head
 	}
