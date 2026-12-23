@@ -1,0 +1,4 @@
+workflowwait-reuse:W34IndependentWait
+workflowwait-restore:W34IndependentWait
+workflowwait-head:W35StableWait
+workflowwait-legacy:W36NoEarlyWake

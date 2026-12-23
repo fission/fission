@@ -88,9 +88,15 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 		return nil, err
 	}
 
+	var conflictHead int64
 	for {
 		if err := e.foldTail(ctx, stream, s, deref); err != nil {
 			return nil, err
+		}
+		// Trim preserves the head but removes the payloads. A stale
+		// reconcile cannot catch up by issuing the same append forever.
+		if s.LastSeq < conflictHead {
+			return nil, fmt.Errorf("stream %s missing events through sequence %d after conflict", stream, conflictHead)
 		}
 		// Every dispatch from here on is computed from this fold or a newer
 		// one, so completion records it has consumed are no longer needed.
@@ -112,6 +118,20 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 			return s, nil
 
 		case actInvoke, actArmTimer:
+			// Dispatch has no append CAS. Validate the entire batch against
+			// the durable head before starting work. A concurrent cleanup
+			// can remove the terminal payload but cannot lower the head.
+			head, err := e.el.Head(ctx, stream)
+			if err != nil {
+				return nil, fmt.Errorf("checking %s before dispatch: %w", stream, err)
+			}
+			if head < s.LastSeq {
+				return nil, fmt.Errorf("stream %s head %d is behind folded seq %d", stream, head, s.LastSeq)
+			}
+			if head > s.LastSeq {
+				conflictHead = head
+				continue
+			}
 			// Pure dispatches — a parallel region may carry several; process
 			// them ALL, then wait for wakes (decide sorts appends first, so
 			// reaching here means no append is pending).
@@ -122,7 +142,7 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 						return nil, err
 					}
 				case actArmTimer:
-					if err := e.armTimer(ctx, run, a); err != nil {
+					if err := e.armTimer(ctx, run, a, s.LastSeq); err != nil {
 						return nil, err
 					}
 				}
@@ -152,7 +172,10 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 			ev = joined
 
 		case actCompleteRun:
-			ev = Event{Type: EvRunSucceeded, Output: s.Doc, OutputRef: s.DocRef}
+			ev, err = e.successEvent(ctx, run, s.Doc, s.DocRef)
+			if err != nil {
+				return nil, err
+			}
 		case actFailRun:
 			ev = Event{Type: EvRunFailed, ErrorType: s.PendingError, Cause: s.Cause}
 		case actCancelRun:
@@ -174,6 +197,7 @@ func (e *Engine) Reconcile(ctx context.Context, run *fv1.WorkflowRun, fetch spec
 					// spinning the reconcile worker forever.
 					return nil, fmt.Errorf("stream %s head %d is behind folded seq %d (stale checkpoint or trimmed stream)", stream, head, s.LastSeq)
 				}
+				conflictHead = head
 				continue // someone else advanced the log; re-read and replan
 			}
 			return nil, err
@@ -245,7 +269,7 @@ func (e *Engine) assembleJoin(ctx context.Context, run *fv1.WorkflowRun, s *RunS
 		return Event{}, fmt.Errorf("encoding join output: %w", err)
 	}
 	if len(raw) > spillThreshold {
-		ref, err := spill(ctx, e.kv, run.Namespace, run.Name, s.Current+"-join", 0, raw)
+		ref, err := runWriter{e.kv, e.el, e.logger}.spill(ctx, run.Namespace, run.Name, string(run.UID), raw)
 		if err != nil {
 			return Event{}, err
 		}
@@ -279,18 +303,14 @@ func (e *Engine) appendAt(ctx context.Context, stream string, expectedSeq int64,
 }
 
 // FailUnstartable terminally fails a run that can never start (e.g. its
-// Workflow does not exist past the GitOps-ordering grace). Guarded like
-// every other append: an existing terminal wins.
+// Workflow does not exist past the GitOps-ordering grace). The lookup
+// observed an empty stream. Any intervening decision supersedes it.
 func (e *Engine) FailUnstartable(ctx context.Context, run *fv1.WorkflowRun, cause string) error {
-	stream := streamName(run)
-	head, err := e.el.Head(ctx, stream)
-	if err != nil {
-		return err
-	}
 	ev := Event{Type: EvRunFailed, ErrorType: fv1.WorkflowErrPermanentError, Cause: causeOf(fmt.Errorf("%s", cause))}
-	_, err = appendGuarded(ctx, e.el, stream, head, ev, func(raced Event) bool {
-		return isTerminalEvent(raced.Type)
-	})
+	_, err := e.appendAt(ctx, streamName(run), 0, ev)
+	if errors.Is(err, statestore.ErrVersionConflict) {
+		return nil
+	}
 	return err
 }
 
@@ -298,17 +318,29 @@ func (e *Engine) FailUnstartable(ctx context.Context, run *fv1.WorkflowRun, caus
 // the message is unsettled; if a message is ever lost to the DLQ the next
 // resync re-arms (dedup only spans not-yet-settled messages) — the DLQ is
 // not drained, timer loss heals via resync.
-func (e *Engine) armTimer(ctx context.Context, run *fv1.WorkflowRun, act action) error {
+func (e *Engine) armTimer(ctx context.Context, run *fv1.WorkflowRun, act action, armedAt int64) error {
 	body, err := json.Marshal(timerMsg{
-		Namespace: run.Namespace, Name: run.Name, UID: string(run.UID),
+		Namespace: run.Namespace, Name: run.Name, UID: string(run.UID), ArmedAt: armedAt,
 		Branch: act.branch, Region: act.region, State: act.state, Attempt: act.attempt,
 	})
 	if err != nil {
 		return err
 	}
+	// Keep initial wait and task retry keys stable across upgrades. A closed region
+	// can leave a timer queued when Catch starts a new region with the
+	// same branch index, task name and attempt.
+	key := fmt.Sprintf("%s/%s/%s/%d", run.UID, act.branch, act.state, act.attempt)
+	if act.region != "" {
+		key += "/" + act.region
+	}
+	// The previous delivery may still be leased after its event commits.
+	// Using armedAt here would duplicate timers on every sibling event.
+	if act.lastWaitSeq != 0 {
+		key += "/wait/" + strconv.FormatInt(act.lastWaitSeq, 10)
+	}
 	_, err = e.q.Enqueue(ctx, timerQueue, statestore.Message{Body: body}, statestore.EnqueueOptions{
 		Delay:    act.delay,
-		DedupKey: fmt.Sprintf("%s/%s/%s/%d", string(run.UID), act.branch, act.state, act.attempt),
+		DedupKey: key,
 	})
 	if err != nil {
 		return fmt.Errorf("arming timer for %s/%d: %w", act.state, act.attempt, err)

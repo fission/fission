@@ -60,6 +60,9 @@ func TestDecodeEventUnknownTypeFailsLoud(t *testing.T) {
 
 	_, err = decodeEvent(statestore.Event{Type: string(EvRunStarted), Payload: []byte(`{not json`)})
 	require.Error(t, err)
+
+	_, err = decodeEvent(statestore.Event{Type: string(EvRunStarted), Payload: []byte(`{"type":"RunCancelled"}`)})
+	require.ErrorContains(t, err, "payload")
 }
 
 func TestStreamName(t *testing.T) {

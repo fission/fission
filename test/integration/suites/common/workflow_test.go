@@ -9,6 +9,7 @@ package common_test
 import (
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -217,6 +218,14 @@ spec:
 	require.NotNil(t, run.Status.Output)
 	assert.Contains(t, string(run.Status.Output.Raw), `"hops":3`,
 		"each of the three states must have seen its predecessor's output")
+	var output struct {
+		Keys []string `json:"keys"`
+	}
+	require.NoError(t, json.Unmarshal(run.Status.Output.Raw, &output))
+	require.Len(t, output.Keys, 3)
+	assert.NotEqual(t, output.Keys[0], output.Keys[1])
+	assert.NotEqual(t, output.Keys[0], output.Keys[2])
+	assert.NotEqual(t, output.Keys[1], output.Keys[2])
 	assert.True(t, meta.IsStatusConditionTrue(run.Status.Conditions, fv1.WorkflowRunConditionAccepted))
 
 	// history + describe read back through the head's signed endpoint.
@@ -267,9 +276,9 @@ spec:
         - startAt: a
           states:
             a: {type: Task, function: {name: %[1]s}, end: true}
-        - startAt: b
+        - startAt: a
           states:
-            b: {type: Task, function: {name: %[1]s}, end: true}
+            a: {type: Task, function: {name: %[1]s}, end: true}
       next: done
     done: {type: Succeed}
 `, fnName, wfName)
@@ -291,6 +300,15 @@ spec:
 	// once, so both outputs carry "hops":1.
 	assert.Equal(t, 2, strings.Count(string(run.Status.Output.Raw), `"hops":1`),
 		"the join is the ordered array of both branch outputs")
+
+	var branches []struct {
+		Keys []string `json:"keys"`
+	}
+	require.NoError(t, json.Unmarshal(run.Status.Output.Raw, &branches))
+	require.Len(t, branches, 2)
+	require.Len(t, branches[0].Keys, 1)
+	require.Len(t, branches[1].Keys, 1)
+	assert.NotEqual(t, branches[0].Keys[0], branches[1].Keys[0])
 
 	hist := ns.CLICaptureStdout(t, ctx, "workflow", "runs", "history", "--name", runName)
 	assert.Contains(t, hist, "BranchesJoined", "the region joined")
@@ -402,4 +420,36 @@ func TestWorkflowRunAdmission(t *testing.T) {
 	created.Spec.WorkflowRef = "something-else"
 	_, err = runs.Update(ctx, created, metav1.UpdateOptions{})
 	require.Error(t, err, "spec mutation must be rejected at admission")
+}
+
+// A legal graph can have a terminal path that this input never takes.
+// The controller must still publish the failure while folding RunStarted.
+func TestWorkflowEngineChoiceCycle(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	t.Cleanup(cancel)
+	f := framework.Connect(t)
+	ns := f.NewTestNamespace(t)
+	name := "wf-choice-" + ns.ID
+	createWorkflow(t, ctx, f, ns, name, fmt.Sprintf(`
+apiVersion: fission.io/v1
+kind: Workflow
+metadata:
+  name: %s
+spec:
+  startAt: route
+  states:
+    route:
+      type: Choice
+      choices:
+        - {variable: "$.exit", isPresent: true, next: done}
+      default: route
+    done: {type: Succeed}
+`, name))
+	out := ns.CLICaptureStdout(t, ctx, "workflow", "run", "--name", name)
+	runs := f.FissionClient().CoreV1().WorkflowRuns(ns.Name)
+	run := waitForTerminalRun(t, ctx, runs, startedRunName(t, out))
+	require.Equal(t, fv1.WorkflowRunFailed, run.Status.Phase)
+	assert.Equal(t, fv1.WorkflowErrPermanentError, run.Status.ErrorType)
+	assert.Contains(t, run.Status.Cause, "cycle")
 }

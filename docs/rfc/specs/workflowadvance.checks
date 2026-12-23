@@ -1,0 +1,3 @@
+workflowadvance-choice:W18NoRepeatedTransition
+workflowadvance-catch:W18NoRepeatedTransition
+workflowadvance-state:W19AllowChangedInput

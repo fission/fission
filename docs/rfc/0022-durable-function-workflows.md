@@ -208,21 +208,55 @@ The reconcile loop is a pure fold:
 
 1. Load the fold **checkpoint** (folded machine state + last-consumed seq, a KV entry at `Scope{Namespace: ns, Owner: "workflowrun/<name>", Keyspace: "checkpoint"}`), then `Read` only the stream tail past it and fold forward — re-folding a whole stream on every tick is O(events) and a 1000-item Map would re-fold 1000+ branch events per reconcile.
    Checkpoints are refreshed opportunistically (every N events); losing one only costs a longer re-fold, never correctness.
+   Replay requires consecutive sequence numbers.
+   A worker that loses an append race stops if a missing event could hide a terminal event or an earlier result.
 2. Compute the next actions (schedule step, complete run, arm timer).
 3. For each action, `Append` a `StepScheduled{state, attempt, inputHash}` event with `expectedSeq` = the fold's last seq.
    A concurrent writer loses the CAS and simply re-reconciles — **correctness never depends on leader election**; the deployment still runs a single replica in v1 for simplicity (leader election can be added for HA later, purely as an optimization).
+   Before sending a batch of invocations or timers, the engine checks that the stream head still matches the folded sequence.
+   If the head advanced, the engine reads the new events and decides again.
+   If cleanup removed those events, the engine stops the reconcile.
+   Cancellation after this check can still race with delivery.
 4. The invocation worker pool (above — never the reconciler) invokes the function: POST to the router internal listener at `utils.UrlForFunction(name, namespace)` (which folds the default namespace — never hand-build the path), signed with the `ServiceRouterInternal` HMAC key derived from `FISSION_INTERNAL_AUTH_SECRET`, exactly like the timer/mqtrigger publishers.
    Request body = the state's shaped input; per-step `Timeout` on the request context.
 5. The worker `Append`s `StepSucceeded{outputRef}` or `StepFailed{errorType, cause}` (classified per the error model above) with CAS again, and pushes the wake channel; the next reconcile continues the fold.
 
-Crash safety: if the controller dies between `StepScheduled` and the completion event, restart re-reads the log, sees a scheduled-but-unfinished step, and re-invokes it — hence at-least-once, hence documented idempotency expectations (`X-Fission-Workflow-Run` + `X-Fission-Workflow-Attempt` headers are sent so functions can dedup).
+If the controller stops after `StepScheduled` and before the result event, the next controller can invoke the same attempt again.
+Functions that need to suppress duplicate deliveries can use `X-Fission-Workflow-Attempt-Key` as an opaque key.
+Record this key atomically with the effect and retain the result so a repeated delivery can return it.
+The key identifies the run UID, region instance, branch, state and attempt number.
+A policy retry starts a new attempt with a different key.
+For effects that must occur only once across retries, use a business identifier that spans attempts.
+
+The existing `X-Fission-Workflow-Run`, `X-Fission-Workflow-Attempt` and optional `X-Fission-Workflow-Branch` headers remain available.
+They cannot distinguish two states that call the same function or a later visit to the same parallel region.
+Older controllers omit the new header.
+During a rolling upgrade, use an application key if you need to deduplicate across controller versions.
 Retry policy failures append `StepFailed` and either reschedule (attempt+1, backoff delay via a Queue message, below) or route through `Catch`; exhausted retries with no catch fail the run.
 Large step outputs (> 64KiB) are stored as a KV entry (`Scope{Namespace: ns, Owner: "workflowrun/<name>", Keyspace: "io"}`, matching RFC-0021's `<kind>/<name>` owner format) and referenced from the event, keeping the log lean.
 
+The same size limit applies to successful runs that return their input or a caught error directly.
+The controller stores large results before appending the success event.
+When rebuilding status from an older event with a large inline result, it stores the result without rewriting history.
+One status update publishes the phase, timestamps, output or reference, and acceptance condition.
+
 ### Timers, waits, and backoff
+
+The run deadline uses the timestamp and timeout snapshot from the start event.
+An unfinished run requests its next check by that deadline, even during a long wait or a status retry.
+If the deadline passes during a status write, the controller requests an immediate check.
+The engine treats the deadline as expired at equality and preserves outcomes already reached by the fold.
+Queue delays and storage outages can delay the actual check.
 
 Wait states and retry backoffs must not hold goroutines or in-memory timers (they would die with the pod).
 Both enqueue a delayed message on statestore Queue `wf-timers` (`EnqueueOptions.Delay`); the controller runs a small lease loop that turns fired messages into `TimerFired` events (CAS-appended), which the fold consumes.
+Each machine records the event sequence of its most recent completed wait.
+Later wait keys include this sequence so a pending acknowledgment cannot suppress a new visit.
+Progress in a sibling branch leaves the key unchanged.
+When a checkpoint records a completed wait without its sequence, the engine rebuilds the state from history.
+A legacy timer without an arm sequence cannot distinguish an earlier visit from a duplicate delivery.
+If history already contains a matching fire, the worker discards that message.
+A new controller can then arm a fresh timer on resync, which can extend the wait during an upgrade.
 `Wait` with `robfig/cron`-style absolute schedules is not in v1; only durations (the timer subsystem remains the cron owner).
 
 ### Parallel and Map
@@ -239,8 +273,17 @@ The parallel-region protocol is modeled in [`specs/workflowbranch.tla`](specs/wo
 
 - `fission workflow runs cancel --name <run>` sets the metadata annotation `fission.io/cancel-requested` on the run → controller appends `RunCancelled`, stops scheduling, and lets in-flight invocations finish (no function kill signal exists; documented).
 - History GC: a retention sweeper trims streams for finished runs past `HistoryRetention` via `EventLog.Trim`, and a `WorkflowRun` TTL (like Job `ttlSecondsAfterFinished`) deletes old run CRs.
-- **A finalizer on `WorkflowRun` trims the run's stream and deletes its KV scopes (io, checkpoint) before the CR is deleted** — whether by TTL, `kubectl delete`, or namespace deletion.
-  This guarantees no orphaned run history by construction; RFC-0027 had to defer exactly this problem (a published-but-never-consumed topic has no CR to hang cleanup on, and `EventLog` has no stream listing) — workflows have the CR, so the hole never opens.
+- **A finalizer on `WorkflowRun` trims the stream and deletes the run's output and checkpoint keys before Kubernetes deletes the CR.**
+  New checkpoint and output keys start with `uid/<run-uid>/` so late cleanup can distinguish a replacement with the same name.
+  Older output references remain readable.
+  On upgrade, the engine replays history if only an old checkpoint is available.
+  Upgrade all cleanup workers before reusing run names because older workers delete the entire name-based scope.
+  The sweeper adds a missing finalizer before requesting deletion and uses the observed UID and resource version as preconditions.
+  Equal finish times are ordered by ascending run name so replicas retain the same runs.
+  After writing a checkpoint or large output, the worker reads one event from the start of the run.
+  If the stream is empty, cleanup has trimmed it and the worker removes its own key.
+  If the read fails, the worker keeps the data because another worker can already reference it.
+  A worker crash or storage failure during this check can leave an unreferenced key for the old UID.
   Precisely: `EventLog.Trim` reclaims every event payload, but the stream-head marker (one tiny row per deleted run) remains — an `EventLog.DeleteStream` capability is an RFC-0021 follow-up, not a growing leak.
 
 ### CLI
