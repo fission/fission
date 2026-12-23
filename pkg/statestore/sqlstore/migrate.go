@@ -85,7 +85,33 @@ func (d Dialect) migrations() []migration {
 				)`,
 			},
 		},
+		{version: 3, stmts: d.purgeSchema()},
 	}
+}
+
+// Keep the invalidation in the database so older writers also cancel
+// pending cleanup during a rolling upgrade. New rows start unmarked.
+func (d Dialect) purgeSchema() []string {
+	stmts := []string{
+		`ALTER TABLE state_kv ADD COLUMN purge_mark TEXT`,
+		`CREATE INDEX state_kv_purge ON state_kv (namespace, owner, keyspace, purge_mark) WHERE purge_mark IS NOT NULL`,
+	}
+	if d.Name == "postgres" {
+		return append(stmts,
+			`CREATE FUNCTION state_kv_clear_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   NEW.purge_mark := NULL;
+   RETURN NEW;
+ END;
+ $$`,
+			`CREATE TRIGGER state_kv_clear_mark BEFORE UPDATE OF value, version, expires_at ON state_kv
+ FOR EACH ROW WHEN (OLD.purge_mark IS NOT NULL) EXECUTE FUNCTION state_kv_clear_mark()`)
+	}
+	return append(stmts, `CREATE TRIGGER state_kv_clear_mark AFTER UPDATE OF value, version, expires_at ON state_kv
+ WHEN OLD.purge_mark IS NOT NULL BEGIN
+   UPDATE state_kv SET purge_mark = NULL WHERE namespace = NEW.namespace AND owner = NEW.owner
+     AND keyspace = NEW.keyspace AND key = NEW.key;
+ END`)
 }
 
 // migrate applies any not-yet-applied migrations. On Postgres the dialect's

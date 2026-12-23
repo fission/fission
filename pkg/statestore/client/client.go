@@ -216,6 +216,21 @@ func (c *Client) List(ctx context.Context, s statestore.Scope, prefix string, pa
 	return statestore.KeyPage{Keys: resp.Keys, Next: resp.Next}, nil
 }
 
+func (c *Client) MarkForPurge(ctx context.Context, s statestore.Scope) (string, error) {
+	var resp httpapi.KVMarkResp
+	if err := postJSON(c, ctx, httpapi.PathKVMarkForPurge, httpapi.KVMarkReq{Scope: s}, &resp); err != nil {
+		return "", err
+	}
+	if resp.Mark == nil {
+		return "", errors.New("statestore/client: missing purge mark in response")
+	}
+	return *resp.Mark, nil
+}
+
+func (c *Client) DeleteMarked(ctx context.Context, s statestore.Scope, mark string) error {
+	return postNoResponse(c, ctx, httpapi.PathKVDeleteMarked, httpapi.KVDeleteMarkedReq{Scope: s, Mark: mark})
+}
+
 // --- EventLog ---
 
 func (c *Client) Append(ctx context.Context, stream string, expectedSeq int64, events []statestore.Event) (int64, error) {

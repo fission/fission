@@ -254,6 +254,9 @@ func (s *Store) DeadLetters(_ context.Context, queue string, page statestore.Pag
 	q.leaseExpirations += q.reapExpired(time.Now(), s.maxAttempts)
 	var dead []statestore.DeadMessage
 	for _, m := range q.msgs {
+		if page.DeadLetterID != "" && m.id != page.DeadLetterID {
+			continue
+		}
 		if m.state != qDead || (page.Token != "" && m.id <= page.Token) {
 			continue
 		}

@@ -173,9 +173,34 @@ Sticky routing changes endpoint *selection order* only for opted-in functions on
 - Sticky phase: distribution test (N keys over M pods, HRW balance within tolerance), pod-kill reshuffle affects only the killed pod's keys, `-race` on the resolver path under churn (the gorilla-Methods-style build-vs-serve races live here).
 - RFC-0020 bench: state-API latency scenario (target p99 < 5ms in-cluster, measured in both embedded mode and against an external Postgres) and sticky cache-hit-rate scenario.
 
+## Keyspace lifecycle on function delete
+
+The state service normally purges the keyspace before releasing the Function finalizer.
+Set `fission.io/state-retain: "true"` before deletion to keep the data.
+The worker resumes a marked batch or marks up to 500 live keys with a fresh token.
+Workers can share a batch so that they do not invalidate each other’s work.
+The store never adds keys to an existing batch.
+It then lists Functions directly from Kubernetes in the same namespace.
+It checks the deleting UID, generation, keyspace, finalizer and retention annotation, and skips deletion if another live Function claims the keyspace.
+The store deletes only keys that still have this token.
+Each write clears the token, including a write that reuses version one after deletion or expiry.
+A retry can finish an abandoned batch after a new ownership check.
+An ownership lookup or store failure keeps the finalizer for retry.
+Kubernetes and the key store do not share a transaction.
+A new claim after the ownership check protects new writes but can still lose unchanged keys on that page.
+For a handoff, set retention before deleting the old Function.
+
+Upgrade the state store before the state service.
+The internal HTTP API adds `POST /v1/kv/mark-for-purge` and `POST /v1/kv/delete-marked`.
+A store without these operations can delay Function deletion.
+Only an explicit empty string in `mark` confirms that no live keys remain.
+If the field is missing or null, the controller keeps the finalizer and retries.
+SQL migration 3 adds a nullable mark and a trigger that clears it even for earlier writers.
+Older cleanup workers can still delete unconditionally.
+Wait for all state service replicas to finish the upgrade before relying on this protection.
+
 ## Open questions
 
-- **Keyspace lifecycle on function delete.** A keyspace outlives nothing automatically today — deleting a stateful `Function` leaves its keys in the store. The keyspace defaults to the function name but is explicit precisely so a rename does not orphan data, which means delete cannot blindly purge. Leaning: a Function finalizer that, on delete, either purges the keyspace (default) or leaves it for an explicit `--keep-state` / operator retention policy; either way the decision must be a deliberate design element in phase 1, not an afterthought (an unbounded orphaned keyspace is a namespace-budget leak). Prefix-delete needs the same `List`+`Delete` primitives the abuse-prone `List` endpoint exposes, so the two questions are linked.
 - Admin/global access model for `fission fn state` when authentication is disabled (leaning: require the internal auth secret path, refuse otherwise — fail closed like MCP).
 - Whether `Backend: redis` selection is per-function (as drafted) or per-namespace policy (operator-controlled); per-function is more flexible, per-namespace easier to reason about for capacity.
 - Key listing pagination limits and whether `List` is even exposed to functions in v1 (needed for cleanup patterns, but it is the most abusable endpoint).

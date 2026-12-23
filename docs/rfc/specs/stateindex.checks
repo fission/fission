@@ -1,0 +1,4 @@
+stateindex-manager:ReadyHasClaim
+stateindex-failed:ReadyHasClaim
+stateindex-early:KeepNewerClaim
+stateindex-parallel:KeepNewerClaim

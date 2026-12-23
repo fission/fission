@@ -6,6 +6,7 @@ package sqlstore
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 
@@ -36,20 +37,91 @@ func (k *kvStore) Get(ctx context.Context, sc statestore.Scope, key string) (sta
 	return statestore.Value{Data: data, Version: version}, nil
 }
 
-// Set implements statestore.KVStore with the CAS-on-version semantics (an absent
-// or expired key is version 0).
-//
-// Each case is a SINGLE atomic statement so there is no read-then-write window:
-// under Postgres READ COMMITTED a concurrent writer would otherwise pass a stale
-// version check and lose the update (SQLite's single writer hides it, but the
-// contract must hold on both). The row lock the UPDATE/upsert takes serializes
-// concurrent CAS on the same key, and the WHERE re-check on the committed row is
-// what makes CAS linearizable (invariant K1).
-func (k *kvStore) Set(ctx context.Context, sc statestore.Scope, key string, val []byte, o statestore.SetOptions) error {
-	return k.setOn(ctx, k.s.db, sc, key, val, o)
+// lockKey waits for the committed row before the caller samples the clock.
+// A missing row cannot be locked. For a write that can create a key, reserve
+// its unique index entry with an expired row inside this transaction. The
+// caller replaces it on success and rolls it back on error.
+func lockKey(ctx context.Context, tx *sql.Tx, sc statestore.Scope, key string, reserve bool) error {
+	args := []any{sc.Namespace, sc.Owner, sc.Keyspace, key}
+	for {
+		var version int64
+		err := tx.QueryRowContext(ctx, `SELECT version FROM state_kv
+			WHERE namespace = $1 AND owner = $2 AND keyspace = $3 AND key = $4 FOR UPDATE`, args...).Scan(&version)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if !reserve {
+			return statestore.ErrVersionConflict
+		}
+		result, err := tx.ExecContext(ctx, `INSERT INTO state_kv
+			(namespace, owner, keyspace, key, value, version, expires_at)
+			VALUES ($1, $2, $3, $4, ''::bytea, 0, 0) ON CONFLICT DO NOTHING`, args...)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n == 1 {
+			return err
+		}
+		// Another insert won. READ COMMITTED gives the next lookup a new snapshot.
+	}
 }
 
-// setOn is Set against e (the pool or a transaction), so SetCounted can run
+// tryPermanentSet avoids a transaction when neither side has an expiry.
+// PostgreSQL checks the predicate on the locked row. Zero changed rows
+// leaves the key untouched, so the caller can use the full TTL and CAS path.
+func (k *kvStore) tryPermanentSet(ctx context.Context, sc statestore.Scope, key string, val []byte, expected *int64) (bool, error) {
+	const insert = `INSERT INTO state_kv (namespace, owner, keyspace, key, value, version)
+		VALUES ($1, $2, $3, $4, $5, 1) ON CONFLICT (namespace, owner, keyspace, key) `
+	var res sql.Result
+	var err error
+	switch {
+	case expected == nil:
+		res, err = k.s.db.ExecContext(ctx, insert+`DO UPDATE SET value = excluded.value,
+			version = state_kv.version + 1 WHERE state_kv.expires_at IS NULL`,
+			sc.Namespace, sc.Owner, sc.Keyspace, key, val)
+	case *expected == 0:
+		res, err = k.s.db.ExecContext(ctx, insert+"DO NOTHING", sc.Namespace, sc.Owner, sc.Keyspace, key, val)
+	default:
+		res, err = k.s.db.ExecContext(ctx, `UPDATE state_kv SET value = $5, version = version + 1
+			WHERE namespace = $1 AND owner = $2 AND keyspace = $3 AND key = $4
+			  AND version = $6 AND expires_at IS NULL`,
+			sc.Namespace, sc.Owner, sc.Keyspace, key, val, *expected)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Set keeps the version predicate in the write itself. PostgreSQL also
+// locks the target before computing expiry. SQLite serializes on one connection.
+func (k *kvStore) Set(ctx context.Context, sc statestore.Scope, key string, val []byte, o statestore.SetOptions) error {
+	if k.s.dialect.Name == "postgres" {
+		if o.TTL <= 0 {
+			if applied, err := k.tryPermanentSet(ctx, sc, key, val, o.IfVersion); err != nil || applied {
+				return err
+			}
+		}
+		return k.s.inTx(ctx, func(tx *sql.Tx) error {
+			if err := lockKey(ctx, tx, sc, key, o.IfVersion == nil || *o.IfVersion == 0); err != nil {
+				return err
+			}
+			return k.setOn(ctx, tx, sc, key, val, o)
+		})
+	}
+	// Even a write without a TTL must check whether the old key expired
+	// while waiting for a connection before deciding its next version.
+	conn, err := k.s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return k.setOn(ctx, conn, sc, key, val, o)
+}
+
+// setOn is Set against e (a connection or a transaction), so SetCounted can run
 // the identical statements inside its quota transaction.
 func (k *kvStore) setOn(ctx context.Context, e execer, sc statestore.Scope, key string, val []byte, o statestore.SetOptions) error {
 	now := nowNanos()
@@ -120,15 +192,21 @@ func (k *kvStore) SetCounted(ctx context.Context, sc statestore.Scope, key strin
 			return err
 		}
 
-		now := nowNanos()
+		// The quota row already serializes creators in this scope. Lock the
+		// existing key as well before checking its version and expiry.
+		query := `SELECT version, expires_at FROM state_kv
+			WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?`
+		if k.s.dialect.Name == "postgres" {
+			query += " FOR UPDATE"
+		}
 		var (
 			version int64
 			expires sql.NullInt64
 		)
-		err := tx.QueryRowContext(ctx, k.s.rebind(
-			`SELECT version, expires_at FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?`),
+		err := tx.QueryRowContext(ctx, k.s.rebind(query),
 			sc.Namespace, sc.Owner, sc.Keyspace, key,
 		).Scan(&version, &expires)
+		now := nowNanos()
 		exists := false
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -192,13 +270,29 @@ func conflictIfNoRows(res sql.Result, err error) error {
 // between a version check and the delete.
 func (k *kvStore) Delete(ctx context.Context, sc statestore.Scope, key string, ifVersion int64) error {
 	if ifVersion > 0 {
-		res, err := k.s.exec(ctx,
-			`DELETE FROM state_kv
+		remove := func(e execer) error {
+			res, err := k.s.execOn(ctx, e,
+				`DELETE FROM state_kv
 			 WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?
 			   AND version = ? AND (expires_at IS NULL OR expires_at > ?)`,
-			sc.Namespace, sc.Owner, sc.Keyspace, key, ifVersion, nowNanos(),
-		)
-		return conflictIfNoRows(res, err)
+				sc.Namespace, sc.Owner, sc.Keyspace, key, ifVersion, nowNanos(),
+			)
+			return conflictIfNoRows(res, err)
+		}
+		if k.s.dialect.Name == "postgres" {
+			return k.s.inTx(ctx, func(tx *sql.Tx) error {
+				if err := lockKey(ctx, tx, sc, key, false); err != nil {
+					return err
+				}
+				return remove(tx)
+			})
+		}
+		conn, err := k.s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		return remove(conn)
 	}
 	_, err := k.s.exec(ctx,
 		`DELETE FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ? AND key = ?`,
@@ -217,13 +311,18 @@ func (k *kvStore) List(ctx context.Context, sc statestore.Scope, prefix string, 
 		 WHERE namespace = ? AND owner = ? AND keyspace = ? AND key LIKE ? ESCAPE '\'
 		   AND key > ?` + col + ` AND (expires_at IS NULL OR expires_at > ?)
 		 ORDER BY key` + col
+	conn, err := k.s.db.Conn(ctx)
+	if err != nil {
+		return statestore.KeyPage{}, err
+	}
+	defer conn.Close()
 	args := []any{sc.Namespace, sc.Owner, sc.Keyspace, escapeLikePrefix(prefix), page.Token, nowNanos()}
 	if page.Limit > 0 {
 		// Fetch one extra row to detect whether a further page exists.
 		query += ` LIMIT ?`
 		args = append(args, page.Limit+1)
 	}
-	rows, err := k.s.query(ctx, query, args...)
+	rows, err := conn.QueryContext(ctx, k.s.rebind(query), args...)
 	if err != nil {
 		return statestore.KeyPage{}, err
 	}
@@ -245,4 +344,52 @@ func (k *kvStore) List(ctx context.Context, sc statestore.Scope, prefix string, 
 		return statestore.KeyPage{Keys: keys[:page.Limit], Next: keys[page.Limit-1]}, nil
 	}
 	return statestore.KeyPage{Keys: keys}, nil
+}
+
+func (k *kvStore) MarkForPurge(ctx context.Context, sc statestore.Scope) (string, error) {
+	for {
+		now := nowNanos()
+		var existing sql.NullString
+		err := k.s.queryRow(ctx, `SELECT purge_mark FROM state_kv
+			WHERE namespace = ? AND owner = ? AND keyspace = ?
+			AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1`,
+			sc.Namespace, sc.Owner, sc.Keyspace, now).Scan(&existing)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if existing.Valid {
+			return existing.String, nil
+		}
+
+		// Another replica can mark the same keys between SELECT and UPDATE.
+		// Test the mark on the target row as well as in the page selection.
+		mark := rand.Text()
+		result, err := k.s.exec(ctx, `UPDATE state_kv SET purge_mark = ?
+			WHERE namespace = ? AND owner = ? AND keyspace = ? AND purge_mark IS NULL AND key IN (
+				SELECT key FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ?
+				AND purge_mark IS NULL AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT ?)`,
+			mark, sc.Namespace, sc.Owner, sc.Keyspace, sc.Namespace, sc.Owner, sc.Keyspace, now, statestore.PurgePageSize)
+		if err != nil {
+			return "", err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return "", err
+		}
+		if n > 0 {
+			return mark, nil
+		}
+		// Losing a race for one page does not prove the keyspace is empty.
+	}
+}
+
+func (k *kvStore) DeleteMarked(ctx context.Context, sc statestore.Scope, mark string) error {
+	if mark == "" {
+		return statestore.ErrVersionConflict
+	}
+	_, err := k.s.exec(ctx, `DELETE FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ? AND purge_mark = ?`, sc.Namespace, sc.Owner, sc.Keyspace, mark)
+	return err
 }

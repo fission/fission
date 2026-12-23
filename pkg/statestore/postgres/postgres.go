@@ -14,8 +14,8 @@ import (
 	"database/sql"
 	"errors"
 
-	// jackc/pgx/v5/stdlib registers the "pgx" database/sql driver.
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/fission/fission/pkg/statestore"
 	"github.com/fission/fission/pkg/statestore/sqlstore"
@@ -49,10 +49,15 @@ func New(ctx context.Context, dsn string) (statestore.Capabilities, error) {
 	if dsn == "" {
 		return nil, errors.New("statestore/postgres: empty DSN")
 	}
-	db, err := sql.Open("pgx", dsn)
+	config, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
 	}
+	// CAS relies on PostgreSQL rechecking the version after a concurrent
+	// update. Queue lookups also need a fresh snapshot after taking a lock.
+	// Set this on every store connection, including implicit transactions.
+	config.RuntimeParams["default_transaction_isolation"] = "read committed"
+	db := stdlib.OpenDB(*config)
 	// Conservative pool defaults; a real deployment tunes these against its
 	// Postgres. (Env-driven tuning can be added when a consumer needs it.)
 	db.SetMaxOpenConns(10)
