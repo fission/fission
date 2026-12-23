@@ -174,7 +174,8 @@ const (
 	TimeTriggerReasonInvalidCron    = "InvalidCron" // cron failed the robfig/cron parser (CEL cannot express it)
 
 	// MessageQueueTrigger condition reasons
-	MessageQueueTriggerReasonSubscribed = "Subscribed"
+	MessageQueueTriggerReasonSubscribed      = "Subscribed"
+	MessageQueueTriggerReasonSubscribeFailed = "SubscribeFailed"
 	// MessageQueueTriggerReasonNotOwned: the head that held this trigger's
 	// subscription tore it down because a spec change moved the trigger to a
 	// different MQ type/kind — whether another head picks it up depends on that

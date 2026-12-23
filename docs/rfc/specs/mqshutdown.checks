@@ -1,0 +1,3 @@
+mqshutdown-reply:NoStrandedReply
+mqshutdown-wait:NoLostWakeup
+mqshutdown-producer:Released
