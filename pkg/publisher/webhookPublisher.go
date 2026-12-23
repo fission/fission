@@ -9,9 +9,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -45,6 +47,7 @@ type (
 		logger logr.Logger
 
 		requestChannel chan *publishRequest
+		pending        atomic.Int64
 
 		maxRetries int
 		retryDelay time.Duration
@@ -98,7 +101,6 @@ func MakeWebhookPublisher(logger logr.Logger, baseURL string) *WebhookPublisher 
 		maxRetries: 10,
 		retryDelay: 500 * time.Millisecond,
 	}
-	go p.svc()
 	return p
 }
 
@@ -132,21 +134,42 @@ func (p *WebhookPublisher) Publish(ctx context.Context, body string, headers map
 	defer span.End()
 
 	// serializing the request gives user a guarantee that the request is sent in sequence order
-	p.requestChannel <- &publishRequest{
+	p.enqueue(&publishRequest{
 		ctx:        ctx,
 		body:       body,
-		headers:    headers,
+		headers:    maps.Clone(headers),
 		method:     method,
 		target:     target,
 		retries:    p.maxRetries,
 		retryDelay: p.retryDelay,
+	})
+}
+
+// Each successful send contributes one unit of work. Concurrent senders
+// can increment in a different order from their channel sends. The count
+// controls worker ownership only. The channel determines delivery order.
+func (p *WebhookPublisher) enqueue(r *publishRequest) {
+	select {
+	case <-r.ctx.Done():
+		return
+	case p.requestChannel <- r:
+		if p.pending.Add(1) == 1 {
+			go p.svc()
+		}
 	}
 }
 
 func (p *WebhookPublisher) svc() {
 	for {
 		r := <-p.requestChannel
-		p.makeHTTPRequest(r)
+		if r.ctx.Err() == nil {
+			p.makeHTTPRequest(r)
+		}
+		// Only the transition to zero releases ownership. A racing sender
+		// either keeps this worker alive or starts the next one.
+		if p.pending.Add(-1) == 0 {
+			return
+		}
 	}
 }
 
@@ -251,12 +274,15 @@ func (p *WebhookPublisher) makeHTTPRequest(r *publishRequest) {
 		}
 	}
 
+	if r.ctx.Err() != nil {
+		return
+	}
 	// Schedule a retry, or give up if out of retries
 	r.retries--
 	if r.retries > 0 {
 		r.retryDelay *= time.Duration(2)
 		time.AfterFunc(r.retryDelay, func() {
-			p.requestChannel <- r
+			p.enqueue(r)
 		})
 	} else {
 		msg = "final retry failed, giving up"

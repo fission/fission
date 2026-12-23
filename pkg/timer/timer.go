@@ -7,6 +7,7 @@ package timer
 import (
 	"context"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -20,14 +21,17 @@ import (
 
 type (
 	Timer struct {
+		mu        sync.Mutex // guards registrations against resolver cleanup and shutdown
+		stopped   bool
+		isTenant  func(string) bool // nil with a namespace-scoped cache
 		logger    logr.Logger
 		triggers  map[types.NamespacedName]*timerTriggerWithCron
 		routerUrl string
 	}
 
 	timerTriggerWithCron struct {
-		trigger fv1.TimeTrigger
-		cron    *cron.Cron
+		cancel context.CancelFunc
+		cron   *cron.Cron
 	}
 )
 
@@ -40,52 +44,67 @@ func MakeTimer(logger logr.Logger, routerUrl string) *Timer {
 	return timer
 }
 
-// addUpdate (re)registers the cron entry for a time trigger. An existing entry
-// for the same trigger is stopped and replaced so a changed schedule takes
-// effect. Keyed by namespaced name so the reconciler can tear it down on a
-// delete (when only the name is known).
-//
-// Returns the schedule error rather than swallowing it: the reconciler stamps
-// Scheduled/Ready=True on whatever addUpdate leaves behind, so an error absorbed
-// here would surface as a trigger reported healthy that never fires.
-func (timer *Timer) addUpdate(timeTrigger *fv1.TimeTrigger) error {
-	key := types.NamespacedName{Namespace: timeTrigger.Namespace, Name: timeTrigger.Name}
-	logger := timer.logger.WithValues("trigger_name", timeTrigger.Name, "trigger_namespace", timeTrigger.Namespace)
-
-	c, err := timer.newCron(*timeTrigger, timer.routerUrl)
+// addUpdate checks membership at publication because the resolver can
+// remove a tenant while a trigger is waiting in the controller queue.
+func (timer *Timer) addUpdate(tt *fv1.TimeTrigger) (bool, error) {
+	timer.mu.Lock()
+	defer timer.mu.Unlock()
+	key := types.NamespacedName{Namespace: tt.Namespace, Name: tt.Name}
+	timer.removeLocked(key)
+	if timer.stopped || !timer.active(tt.Namespace) {
+		return false, nil
+	}
+	// A registration outlives its reconcile call. Cancel queued deliveries
+	// and retries along with the cron when this registration is removed.
+	ctx, cancel := context.WithCancel(context.Background())
+	c, err := timer.newCron(ctx, *tt, timer.routerUrl)
 	if err != nil {
-		// Drop any prior schedule: leaving the old cron running would fire the
-		// trigger on a schedule the spec no longer asks for.
-		timer.remove(key)
-		return err
+		cancel()
+		return false, err
 	}
-
-	if item, ok := timer.triggers[key]; ok {
-		if item.cron != nil {
-			item.cron.Stop()
-		}
-		item.trigger = *timeTrigger
-		item.cron = c
-		logger.V(1).Info("cron updated")
-		return nil
-	}
-	timer.triggers[key] = &timerTriggerWithCron{trigger: *timeTrigger, cron: c}
-	logger.V(1).Info("cron added")
-	return nil
+	timer.triggers[key] = &timerTriggerWithCron{cancel: cancel, cron: c}
+	return true, nil
 }
 
-// remove stops and drops the cron entry for a deleted time trigger. No-op if
-// the trigger was never registered (e.g. a delete observed before any add).
+func (timer *Timer) active(ns string) bool {
+	return timer.isTenant == nil || timer.isTenant(ns)
+}
+
 func (timer *Timer) remove(key types.NamespacedName) {
-	item, ok := timer.triggers[key]
-	if !ok {
-		return
-	}
-	if item.cron != nil {
+	timer.mu.Lock()
+	defer timer.mu.Unlock()
+	timer.removeLocked(key)
+}
+
+func (timer *Timer) removeLocked(key types.NamespacedName) {
+	if item, ok := timer.triggers[key]; ok {
+		item.cancel()
 		item.cron.Stop()
+		delete(timer.triggers, key)
+		timer.logger.V(1).Info("cron deleted", "trigger_name", key.Name, "trigger_namespace", key.Namespace)
 	}
-	delete(timer.triggers, key)
-	timer.logger.WithValues("trigger_name", key.Name, "trigger_namespace", key.Namespace).V(1).Info("cron deleted")
+}
+
+// On removal the watch predicate drops future events for this namespace,
+// including deletes. Sweep registrations directly on resolver refresh.
+func (timer *Timer) pruneInactive() bool {
+	timer.mu.Lock()
+	defer timer.mu.Unlock()
+	for key := range timer.triggers {
+		if !timer.active(key.Namespace) {
+			timer.removeLocked(key)
+		}
+	}
+	return false
+}
+
+func (timer *Timer) stopAll() {
+	timer.mu.Lock()
+	defer timer.mu.Unlock()
+	timer.stopped = true
+	for key := range timer.triggers {
+		timer.removeLocked(key)
+	}
 }
 
 // functionTargetURL builds the internal-listener URL a TimeTrigger's cron
@@ -168,7 +187,7 @@ func scheduleFor(t fv1.TimeTrigger) (cron.Schedule, error) {
 	return anchoredSchedule{interval: delay.Delay, anchor: t.CreationTimestamp.Time}, nil
 }
 
-func (timer *Timer) newCron(t fv1.TimeTrigger, routerUrl string) (*cron.Cron, error) {
+func (timer *Timer) newCron(ctx context.Context, t fv1.TimeTrigger, routerUrl string) (*cron.Cron, error) {
 	target := functionTargetURL(t)
 
 	// create one publisher per-cron timer
@@ -198,7 +217,9 @@ func (timer *Timer) newCron(t fv1.TimeTrigger, routerUrl string) (*cron.Cron, er
 		// with the addition of multi-tenancy, the users can create functions in any namespace. however,
 		// the triggers can only be created in the same namespace as the function.
 		// so essentially, function namespace = trigger namespace.
-		(timerPublisher).Publish(context.Background(), "", headers, t.Spec.Method, target)
+		if timer.active(t.Namespace) {
+			timerPublisher.Publish(ctx, "", headers, t.Spec.Method, target)
+		}
 	}))
 	c.Start()
 	timer.logger.Info("started cron for time trigger",
