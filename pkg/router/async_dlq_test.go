@@ -5,9 +5,12 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -276,4 +279,54 @@ func TestDLQShowEgressJob(t *testing.T) {
 	require.NotNil(t, resp.EgressJob)
 	assert.Equal(t, "orders", resp.EgressJob.Topic)
 	assert.Equal(t, []byte("ev-1"), resp.EgressJob.Payload, "the failed event's payload is inspectable")
+}
+
+// indexedDLQ simulates a store with the target after 100 full pages.
+// A legacy store ignores the new filter and returns ordinary pages.
+type indexedDLQ struct {
+	statestore.Queue
+	legacy bool
+	calls  int
+}
+
+func (q *indexedDLQ) DeadLetters(_ context.Context, _ string, page statestore.Page) ([]statestore.DeadMessage, error) {
+	q.calls++
+	const target = "asyncinv/10001"
+	if !q.legacy && page.DeadLetterID == target {
+		return []statestore.DeadMessage{{ID: target}}, nil
+	}
+	if q.legacy && page.Token != "" {
+		return []statestore.DeadMessage{{ID: target}}, nil
+	}
+	start, _ := strconv.Atoi(strings.TrimPrefix(page.Token, "asyncinv/"))
+	var dead []statestore.DeadMessage
+	for i := start + 1; i <= 10001 && len(dead) < page.Limit; i++ {
+		dead = append(dead, statestore.DeadMessage{ID: fmt.Sprintf("asyncinv/%05d", i)})
+	}
+	return dead, nil
+}
+
+func TestDLQShowBeyondScanLimit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+		calls  int
+	}{
+		{"exact lookup", false, 1},
+		{"older store pages", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			q := &indexedDLQ{legacy: tc.legacy}
+			ts := &HTTPTriggerSet{logger: logr.Discard(), asyncInvoker: &asyncInvoker{queue: q}}
+			rr := httptest.NewRecorder()
+			ts.dlqShow(rr, httptest.NewRequestWithContext(t.Context(), http.MethodGet, dlqPathShow+"?id=asyncinv/10001", nil))
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			var resp dlqShowResp
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+			assert.Equal(t, "asyncinv/10001", resp.ID)
+			assert.Equal(t, tc.calls, q.calls)
+		})
+	}
 }

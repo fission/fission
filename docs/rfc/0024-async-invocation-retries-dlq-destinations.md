@@ -64,7 +64,13 @@ Webhook validation: destination exclusivity, backoff bounds, a destination-chain
 - Trigger: request header `X-Fission-Invoke-Mode: async`, or `httptrigger.spec.invocationMode: async` forcing it per trigger (webhooks from third parties cannot set headers).
 - The trigger works on **both** the public HTTPTrigger path and the internal direct-function path (`/fission-function/<ns>/<name>`), so a signed direct caller — notably `fission function test --async` — can enqueue too (`functionHandler.asyncRequested`).
   The one request that must never re-enqueue is the dispatcher's own delivery, which carries `X-Fission-Invocation-Id`; that header gates it back to a synchronous proxy regardless of any other header (the replay allowlist already strips `X-Fission-*`, so this is belt-and-suspenders).
-- The router handler (a thin branch where the proxy handoff happens today, after route/auth/admission resolution so async requests still respect trigger auth) serializes `{fnRef, method, path, headers-allowlist, body, enqueueTime, depth}` and calls `Queue.Enqueue("asyncinv", msg, {DedupKey: X-Fission-Dedup-Key})`, returning `202 {"invocationId": id}` or `503` if the statestore is unreachable (fail loud, never fake-accept).
+- The router handler (a thin branch where the proxy handoff happens today, after route/auth/admission resolution so async requests still respect trigger auth) serializes `{fnRef, method, path, headers-allowlist, body, enqueueTime, depth}` and calls `Queue.Enqueue("asyncinv", msg, {DedupKey: scopedKey})`, returning `202 {"invocationId": id}` or `503` if the statestore is unreachable (fail loud, never fake-accept).
+  The router scopes a nonempty `X-Fission-Dedup-Key` to the resolved namespace, function name, and pinned version (empty for unversioned calls).
+  A retry for the same target returns the existing ID while the invocation is queued or leased.
+  A different version selected by a weighted alias starts a separate invocation.
+  Requests without a key remain independent.
+  During an upgrade, older routers use raw keys.
+  A retry across router versions can enqueue again, so handlers must tolerate redelivery.
 - Body cap enforced before buffering completes (wrap with `http.MaxBytesReader`), so oversized requests cannot balloon router memory — the same concern class the #3539/#3541 spill work handled for uploads, solved here by rejection instead of spilling.
 - Async on a non-existent function 404s at enqueue time (route resolution already happened).
 
@@ -77,7 +83,15 @@ Webhook validation: destination exclusivity, backoff bounds, a destination-chain
 - Delivery: POST to the router internal listener at `utils.UrlForFunction(...)` with the `ServiceRouterInternal` HMAC signature — byte-identical to how timer/mqtrigger publish, so executor admission, EndpointSlice resolution, and the poolmgr accounting split all apply unchanged.
   Replayed headers carry `X-Fission-Invocation-Id`, `-Attempt`, `-Depth`.
 - Settle: 2xx → `Ack`, then fire `OnSuccess`; 4xx (except 408/429) → **no retry** (permanent), `Kill(reason=http_4xx)` + `OnFailure`; 5xx/timeout/dial error → `Nack(retryAfter=backoff(attempt))` until `MaxAttempts` or `MaxAge`, then `Kill` + `OnFailure`.
-  The lease duration exceeds the function timeout so a slow-but-alive delivery is not double-sent.
+  The dispatcher receives function redirects directly and applies its retry policy to 3xx responses.
+  It does not follow the Location header.
+  The dispatcher bounds delivery by the remaining lease budget.
+  Each lease consumes one attempt even when the worker crashes before it can report the outcome.
+  If the function limit is below the queue limit, a recovery lease can exceed the function limit.
+  The dispatcher then dead-letters the message without another function call.
+  The queue records the recovery lease, while the failure destination reports the function attempt limit and a zero response status.
+  An explicit redrive resets the attempt count and preserves the original enqueue time.
+  An invocation older than MaxAge returns to the dead-letter queue without calling the function.
 - Destination envelope (Lambda-shaped):
 
 ```json
@@ -99,6 +113,9 @@ Function destinations are themselves enqueued async (depth+1); topic destination
 - **Trigger mode:** `fission route create|update --invocation-mode async` sets `httptrigger.spec.invocationMode`, forcing async for every request through that trigger (for callers that cannot set the header).
 - **DLQ:** default DLQ is the statestore dead-letter table (`Queue.DeadLetters`/`Redrive`/`Purge`), so the feature is complete with zero brokers.
   `fission function dlq list [--namespace <ns>] [--limit N]` (id, namespace, function, reason, attempts, died; pages the API so a large DLQ is fully traversed), `show --id <id>` (full envelope), `redrive --id <id>|--all` (re-enqueue with attempts reset; reports the count actually re-enqueued), `purge`.
+  The CLI lists all IDs before it sends redrive batches of up to 1,000 IDs.
+  If a batch fails, the CLI stops and reports the count confirmed by earlier batches.
+  Check the queue before retrying because the last request may have succeeded without a response.
   Served by the router admin endpoints `/v1/async/dlq/{list,show,redrive,purge}` on the **internal** listener (ClusterIP-only `svc/router-internal`), so every request is HMAC-verified (`ServiceRouterInternal`) and NetworkPolicy-gated — fail-closed by construction and independent of the public listener's optional JWT auth (which defaults off; putting the admin API on the public listener would have exposed an unauthenticated cross-namespace read/redrive/purge surface). The CLI signs with `FISSION_INTERNAL_AUTH_SECRET`, exactly as `test --async` does. Per-namespace scoping of access is a follow-up.
 
 ### Observability
@@ -117,11 +134,16 @@ Invocation id joins the RFC-0015 correlation story (one id from 202 through deli
 - A4 *(honest DLQ)*: a dead-lettered invocation carries the true reason — retries exhausted, MaxAge exceeded, or permanent 4xx — and reached the corresponding condition.
 - A5 *(conservation)*: enqueued = in-flight + acked + dead at all times.
 - A6 *(bounded chains)*: destination depth never exceeds the cap.
-- A7 *(lease covers work)*: lease duration strictly exceeds the function timeout — see below for why this is an invariant and not a tuning suggestion.
+- A7 *(lease covers work)*: the dispatcher measures the delivery window from the start of the lease request.
+  It reserves 15 seconds for settlement or half the lease for leases shorter than 30 seconds.
+  A late reply with no delivery time left goes through the retry policy without calling the function.
+  See [the lease timing model](specs/asynclease.tla).
 
 **Design-time model checking.** The dispatcher's lease/settle protocol is [`specs/queue.tla`](specs/queue.tla) (shared with RFC-0021): A2/A3/A4 are its I1/I2/I3, TLC-verified, with the negative model demonstrating A3's collapse without the lease-epoch settle guard.
 Model checking also surfaced the semantics behind A7: a delivery that *succeeds* slower than its lease has its ack correctly rejected as stale, and the retry can legitimately dead-letter work that already succeeded once.
-That is unavoidable in any at-least-once visibility-timeout queue (SQS behaves identically) — so the webhook enforces lease > function timeout at admission, delivery handlers must be idempotent (documented, with the `X-Fission-Invocation-Id` dedup key), and DLQ redrive must tolerate already-succeeded work.
+The deadline limits client-side delivery time.
+A function can keep working after cancellation and a settlement can still race expiry.
+Handlers must tolerate redelivery using `X-Fission-Invocation-Id`, including during DLQ redrive.
 
 **Implementation-time verification.**
 

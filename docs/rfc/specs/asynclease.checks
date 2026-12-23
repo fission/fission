@@ -1,0 +1,3 @@
+asynclease-reserve:RoomToSettle
+asynclease-late:HasBudget
+asynclease-reply:NoOverlap
