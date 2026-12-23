@@ -445,6 +445,47 @@ func runQueue(t *testing.T, newCaps Factory) {
 		require.Empty(t, l)
 	})
 
+	t.Run("ConcurrentDedup", func(t *testing.T) {
+		q := queueOrSkip(t, newCaps)
+		ctx := t.Context()
+		const writers = 24
+		const name = "concurrent"
+		opts := statestore.EnqueueOptions{DedupKey: "same"}
+		var ids [writers]string
+		var errs [writers]error
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range writers {
+			wg.Go(func() {
+				<-start
+				ids[i], errs[i] = q.Enqueue(ctx, name, statestore.Message{Body: []byte(fmt.Sprint(i))}, opts)
+			})
+		}
+		close(start)
+		wg.Wait()
+		unique := make(map[string]bool)
+		for i, id := range ids {
+			require.NoError(t, errs[i])
+			require.NotEmpty(t, id)
+			unique[id] = true
+		}
+		require.Equal(t, 1, len(unique), "concurrent enqueues must return one durable ID")
+		msgs, err := q.Lease(ctx, name, writers, time.Minute)
+		require.NoError(t, err)
+		require.Len(t, msgs, 1)
+		assert.Equal(t, ids[0], msgs[0].ID)
+		leased, err := q.Enqueue(ctx, name, statestore.Message{}, opts)
+		require.NoError(t, err)
+		assert.Equal(t, ids[0], leased)
+		other, err := q.Enqueue(ctx, "another", statestore.Message{}, opts)
+		require.NoError(t, err)
+		assert.NotEqual(t, ids[0], other)
+		require.NoError(t, q.Ack(ctx, msgs[0].Receipt))
+		next, err := q.Enqueue(ctx, name, statestore.Message{}, opts)
+		require.NoError(t, err)
+		assert.NotEqual(t, ids[0], next)
+	})
+
 	t.Run("DedupCollapse", func(t *testing.T) {
 		q := queueOrSkip(t, newCaps)
 		ctx := t.Context()
