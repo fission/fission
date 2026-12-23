@@ -1,0 +1,4 @@
+workflowpublish-early:W40ReadableEvent
+workflowpublish-legacy:W41AccessibleOutput
+workflowpublish-split:W42AtomicAcceptance
+workflowpublish-start:W43Started

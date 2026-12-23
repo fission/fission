@@ -1,0 +1,4 @@
+workflowdeadline-resync:W37BoundedWake
+workflowdeadline-retry:W37BoundedWake
+workflowdeadline-strict:W38ExpireOnTime
+workflowdeadline-zero:W39NoLostWake

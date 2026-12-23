@@ -1,0 +1,3 @@
+workflowstart-stale:W15OneDecision
+workflowstart-open:W16NoRestart
+workflowstart-spin:W17NoSpin
