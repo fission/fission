@@ -57,10 +57,12 @@ func fn(name string, et fv1.ExecutorType, uid types.UID) *fv1.Function {
 }
 
 func TestResolveExecutorType(t *testing.T) {
-	assert.Equal(t, fv1.ExecutorTypePoolmgr, resolveExecutorType(fn("a", "", "u1")), "unset type defaults to poolmgr")
-	assert.Equal(t, fv1.ExecutorTypePoolmgr, resolveExecutorType(fn("a", fv1.ExecutorTypePoolmgr, "u1")))
-	assert.Equal(t, fv1.ExecutorTypeNewdeploy, resolveExecutorType(fn("a", fv1.ExecutorTypeNewdeploy, "u1")))
-	assert.Equal(t, fv1.ExecutorTypeContainer, resolveExecutorType(fn("a", fv1.ExecutorTypeContainer, "u1")))
+	t.Parallel()
+	assert.Equal(t, fv1.ExecutorType("unknown"), fn("a", "unknown", "u1").GetExecutorType())
+	assert.Equal(t, fv1.ExecutorTypePoolmgr, fn("a", "", "u1").GetExecutorType(), "unset type defaults to poolmgr")
+	assert.Equal(t, fv1.ExecutorTypePoolmgr, fn("a", fv1.ExecutorTypePoolmgr, "u1").GetExecutorType())
+	assert.Equal(t, fv1.ExecutorTypeNewdeploy, fn("a", fv1.ExecutorTypeNewdeploy, "u1").GetExecutorType())
+	assert.Equal(t, fv1.ExecutorTypeContainer, fn("a", fv1.ExecutorTypeContainer, "u1").GetExecutorType())
 }
 
 func TestFunctionReconcilerDispatch(t *testing.T) {
@@ -138,7 +140,7 @@ func TestFunctionReconcilerDispatch(t *testing.T) {
 		assert.Equal(t, []string{"fn"}, pm.deleted, "old poolmgr incarnation torn down")
 		assert.Equal(t, []reconcileCall{{name: "fn", firstSight: true}}, nd.reconciled, "created afresh under newdeploy")
 		cached, _ := r.lastReconciled.Load(key)
-		assert.Equal(t, fv1.ExecutorTypeNewdeploy, resolveExecutorType(cached.(*fv1.Function)))
+		assert.Equal(t, fv1.ExecutorTypeNewdeploy, cached.(*fv1.Function).GetExecutorType())
 	})
 
 	t.Run("delete+recreate with a new UID tears down the old and creates the new", func(t *testing.T) {
