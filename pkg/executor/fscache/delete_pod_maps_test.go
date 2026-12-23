@@ -29,7 +29,7 @@ func TestDeleteFunctionSvcCleansPodMaps(t *testing.T) {
 	}
 
 	fsc.PodToFsvc.Store(fsvc.Name, fsvc)
-	fsc.WebsocketFsvc.Store(fsvc.Name, true)
+	fsc.WebsocketFsvc.Store(fsvc.Name, fsvc)
 
 	fsc.DeleteFunctionSvc(t.Context(), fsvc)
 

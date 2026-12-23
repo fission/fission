@@ -6,7 +6,9 @@ package fscache
 
 import (
 	"bufio"
+	"container/list"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -25,8 +27,12 @@ import (
 
 type (
 	funcSvcInfo struct {
+		websocket       bool
+		websocketAt     time.Time
 		val             *FuncSvc
-		activeRequests  int               // number of requests served by function pod
+		admissions      map[string]poolAdmission // nil timer means confirmed, absent means released
+		activeRequests  int                      // number of requests served by function pod
+		cpuSampleAt     time.Time
 		currentCPUUsage resource.Quantity // current cpu usage of the specialized function pod
 		cpuLimit        resource.Quantity // if currentCPUUsage is more than cpuLimit cache miss occurs in getValue request
 	}
@@ -48,13 +54,16 @@ type (
 	// to completion before another can start — without the per-cache goroutine
 	// or the channel round-trip on the tap/specialization hot path.
 	PoolCache struct {
-		lock   sync.Mutex
-		cache  map[crd.CacheKeyUG]*funcSvcGroup
-		logger logr.Logger
+		byPodName map[types.NamespacedName]*funcSvcInfo
+		byPodUID  map[types.UID]*funcSvcInfo
+		lock      sync.Mutex
+		cache     map[crd.CacheKeyUG]*funcSvcGroup
+		logger    logr.Logger
 	}
 
 	svcWait struct {
 		svcChannel chan *FuncSvc
+		position   *list.Element
 		ctx        context.Context
 	}
 )
@@ -62,8 +71,10 @@ type (
 // NewPoolCache create a Cache object
 func NewPoolCache(logger logr.Logger) *PoolCache {
 	return &PoolCache{
-		cache:  make(map[crd.CacheKeyUG]*funcSvcGroup),
-		logger: logger,
+		byPodName: make(map[types.NamespacedName]*funcSvcInfo),
+		byPodUID:  make(map[types.UID]*funcSvcInfo),
+		cache:     make(map[crd.CacheKeyUG]*funcSvcGroup),
+		logger:    logger,
 	}
 }
 
@@ -86,9 +97,10 @@ func (c *PoolCache) MarkFuncDeleted(function crd.CacheKeyUG) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	for key := range c.cache {
+	for key, group := range c.cache {
 		if key.UID == function.UID {
-			c.cache[key].deleted = true
+			group.deleted = true
+			c.pruneDeletedLocked(key, group)
 		}
 	}
 }
@@ -109,10 +121,8 @@ func (c *PoolCache) getSvcValue(ctx context.Context, function crd.CacheKeyUG, re
 		return nil, nil, ferror.MakeError(ferror.ErrorNotFound,
 			fmt.Sprintf("function Name '%s' not found", function))
 	}
-	totalActiveRequests := 0
 	// check if any specialized pod is available
 	for addr := range funcSvcGroup.svcs {
-		totalActiveRequests += funcSvcGroup.svcs[addr].activeRequests
 		if funcSvcGroup.svcs[addr].activeRequests < requestsPerPod &&
 			funcSvcGroup.svcs[addr].currentCPUUsage.Cmp(funcSvcGroup.svcs[addr].cpuLimit) < 1 {
 			// mark active
@@ -120,19 +130,23 @@ func (c *PoolCache) getSvcValue(ctx context.Context, function crd.CacheKeyUG, re
 			if c.logger.V(1).Enabled() {
 				otelUtils.LoggerWithTraceID(ctx, c.logger).V(1).Info("Increase active requests with getValue", "function", function.String(), "address", addr, "activeRequests", funcSvcGroup.svcs[addr].activeRequests)
 			}
-			return funcSvcGroup.svcs[addr].val, nil, nil
+			svc := funcSvcGroup.svcs[addr].val
+			svc.Atime = time.Now()
+			return new(*svc), nil, nil
 		}
 	}
-	concurrencyUsed := len(funcSvcGroup.svcs) + (funcSvcGroup.svcWaiting - funcSvcGroup.queue.Len())
+	queued := funcSvcGroup.queue.Len()
+	pending := funcSvcGroup.svcWaiting - queued
+	concurrencyUsed := len(funcSvcGroup.svcs) + pending
 	// if concurrency is available then be aggressive and use it as we are not sure if specialization will complete for other requests
 	if concurrency > 0 && concurrencyUsed < concurrency {
 		funcSvcGroup.svcWaiting++
 		return nil, nil, ferror.MakeError(ferror.ErrorNotFound, fmt.Sprintf("function '%s' not found", function))
 	}
-	// if no concurrency is available then check if there is any virtual capacity in the existing pods to serve the request in future
-	// if specialization doesnt complete within request then request will be timeout
-	capacity := (concurrencyUsed * requestsPerPod) - (totalActiveRequests + funcSvcGroup.svcWaiting)
-	if capacity > 0 {
+	// Only SetSvcValue can deliver to a waiter. Each pending pod
+	// reserves its first slot for the caller that started it. Spare
+	// slots on CPU-limited pods cannot satisfy this queue.
+	if pending*(requestsPerPod-1) > queued {
 		funcSvcGroup.svcWaiting++
 		svcWait := &svcWait{
 			svcChannel: make(chan *FuncSvc),
@@ -153,16 +167,47 @@ func (c *PoolCache) getSvcValue(ctx context.Context, function crd.CacheKeyUG, re
 
 // GetSvcValue returns a function service with status in Active else return error
 func (c *PoolCache) GetSvcValue(ctx context.Context, function crd.CacheKeyUG, requestsPerPod int, concurrency int) (*FuncSvc, error) {
-	value, svcWaitValue, err := c.getSvcValue(ctx, function, requestsPerPod, concurrency)
-	if svcWaitValue != nil {
+	for {
+		value, waiter, err := c.getSvcValue(ctx, function, requestsPerPod, concurrency)
+		if waiter == nil {
+			return value, err
+		}
 		select {
 		case <-ctx.Done():
-			return value, ctx.Err()
-		case funcSvc := <-svcWaitValue.svcChannel:
-			return funcSvc, nil
+			// The setter may already have popped this waiter. Only the
+			// operation that removes it owns the waiting count.
+			c.lock.Lock()
+			if grp := c.cache[function]; grp != nil && grp.queue.remove(waiter.position) {
+				grp.svcWaiting--
+			}
+			c.lock.Unlock()
+			return nil, ctx.Err()
+		case svc, ok := <-waiter.svcChannel:
+			if ok {
+				return svc, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			// The final specialization ended without a slot for us.
+			// Re-enter admission so a retry still respects concurrency.
 		}
 	}
-	return value, err
+}
+
+// wakeStranded runs with the pool lock held. When the last specialization
+// finishes, no sender remains for any callers left in the queue. Closing
+// their channels lets them compete for a new reservation without holding
+// the lock or granting extra capacity.
+func (grp *funcSvcGroup) wakeStranded() {
+	if grp.svcWaiting != grp.queue.Len() {
+		return
+	}
+	for grp.svcWaiting > 0 {
+		waiter := grp.queue.Pop()
+		grp.svcWaiting--
+		close(waiter.svcChannel)
+	}
 }
 
 // ReserveCapacity atomically checks the function's concurrency cap against
@@ -305,7 +350,8 @@ func (c *PoolCache) ListAvailableValue(retained func(uid types.UID, gen int64) b
 				if debugLevel {
 					otelUtils.LoggerWithTraceID(context.Background(), c.logger).V(1).Info("Function service with no active requests", "function", key1.String(), "address", key2, "activeRequests", value.activeRequests)
 				}
-				vals = append(vals, value.val)
+				// A tap can refresh the cached service as soon as we unlock.
+				vals = append(vals, new(*value.val))
 				svcCleanQuota--
 			}
 		}
@@ -315,47 +361,48 @@ func (c *PoolCache) ListAvailableValue(retained func(uid types.UID, gen int64) b
 
 // SetSvcValue marks the value at key [function][address] as active(begin used)
 func (c *PoolCache) SetSvcValue(ctx context.Context, function crd.CacheKeyUG, address string, value *FuncSvc, cpuLimit resource.Quantity, requestsPerPod, svcsRetain int) {
+	c.setSvcValue(ctx, function, address, value, cpuLimit, requestsPerPod, svcsRetain, true)
+}
+
+func (c *PoolCache) setSvcValue(ctx context.Context, function crd.CacheKeyUG, address string, value *FuncSvc, cpuLimit resource.Quantity, requestsPerPod, svcsRetain int, reserved bool) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	if _, ok := c.cache[function]; !ok {
 		c.cache[function] = NewFuncSvcGroup()
 	}
-	if _, ok := c.cache[function].svcs[address]; !ok {
-		c.cache[function].svcs[address] = &funcSvcInfo{}
+	// A reassigned address must not inherit requests or CPU measurements.
+	if existing := c.cache[function].svcs[address]; existing == nil || !samePoolPod(existing.val, value) {
+		c.unindexPod(existing)
+		c.cache[function].svcs[address] = &funcSvcInfo{val: value}
+		c.indexPod(c.cache[function].svcs[address])
 	}
 	c.cache[function].svcRetain = svcsRetain
 	c.cache[function].svcs[address].val = value
 	c.cache[function].svcs[address].activeRequests++
-	if c.cache[function].svcWaiting > 0 {
-		c.cache[function].svcWaiting--
-		svcCapacity := requestsPerPod - c.cache[function].svcs[address].activeRequests
-		queueLen := c.cache[function].queue.Len()
-		if svcCapacity > queueLen {
-			svcCapacity = queueLen
-		}
-		for i := 0; i <= svcCapacity; {
-			popped := c.cache[function].queue.Pop()
-			if popped == nil {
+	grp := c.cache[function]
+	if reserved && grp.svcWaiting > grp.queue.Len() {
+		grp.svcWaiting--
+		info := grp.svcs[address]
+		for info.activeRequests < requestsPerPod {
+			waiter := grp.queue.Pop()
+			if waiter == nil {
 				break
 			}
-			if popped.ctx.Err() == nil {
-				// Safe to send under c.lock: every queued waiter was pushed by
-				// a prior getSvcValue call that has already returned (and so
-				// released the lock) before its caller reaches the receive in
-				// GetSvcValue. No in-flight getSvcValue holds the lock when its
-				// svcWait becomes poppable, so this unbuffered send cannot
-				// deadlock against the receiver. Do not move it out of the
-				// lock — that decouples activeRequests/svcWaiting accounting
-				// from the hand-off and reintroduces the race serialization
-				// prevents.
-				popped.svcChannel <- value
-				c.cache[function].svcs[address].activeRequests++
-				i++
+			grp.svcWaiting--
+			if waiter.ctx.Err() != nil {
+				continue
 			}
-			close(popped.svcChannel)
-			c.cache[function].svcWaiting--
+			// The receiver can exit at any point after enqueue. Pair the
+			// unbuffered send with cancellation so it cannot strand the
+			// pool mutex. Only a completed rendezvous consumes a slot.
+			select {
+			case waiter.svcChannel <- new(*value):
+				info.activeRequests++
+			case <-waiter.ctx.Done():
+			}
 		}
+		grp.wakeStranded()
 	}
 	if c.logger.V(1).Enabled() {
 		otelUtils.LoggerWithTraceID(ctx, c.logger).V(1).Info("SetSvcValue",
@@ -373,25 +420,114 @@ func (c *PoolCache) SetCPUUtilization(function crd.CacheKeyUG, address string, c
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if _, ok := c.cache[function]; !ok {
-		c.cache[function] = NewFuncSvcGroup()
-	}
-	if _, ok := c.cache[function].svcs[address]; ok {
-		c.cache[function].svcs[address].currentCPUUsage = cpuUsage
+	if group := c.cache[function]; group != nil {
+		if svc := group.svcs[address]; svc != nil {
+			svc.currentCPUUsage = cpuUsage
+		}
 	}
 }
 
 // MarkAvailable marks the value at key [function][address] as available
 func (c *PoolCache) MarkAvailable(function crd.CacheKeyUG, address string) {
+	c.markAvailable(function, address, nil, "")
+}
+
+// ReleaseLocalRequest returns an executor-owned request slot. A delayed
+// write failure must not decrement a replacement pod at the same address.
+func (c *PoolCache) ReleaseLocalRequest(svc *FuncSvc) {
+	c.markAvailable(crd.CacheKeyUGFromMeta(svc.Function), svc.Address, svc, "")
+}
+
+// BindAdmission attaches a fresh ID to one already charged request.
+// The ID lives only until release or pod eviction. A replacement at the
+// same address cannot inherit the original pod's outstanding IDs.
+func (c *PoolCache) BindAdmission(svc *FuncSvc, pending bool) string {
+	id := rand.Text()
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	key := crd.CacheKeyUGFromMeta(svc.Function)
+	group := c.cache[key]
+	if group == nil {
+		return ""
+	}
+	info := group.svcs[svc.Address]
+	if info == nil || !samePoolPod(info.val, svc) || info.activeRequests <= len(info.admissions) {
+		return ""
+	}
+	if info.admissions == nil {
+		info.admissions = make(map[string]poolAdmission)
+	}
+	var timer *time.Timer
+	if pending {
+		address := svc.Address
+		timer = time.AfterFunc(30*time.Second, func() {
+			c.lock.Lock()
+			defer c.lock.Unlock()
+			// Stop may race with a callback already waiting for this lock.
+			// A confirmed ID must survive even if that callback runs.
+			if info.admissions[id].timer != nil {
+				c.markAvailableLocked(key, address, nil, id)
+			}
+		})
+	}
+	info.admissions[id] = poolAdmission{timer: timer}
+	return id
+}
+
+// ConfirmAdmission transfers a pending slot to the router. A retry
+// after a lost reply is safe. An expired ID cannot be resurrected.
+func (c *PoolCache) ConfirmAdmission(key crd.CacheKeyUG, address, id string, owner RouterOwner) bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	group := c.cache[key]
+	if group == nil || group.svcs[address] == nil {
+		return false
+	}
+	ids := group.svcs[address].admissions
+	slot, ok := ids[id]
+	if !ok {
+		return false
+	}
+	if slot.timer == nil {
+		return slot.owner == owner
+	}
+	slot.timer.Stop()
+	ids[id] = poolAdmission{owner: owner}
+	return true
+}
+
+// ReleaseAdmission consumes an ID at most once, including across RPC retries.
+func (c *PoolCache) ReleaseAdmission(key crd.CacheKeyUG, address, id string) {
+	if id != "" {
+		c.markAvailable(key, address, nil, id)
+	}
+}
+
+func (c *PoolCache) markAvailable(function crd.CacheKeyUG, address string, expected *FuncSvc, id string) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	c.markAvailableLocked(function, address, expected, id)
+}
+
+func (c *PoolCache) markAvailableLocked(function crd.CacheKeyUG, address string, expected *FuncSvc, id string) {
 	funcSvcGroup, ok := c.cache[function]
 	if !ok {
 		return
 	}
 	svcInfo, ok := funcSvcGroup.svcs[address]
-	if !ok {
+	if !ok || (expected != nil && !samePoolPod(svcInfo.val, expected)) {
+		return
+	}
+	if id != "" {
+		if slot, ok := svcInfo.admissions[id]; !ok {
+			return
+		} else if slot.timer != nil {
+			slot.timer.Stop()
+		}
+		delete(svcInfo.admissions, id)
+	} else if len(svcInfo.admissions) > 0 && svcInfo.activeRequests <= len(svcInfo.admissions) {
+		// Local cleanup and legacy callers can only return unidentified slots.
 		return
 	}
 	if svcInfo.activeRequests > 0 {
@@ -413,13 +549,110 @@ func (c *PoolCache) DeleteValue(ctx context.Context, function crd.CacheKeyUG, ad
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if funcSvcGroup, ok := c.cache[function]; ok {
-		delete(c.cache[function].svcs, address)
-		if funcSvcGroup.deleted && len(c.cache[function].svcs) == 0 {
-			delete(c.cache, function)
+	c.deleteLocked(function, address)
+	return nil
+}
+
+// Poolmgr records the pod as the first Kubernetes object. Older entries
+// without an object reference can only be compared by name. Ctime differs
+// between the pod index and the copy stored by addFunc.
+func samePoolPod(a, b *FuncSvc) bool {
+	if a.Name != b.Name {
+		return false
+	}
+	if len(a.KubernetesObjects) == 0 || len(b.KubernetesObjects) == 0 {
+		return len(a.KubernetesObjects) == len(b.KubernetesObjects)
+	}
+	return a.KubernetesObjects[0].UID == b.KubernetesObjects[0].UID
+}
+
+// The pool lock protects both indexes. Metrics identify pods by namespace
+// and name. Cleanup and WebSocket events identify one incarnation by UID.
+func (c *PoolCache) indexPod(info *funcSvcInfo) {
+	if len(info.val.KubernetesObjects) == 0 {
+		return
+	}
+	ref := info.val.KubernetesObjects[0]
+	if ref.UID != "" {
+		c.byPodUID[ref.UID] = info
+	}
+	if ref.Namespace != "" && info.val.Name != "" {
+		c.byPodName[types.NamespacedName{Namespace: ref.Namespace, Name: info.val.Name}] = info
+	}
+}
+
+func (c *PoolCache) unindexPod(info *funcSvcInfo) {
+	if info != nil {
+		for _, slot := range info.admissions {
+			if slot.timer != nil {
+				slot.timer.Stop()
+			}
+		}
+		info.admissions = nil
+	}
+	if info == nil || info.val == nil || len(info.val.KubernetesObjects) == 0 {
+		return
+	}
+	ref := info.val.KubernetesObjects[0]
+	if c.byPodUID[ref.UID] == info {
+		delete(c.byPodUID, ref.UID)
+	}
+	key := types.NamespacedName{Namespace: ref.Namespace, Name: info.val.Name}
+	if c.byPodName[key] == info {
+		delete(c.byPodName, key)
+	}
+}
+
+func (c *PoolCache) deletePod(candidate *FuncSvc) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	key := crd.CacheKeyUGFromMeta(candidate.Function)
+	if group := c.cache[key]; group != nil {
+		if info := group.svcs[candidate.Address]; info != nil && samePoolPod(info.val, candidate) {
+			c.deleteLocked(key, candidate.Address)
 		}
 	}
-	return nil
+}
+
+// deleteIdle validates a scan candidate under the same lock as admission,
+// taps and deletion. A long request can outlive the idle threshold, and a
+// new pod can reuse the same address between the scan and this call.
+func (c *PoolCache) deleteIdle(candidate *FuncSvc, minAge time.Duration) bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	key := crd.CacheKeyUGFromMeta(candidate.Function)
+	group := c.cache[key]
+	if group == nil {
+		return false
+	}
+	info := group.svcs[candidate.Address]
+	if info == nil || info.activeRequests != 0 || info.websocket {
+		return false
+	}
+	current := info.val
+	if !samePoolPod(current, candidate) || !current.Ctime.Equal(candidate.Ctime) || time.Since(current.Atime) < minAge {
+		return false
+	}
+	c.deleteLocked(key, candidate.Address)
+	return true
+}
+
+func (c *PoolCache) deleteLocked(function crd.CacheKeyUG, address string) {
+	if group := c.cache[function]; group != nil {
+		c.unindexPod(group.svcs[address])
+		delete(group.svcs, address)
+		c.pruneDeletedLocked(function, group)
+	}
+}
+
+// The last pod can disappear while a specialization still owns the
+// group's queue. Keep the queue and deletion flag until it finishes.
+func (c *PoolCache) pruneDeletedLocked(function crd.CacheKeyUG, group *funcSvcGroup) {
+	if group.deleted && len(group.svcs) == 0 && group.svcWaiting == 0 {
+		delete(c.cache, function)
+	}
 }
 
 // MarkSpecializationFailure reduces the svcWaiting count
@@ -433,10 +666,8 @@ func (c *PoolCache) MarkSpecializationFailure(function crd.CacheKeyUG) {
 	if grp, ok := c.cache[function]; ok {
 		if grp.svcWaiting > grp.queue.Len() {
 			grp.svcWaiting--
-			if grp.svcWaiting == grp.queue.Len() {
-				expiredRequests := grp.queue.Expired()
-				grp.svcWaiting = grp.svcWaiting - expiredRequests
-			}
+			grp.wakeStranded()
+			c.pruneDeletedLocked(function, grp)
 		}
 	}
 }

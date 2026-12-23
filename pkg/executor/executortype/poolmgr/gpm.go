@@ -871,6 +871,7 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *syn
 					},
 					Environment: &env,
 					Address:     svcHost,
+					CPULimit:    podCPUThreshold(pod),
 					KubernetesObjects: []apiv1.ObjectReference{
 						{
 							Kind:            "pod",

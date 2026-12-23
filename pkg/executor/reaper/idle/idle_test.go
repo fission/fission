@@ -6,9 +6,11 @@ package idle
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -17,6 +19,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apiv1 "k8s.io/api/core/v1"
+	k8sErrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -24,6 +27,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/pkg/executor/fscache"
 	fissionfake "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 	"github.com/fission/fission/pkg/utils/metrics/metricstest"
@@ -166,10 +170,26 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 		}
 	}
 
+	// Reap validates the listed entry against the live pool cache.
+	// Exercise both indexes, including for pods that should be exempt.
+	reapIdle := func(t *testing.T, s *PoolDeleteStrategy, fc *fscache.FunctionServiceCache, f *fscache.FuncSvc) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			fc.PodToFsvc.Store(f.Name, f)
+			fc.AddFunc(t.Context(), *f, 1, 0)
+			fc.MarkAvailable(crd.CacheKeyUGFromMeta(f.Function), f.Address)
+			synctest.Sleep(time.Hour)
+			listed, err := s.ListIdle()
+			require.NoError(t, err)
+			require.Len(t, listed, 1)
+			require.NoError(t, s.Reap(t.Context(), listed[0]))
+		})
+	}
+
 	t.Run("websocket connection is skipped", func(t *testing.T) {
 		s, fc := newStrategy()
 		f := idleFsvc()
-		fc.WebsocketFsvc.Store(f.Name, true)
+		fc.WebsocketFsvc.Store(f.Name, f)
 		require.NoError(t, s.Reap(t.Context(), f))
 	})
 
@@ -200,9 +220,7 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 		s.provisionedPods["default/p"] = struct{}{}
 		f := idleFsvc()
 		f.Function.UID = uid
-		f.Atime = time.Now().Add(-time.Hour) // very idle
-		fc.PodToFsvc.Store(f.Name, f)
-		require.NoError(t, s.Reap(t.Context(), f))
+		reapIdle(t, s, fc, f)
 		_, ok := fc.PodToFsvc.Load(f.Name)
 		assert.True(t, ok, "labeled pod must survive Reap")
 	})
@@ -220,9 +238,7 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 		// target drop). Pod must be reaped despite the function opting into PC.
 		f := idleFsvc()
 		f.Function.UID = uid
-		f.Atime = time.Now().Add(-time.Hour) // very idle
-		fc.PodToFsvc.Store(f.Name, f)
-		require.NoError(t, s.Reap(t.Context(), f))
+		reapIdle(t, s, fc, f)
 		_, ok := fc.PodToFsvc.Load(f.Name)
 		assert.False(t, ok, "unlabeled pod of PC function must be reaped")
 	})
@@ -236,15 +252,27 @@ func TestPoolDeleteStrategy_Skips(t *testing.T) {
 		}
 		f := idleFsvc()
 		f.Function.UID = uid
-		f.Atime = time.Now().Add(-time.Hour) // very idle
-		// Seed PodToFsvc so we can assert the entry is removed by Reap.
-		fc.PodToFsvc.Store(f.Name, f)
-		require.NoError(t, s.Reap(t.Context(), f))
+		reapIdle(t, s, fc, f)
 		// PodToFsvc entry must be gone — Reap proceeded past the PC
 		// exemption and called DeleteOldPoolCache → DeleteFunctionSvc,
 		// which removes the PodToFsvc entry.
 		_, ok := fc.PodToFsvc.Load(f.Name)
 		assert.False(t, ok, "PodToFsvc entry must be removed by Reap when PC is not enabled")
+	})
+}
+
+// Run the actual scan so each candidate has the identity and timestamp
+// that the reaper receives from the deployment cache.
+func reapListedDeployment(t *testing.T, s *ScaleDownStrategy, svc *fscache.FuncSvc) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		_, err := s.fsCache.Add(*svc)
+		require.NoError(t, err)
+		synctest.Sleep(time.Hour)
+		listed, err := s.ListIdle()
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		require.NoError(t, s.Reap(t.Context(), listed[0]))
 	})
 }
 
@@ -295,9 +323,56 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 		s := NewScaleDownStrategy(logr.Discard(), fv1.ExecutorTypeNewdeploy,
 			fissionfake.NewClientset(makeFn(1)), fscache.MakeFunctionServiceCache(logr.Discard()), kc, 2*time.Minute, 5*time.Second, true)
 
-		require.NoError(t, s.Reap(t.Context(), makeFsvc()))
+		reapListedDeployment(t, s, makeFsvc())
 		assert.Equal(t, int32(1), scaled, "deployment scaled to MinScale")
 	})
+
+	for _, name := range []string{"S1StillIdle", "S2SameDeployment", "S3NoLostUpdate", "recreated function", "scale conflict"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			svc := makeFsvc()
+			svc.Address = "service:8888"
+			svc.KubernetesObjects[0].UID = "original"
+			depl := deployWithReplicas(3)
+			depl.UID = "original"
+			depl.ResourceVersion = "17"
+			if name == "S2SameDeployment" {
+				depl.UID = "replacement"
+			}
+			kc := k8sfake.NewSimpleClientset(depl)
+			fc := fscache.MakeFunctionServiceCache(logr.Discard())
+			if name == "S1StillIdle" {
+				kc.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, depl, fc.TouchByAddress(svc.Address)
+				})
+			}
+			fn := makeFn(1)
+			if name == "recreated function" {
+				fn.UID = "replacement"
+			}
+			attempts := 0
+			var scale *autoscalingv1.Scale
+			kc.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				require.Equal(t, "scale", action.GetSubresource())
+				// SAFETY: the update reactor checks the scale subresource above, so the payload is a *Scale.
+				scale = action.(k8stesting.UpdateAction).GetObject().(*autoscalingv1.Scale)
+				attempts++
+				if name == "scale conflict" {
+					return true, nil, k8sErrs.NewConflict(action.GetResource().GroupResource(), deplName, assert.AnError)
+				}
+				return true, scale, nil
+			})
+			s := NewScaleDownStrategy(logr.Discard(), fv1.ExecutorTypeNewdeploy, fissionfake.NewClientset(fn), fc, kc, 2*time.Minute, 5*time.Second, true)
+			reapListedDeployment(t, s, svc)
+			if name == "S3NoLostUpdate" || name == "scale conflict" {
+				assert.Equal(t, 1, attempts)
+				require.NotNil(t, scale)
+				assert.Equal(t, depl.ResourceVersion, scale.ResourceVersion)
+			} else {
+				assert.Nil(t, scale, "a stale candidate must not issue a scale request")
+			}
+		})
+	}
 
 	t.Run("no scale when already at or below MinScale", func(t *testing.T) {
 		kc := k8sfake.NewSimpleClientset(deployWithReplicas(1))
@@ -306,7 +381,7 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 		s := NewScaleDownStrategy(logr.Discard(), fv1.ExecutorTypeNewdeploy,
 			fissionfake.NewClientset(makeFn(1)), fscache.MakeFunctionServiceCache(logr.Discard()), kc, 2*time.Minute, 5*time.Second, true)
 
-		require.NoError(t, s.Reap(t.Context(), makeFsvc()))
+		reapListedDeployment(t, s, makeFsvc())
 		assert.Equal(t, int32(-1), scaled, "no scale issued when already at MinScale")
 	})
 
@@ -315,7 +390,7 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 		s := NewScaleDownStrategy(logr.Discard(), fv1.ExecutorTypeNewdeploy,
 			fissionfake.NewClientset(), fscache.MakeFunctionServiceCache(logr.Discard()), kc, 2*time.Minute, 5*time.Second, true)
 
-		require.NoError(t, s.Reap(t.Context(), makeFsvc()), "a deleted function is handled by the deploy manager, not the reaper")
+		reapListedDeployment(t, s, makeFsvc())
 	})
 }
 
@@ -416,14 +491,14 @@ func TestReaperMetrics(t *testing.T) {
 
 	t.Run("a real reap records one lag sample", func(t *testing.T) {
 		before := sampleCount(lag, newdeploy)
-		require.NoError(t, newScaleDown(k8sfake.NewSimpleClientset(newDeploy(3))).Reap(t.Context(), newFsvc()))
+		reapListedDeployment(t, newScaleDown(k8sfake.NewSimpleClientset(newDeploy(3))), newFsvc())
 		assert.InDelta(t, before+1, sampleCount(lag, newdeploy), 0.001, "scaling down to MinScale is a reap")
 	})
 
 	t.Run("a skip records nothing", func(t *testing.T) {
 		before := sampleCount(lag, newdeploy)
 		// Already at MinScale: nothing is released, so it is not a reap.
-		require.NoError(t, newScaleDown(k8sfake.NewSimpleClientset(newDeploy(1))).Reap(t.Context(), newFsvc()))
+		reapListedDeployment(t, newScaleDown(k8sfake.NewSimpleClientset(newDeploy(1))), newFsvc())
 		assert.InDelta(t, before, sampleCount(lag, newdeploy), 0.001, "an at-MinScale deployment must not count as reaped")
 	})
 
@@ -446,4 +521,61 @@ func TestReaperMetrics(t *testing.T) {
 		assert.InDelta(t, before+1, sampleCount(errs, prepareFail), 0.001,
 			"a Prepare failure must increment the error counter at stage=prepare")
 	})
+}
+
+func TestDrainPodIdentity(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"before patch", "during grace", "retry", "unchanged"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				pod := &apiv1.Pod{Name: "warm", Namespace: "default", UID: "original", Labels: map[string]string{fv1.SERVED_LABEL: "true"}}
+				kc := k8sfake.NewSimpleClientset(pod)
+				s := NewPoolDeleteStrategy(logr.Discard(), nil, fscache.MakeFunctionServiceCache(logr.Discard()), kc, time.Minute, time.Second, true, nil)
+				ref := apiv1.ObjectReference{Kind: "pod", Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID}
+				f := &fscache.FuncSvc{Name: pod.Name, Function: &metav1.ObjectMeta{Name: "hello"}, KubernetesObjects: []apiv1.ObjectReference{ref}}
+				// The fake accepts UID changes. Check the API preconditions
+				// here and simulate a conflict when a replacement is live.
+				kc.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					// SAFETY: client-go dispatches only patch actions for pods to this reactor.
+					assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"original","annotations":{"%s":null},"labels":{"%s":null}}}`, fv1.SERVE_PENDING_ANNOTATION, fv1.SERVED_LABEL), string(a.(k8stesting.PatchAction).GetPatch()))
+					if phase == "before patch" {
+						return true, nil, k8sErrs.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)
+					}
+					return false, nil, nil
+				})
+				failNext := phase == "retry"
+				kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					// SAFETY: client-go dispatches only delete actions for pods to this reactor.
+					pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+					assert.Equal(t, &metav1.Preconditions{UID: &ref.UID}, pre)
+					if failNext {
+						failNext = false
+						return true, nil, assert.AnError
+					}
+					if phase != "unchanged" {
+						return true, nil, k8sErrs.NewConflict(apiv1.Resource("pods"), pod.Name, assert.AnError)
+					}
+					return false, nil, nil
+				})
+				s.drainThenDelete(t.Context(), f)
+				synctest.Wait()
+				require.Len(t, kc.Actions(), 1)
+				assert.Equal(t, "patch", kc.Actions()[0].GetVerb())
+				time.Sleep(drainGraceMin + 20*time.Second)
+				synctest.Wait()
+				if phase == "retry" {
+					assert.Len(t, kc.Actions(), 3)
+				} else {
+					assert.Len(t, kc.Actions(), 2)
+				}
+				_, err := kc.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+				if phase == "unchanged" {
+					assert.True(t, k8sErrs.IsNotFound(err))
+				} else {
+					assert.NoError(t, err)
+				}
+			})
+		})
+	}
 }

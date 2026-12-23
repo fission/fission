@@ -17,7 +17,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
 	k8s_err "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	k8sTypes "k8s.io/apimachinery/pkg/types"
@@ -196,7 +195,7 @@ func (gp *GenericPool) setup(ctx context.Context) error {
 	// request-scoped ctx, which would cancel once the triggering request ends.
 	poolCtx, cancel := context.WithCancel(context.Background())
 	gp.cancelPoolCtx = cancel
-	go gp.updateCPUUtilizationSvc(poolCtx)
+	go gp.updateCPUUtilizationSvc(poolCtx, env.UID)
 	return nil
 }
 
@@ -320,18 +319,7 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 			UID:             pod.UID,
 		},
 	}
-	cpuUsage := resource.MustParse("0m")
-	for _, container := range pod.Spec.Containers {
-		val := *container.Resources.Limits.Cpu()
-		cpuUsage.Add(val)
-	}
-
-	// set cpuLimit to 85th percentage of the cpuUsage
-	cpuLimit, err := gp.getPercent(cpuUsage, 0.85)
-	if err != nil {
-		logger.Error(err, "failed to get 85 of CPU usage")
-		cpuLimit = cpuUsage
-	}
+	cpuLimit := podCPUThreshold(pod)
 	logger.V(1).Info("cpuLimit set to", "cpulimit", cpuLimit)
 
 	m := fn.ObjectMeta // only cache necessary part

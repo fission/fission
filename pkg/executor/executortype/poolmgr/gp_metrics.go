@@ -6,12 +6,13 @@ package poolmgr
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"time"
 
+	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/fission/fission/pkg/utils"
 )
@@ -25,12 +26,12 @@ func (gp *GenericPool) checkMetricsApi() bool {
 	return utils.SupportedMetricsAPIVersionAvailable(apiGroups)
 }
 
-func (gp *GenericPool) updateCPUUtilizationSvc(ctx context.Context) {
-	var metricsApiAvailabe bool
+func (gp *GenericPool) updateCPUUtilizationSvc(ctx context.Context, envUID types.UID) {
+	available := gp.checkMetricsApi()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
-	if !gp.checkMetricsApi() {
+	if !available {
 		ticker.Reset(180 * time.Second)
 		gp.logger.Info("Metrics API not available")
 	}
@@ -45,16 +46,11 @@ func (gp *GenericPool) updateCPUUtilizationSvc(ctx context.Context) {
 		}
 		gp.logger.V(1).Info("pods found", "length", len(podMetricsList.Items))
 		for _, val := range podMetricsList.Items {
-			p, _ := resource.ParseQuantity("0m")
+			var usage resource.Quantity
 			for _, container := range val.Containers {
-				p.Add(container.Usage["cpu"])
+				usage.Add(container.Usage[apiv1.ResourceCPU])
 			}
-			if value, ok := gp.podFSVCMap.Load(val.Name); ok {
-				// SAFETY: podFSVCMap is only ever written by Store(pod.Name, podFuncSvc{...}) in gp.go.
-				pfs := value.(podFuncSvc)
-				gp.fsCache.SetCPUUtilizaton(pfs.function, pfs.address, p)
-				gp.logger.Info("updated function cpu usage", "function", pfs.function, "address", pfs.address, "cpuUsage", p)
-			}
+			gp.fsCache.UpdatePodCPUAt(envUID, val.Namespace, val.Name, usage, val.Timestamp.Time)
 		}
 	}
 
@@ -63,20 +59,23 @@ func (gp *GenericPool) updateCPUUtilizationSvc(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if metricsApiAvailabe {
-				serviceFunc(ctx)
-			} else {
-				if gp.checkMetricsApi() {
-					metricsApiAvailabe = true
-					ticker.Reset(30 * time.Second)
+			if !available {
+				available = gp.checkMetricsApi()
+				if !available {
+					continue
 				}
+				ticker.Reset(30 * time.Second)
 			}
+			serviceFunc(ctx)
 		}
 	}
 }
 
-// getPercent returns  x percent of the quantity i.e multiple it x/100
-func (gp *GenericPool) getPercent(cpuUsage resource.Quantity, percentage float64) (resource.Quantity, error) {
-	val := int64(math.Ceil(float64(cpuUsage.MilliValue()) * percentage))
-	return resource.ParseQuantity(fmt.Sprintf("%dm", val))
+// Use the same 85% CPU threshold on specialization and restart.
+func podCPUThreshold(pod *apiv1.Pod) resource.Quantity {
+	var total resource.Quantity
+	for _, container := range pod.Spec.Containers {
+		total.Add(*container.Resources.Limits.Cpu())
+	}
+	return *resource.NewMilliQuantity(int64(math.Ceil(float64(total.MilliValue())*0.85)), resource.DecimalSI)
 }

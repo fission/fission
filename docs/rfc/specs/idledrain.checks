@@ -1,0 +1,3 @@
+idledrain-patch:PreserveRouting
+idledrain-delete:PreservePod
+idledrain-retry:PreservePod

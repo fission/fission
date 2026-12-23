@@ -308,6 +308,10 @@ const (
 	// pkg/router/functionServiceMap.go's metadataKey now so the key's shape
 	// doesn't change twice.
 	FUNCTION_VERSION = "fission.io/function-version"
+	// SERVE_PENDING_ANNOTATION is set by an exclusive pool pod claim.
+	// Either publication or drain consumes it in the same patch as the
+	// served label change. A late publisher cannot undo a drain.
+	SERVE_PENDING_ANNOTATION = "fission.io/serve-pending"
 	// SERVED_LABEL gates a specialized pod's membership in its function
 	// Service: pool pods pass readiness probes before specialization, so the
 	// label is set only by the post-specialization patch — without it the
