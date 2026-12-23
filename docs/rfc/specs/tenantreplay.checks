@@ -1,0 +1,3 @@
+tenantreplay-drop:NoLoss
+tenantreplay-lookup:NoStale
+tenantreplay-list:NoStale

@@ -10,7 +10,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/fission/fission/pkg/utils"
 )
@@ -134,4 +136,33 @@ func TestResolverSyncReconcilerNoHooks(t *testing.T) {
 	_, err := r.Reconcile(t.Context(), ctrl.Request{})
 	require.NoError(t, err)
 	assert.True(t, resolver.IsTenant("team-a"))
+}
+
+func TestResolverSkipsTerminatingTenant(t *testing.T) {
+	t.Parallel()
+	ft := tenant("closing", "closing")
+	now := metav1.Now()
+	ft.DeletionTimestamp = &now
+	ft.Finalizers = []string{"test.fission.io/pending"}
+	resolver := &utils.NamespaceResolver{}
+	c := newFakeClient(t, ft, tenant("other", "still-active"))
+	require.NoError(t, SyncResolverFromTenants(t.Context(), c, resolver))
+	assert.False(t, resolver.IsTenant("closing"))
+	assert.True(t, resolver.IsTenant("still-active"))
+}
+
+func TestResolverSyncPredicate(t *testing.T) {
+	t.Parallel()
+	p := resolverSyncPredicate()
+	old := tenant("team", "team")
+	next := old.DeepCopy()
+	next.ResourceVersion = "2"
+	update := event.UpdateEvent{ObjectOld: old, ObjectNew: next}
+	assert.False(t, p.Update(update))
+	now := metav1.Now()
+	next.DeletionTimestamp = &now
+	assert.True(t, p.Update(update))
+	next.DeletionTimestamp = nil
+	next.UID = "replacement"
+	assert.True(t, p.Update(update))
 }
