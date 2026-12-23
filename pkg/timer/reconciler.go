@@ -21,9 +21,8 @@ import (
 // TimeTriggerReconciler keeps the in-process cron schedules in sync with the
 // TimeTrigger CRDs. It replaces the previous informer + event-handler
 // (TimerSync): the controller-runtime controller delivers the same add/update/
-// delete events through a rate-limited workqueue, and the GenerationChangedPredicate
-// (applied in controller.Register) drops the status-only updates the old
-// UpdateFunc filtered by hand.
+// delete events through a rate-limited workqueue. The generation and UID
+// predicate drops status updates and admits same-name replacements.
 //
 // Reads go through the Manager's cache-backed client (the same informer cache
 // the watch populates), and status writes go through client.Status().Update.
@@ -34,6 +33,10 @@ type TimeTriggerReconciler struct {
 }
 
 func (r *TimeTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if !r.timer.active(req.Namespace) {
+		r.timer.remove(req.NamespacedName)
+		return ctrl.Result{}, nil
+	}
 	tt := &fv1.TimeTrigger{}
 	if err := r.client.Get(ctx, req.NamespacedName, tt); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -66,7 +69,8 @@ func (r *TimeTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
-	if err := r.timer.addUpdate(tt); err != nil {
+	scheduled, err := r.timer.addUpdate(tt)
+	if err != nil {
 		// Only reachable if this parser and IsValidCronSpec's disagree. Report it
 		// the same way an invalid spec is reported rather than stamping Ready=True
 		// on a trigger that has no cron entry behind it.
@@ -82,6 +86,10 @@ func (r *TimeTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				Message: "trigger is not firing: cron schedule could not be registered",
 			},
 		)
+		return ctrl.Result{}, nil
+	}
+
+	if !scheduled {
 		return ctrl.Result{}, nil
 	}
 

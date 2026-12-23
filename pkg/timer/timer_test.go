@@ -5,13 +5,17 @@
 package timer
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
@@ -213,4 +217,49 @@ func TestFunctionTargetURL(t *testing.T) {
 			assert.Equal(t, tc.want, functionTargetURL(tt))
 		})
 	}
+}
+
+func TestCronOwnership(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		timer := MakeTimer(logr.Discard(), "http://router")
+		active := true
+		timer.isTenant = func(ns string) bool { return active || ns == "other" }
+		install := func(ns string) context.Context {
+			t.Helper()
+			tt := trigger("@hourly", time.Time{})
+			tt.Namespace = ns
+			scheduled, err := timer.addUpdate(&tt)
+			require.NoError(t, err)
+			require.True(t, scheduled)
+			item := timer.triggers[types.NamespacedName{Namespace: ns, Name: tt.Name}]
+			require.NotNil(t, item)
+			ctx, cancel := context.WithCancel(t.Context())
+			stop := item.cancel
+			item.cancel = func() { stop(); cancel() }
+			return ctx
+		}
+		old := install("team")
+		live := install("other")
+		current := install("team")
+		assert.ErrorIs(t, old.Err(), context.Canceled)
+		assert.NoError(t, current.Err())
+		active = false
+		assert.False(t, timer.pruneInactive())
+		assert.ErrorIs(t, current.Err(), context.Canceled)
+		assert.NoError(t, live.Err())
+		tt := trigger("@hourly", time.Time{})
+		tt.Namespace = "team"
+		scheduled, err := timer.addUpdate(&tt)
+		require.NoError(t, err)
+		assert.False(t, scheduled)
+		assert.Len(t, timer.triggers, 1)
+		timer.stopAll()
+		assert.ErrorIs(t, live.Err(), context.Canceled)
+		assert.Empty(t, timer.triggers)
+		active = true
+		scheduled, err = timer.addUpdate(&tt)
+		require.NoError(t, err)
+		assert.False(t, scheduled)
+	})
 }

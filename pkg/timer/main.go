@@ -14,6 +14,7 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/controller"
 	"github.com/fission/fission/pkg/crd"
+	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/crmanager"
 )
 
@@ -23,16 +24,21 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// timers. No-op when LEADER_ELECTION_ENABLED is unset (single-replica
 	// default). The TimeTrigger reconciler watches through the Manager's cache and
 	// runs only on the elected leader.
-	crMgr, err := crmanager.NewTriggerManager(ctx, clientGen, "fission-timer", logger)
+	timer := MakeTimer(logger, routerUrl)
+	if utils.CrdWatchClusterWide() {
+		timer.isTenant = utils.DefaultNSResolver().IsTenant
+	}
+	defer timer.stopAll()
+	crMgr, err := crmanager.NewTriggerManager(ctx, clientGen, "fission-timer", logger, timer.pruneInactive)
 	if err != nil {
 		return err
 	}
 	r := &TimeTriggerReconciler{
 		logger: logger.WithName("timetrigger_reconciler"),
 		client: crMgr.GetClient(),
-		timer:  MakeTimer(logger, routerUrl),
+		timer:  timer,
 	}
-	if err := controller.RegisterTenantScoped(crMgr, &fv1.TimeTrigger{}, r, "timetrigger"); err != nil {
+	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.TimeTrigger{}, r, "timetrigger", 0, controller.GenerationOrUIDChanged()); err != nil {
 		return fmt.Errorf("error registering timetrigger reconciler: %w", err)
 	}
 	return crMgr.Start(ctx)
