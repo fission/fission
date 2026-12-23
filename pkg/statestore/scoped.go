@@ -244,3 +244,23 @@ func (q *meteredQueue) Stats(ctx context.Context, queue string) (QueueStats, err
 	observe(ctx, "queue", "stats", err)
 	return st, err
 }
+
+func (k *scopedKV) MarkForPurge(ctx context.Context, s Scope) (string, error) {
+	p, ok := k.inner.(PurgeKV)
+	if !ok {
+		return "", ErrCapabilityUnavailable
+	}
+	mark, err := p.MarkForPurge(ctx, s)
+	observe(ctx, "kv", "mark_for_purge", err)
+	return mark, err
+}
+
+func (k *scopedKV) DeleteMarked(ctx context.Context, s Scope, mark string) error {
+	p, ok := k.inner.(PurgeKV)
+	if !ok {
+		return ErrCapabilityUnavailable
+	}
+	err := p.DeleteMarked(ctx, s, mark)
+	observe(ctx, "kv", "delete_marked", err)
+	return err
+}

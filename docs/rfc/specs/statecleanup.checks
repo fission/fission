@@ -1,0 +1,5 @@
+statecleanup-missing:NoPrematureRelease
+statecleanup-owner:CurrentOwnerOnly
+statecleanup-index:CurrentOwnerOnly
+statecleanup-once:CurrentOwnerOnly
+statecleanup-release:KeepReplacementFinalizer
