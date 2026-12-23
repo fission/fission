@@ -7,6 +7,7 @@ package hpa
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
 	asv2 "k8s.io/api/autoscaling/v2"
@@ -185,64 +186,49 @@ func (hpaops *HpaOperations) CreateOrGetHpa(ctx context.Context, fn *fv1.Functio
 		},
 	}
 
-	existingHpa, err := hpaops.GetHpa(ctx, depl.Namespace, hpaName)
-	if err == nil {
-		needsUpdate := false
-		// to adopt orphan service
-		if existingHpa.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != hpaops.instanceID {
-			existingHpa.Annotations = hpa.Annotations
-			existingHpa.Labels = hpa.Labels
-			existingHpa.OwnerReferences = hpa.OwnerReferences
-			existingHpa.Spec = hpa.Spec
-			needsUpdate = true
+	hpas := hpaops.kubernetesClient.AutoscalingV2().HorizontalPodAutoscalers(depl.Namespace)
+	existing, err := hpas.Get(ctx, hpaName, metav1.GetOptions{})
+	var raceErr error
+	if k8s_err.IsNotFound(err) {
+		existing, err = hpas.Create(ctx, hpa, metav1.CreateOptions{})
+		if err == nil {
+			otelUtils.SpanTrackEvent(ctx, "hpaCreated", otelUtils.GetAttributesForHPA(existing)...)
+			return existing, nil
 		}
-		// Reconcile metric drift so HPAs created before this normalization
-		// (pod-wide Resource metrics) get rewritten to ContainerResource
-		// metrics in place, and so CLI-driven updates that re-emit pod-wide
-		// metrics are re-normalized.
-		if !apiequality.Semantic.DeepEqual(existingHpa.Spec.Metrics, hpa.Spec.Metrics) {
-			existingHpa.Spec.Metrics = hpa.Spec.Metrics
-			needsUpdate = true
+		if k8s_err.IsAlreadyExists(err) {
+			raceErr = err
+			existing, err = hpas.Get(ctx, hpaName, metav1.GetOptions{})
 		}
-		// Converge min/max/behavior too: the function's ExecutionStrategy is
-		// their sole source of truth (nothing else writes them), so any drift
-		// means a spec update this executor never applied. The load-bearing
-		// case is a create-routed reconcile carrying an InvokeStrategy update
-		// (a coalesced create+update, or a drift false-alarm re-routing the
-		// update through createFunction): updateFunction's HPA diff never runs
-		// there, and without this convergence the update is consumed
-		// permanently — worse, the deployment gets scaled to the new minScale
-		// while the stale HPA drags it back.
-		if !apiequality.Semantic.DeepEqual(existingHpa.Spec.MinReplicas, hpa.Spec.MinReplicas) ||
-			existingHpa.Spec.MaxReplicas != hpa.Spec.MaxReplicas ||
-			!apiequality.Semantic.DeepEqual(existingHpa.Spec.Behavior, hpa.Spec.Behavior) {
-			existingHpa.Spec.MinReplicas = hpa.Spec.MinReplicas
-			existingHpa.Spec.MaxReplicas = hpa.Spec.MaxReplicas
-			existingHpa.Spec.Behavior = hpa.Spec.Behavior
-			needsUpdate = true
-		}
-		if needsUpdate {
-			existingHpa, err = hpaops.kubernetesClient.AutoscalingV2().HorizontalPodAutoscalers(depl.ObjectMeta.Namespace).Update(ctx, existingHpa, metav1.UpdateOptions{})
-			if err != nil {
-				logger.Error(err, "error reconciling HPA", "HPA", hpaName, "ns", depl.Namespace)
-				return nil, err
-			}
-		}
-		return existingHpa, err
-	} else if k8s_err.IsNotFound(err) {
-		cHpa, err := hpaops.kubernetesClient.AutoscalingV2().HorizontalPodAutoscalers(depl.ObjectMeta.Namespace).Create(ctx, hpa, metav1.CreateOptions{})
-		if err != nil {
-			if k8s_err.IsAlreadyExists(err) {
-				cHpa, err = hpaops.kubernetesClient.AutoscalingV2().HorizontalPodAutoscalers(depl.ObjectMeta.Namespace).Get(ctx, hpaName, metav1.GetOptions{})
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-		otelUtils.SpanTrackEvent(ctx, "hpaCreated", otelUtils.GetAttributesForHPA(cHpa)...)
-		return cHpa, nil
 	}
-	return nil, err
+	if err == nil {
+		if existing.DeletionTimestamp != nil {
+			return nil, k8s_err.NewConflict(asv2.Resource("horizontalpodautoscalers"), hpaName, errors.New("autoscaler is terminating"))
+		}
+		adopt := existing.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != hpaops.instanceID
+		if adopt {
+			existing.Annotations = hpa.Annotations
+			existing.Labels = hpa.Labels
+			existing.OwnerReferences = hpa.OwnerReferences
+		}
+		// A create can absorb a function update. Reconcile the target, normalized
+		// container metrics and scale limits before the HPA can undo the scale-up.
+		if !adopt && apiequality.Semantic.DeepEqual(existing.Spec, hpa.Spec) {
+			return existing, nil
+		}
+		existing.Spec = hpa.Spec
+		existing, err = hpas.Update(ctx, existing, metav1.UpdateOptions{})
+		if k8s_err.IsNotFound(err) {
+			return nil, k8s_err.NewConflict(asv2.Resource("horizontalpodautoscalers"), hpaName, err)
+		}
+	}
+	if err != nil {
+		logger.Error(err, "error reconciling HPA", "HPA", hpaName, "ns", depl.Namespace)
+		if raceErr != nil {
+			return nil, fmt.Errorf("%w: reconciling autoscaler: %w", raceErr, err)
+		}
+		return nil, err
+	}
+	return existing, nil
 }
 
 func (hpaops *HpaOperations) GetHpa(ctx context.Context, ns, name string) (*asv2.HorizontalPodAutoscaler, error) {

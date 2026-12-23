@@ -14,9 +14,13 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	asv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/utils/loggerfactory"
@@ -412,6 +416,48 @@ func TestCreateOrGetHpaScaleBoundsReconcile(t *testing.T) {
 			}
 		}
 		return n
+	}
+
+	for _, change := range []string{"stale winner", "deleting winner", "winner disappeared", "wrong target"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			winner := desired(t)
+			winner.UID = "winner"
+			switch change {
+			case "stale winner":
+				winner.Spec.MinReplicas = new(int32(1))
+				winner.Spec.MaxReplicas = 3
+			case "deleting winner":
+				now := metav1.Now()
+				winner.DeletionTimestamp = &now
+				winner.Finalizers = []string{"example.org/test"}
+			case "wrong target":
+				winner.Spec.ScaleTargetRef.Name = "different"
+			}
+			client := fake.NewClientset(winner)
+			if change != "wrong target" {
+				first := true
+				client.PrependReactor("get", "horizontalpodautoscalers", func(a ktesting.Action) (bool, runtime.Object, error) {
+					if first || change == "winner disappeared" {
+						first = false
+						return true, nil, apierrors.NewNotFound(a.GetResource().GroupResource(), winner.Name)
+					}
+					return false, nil, nil
+				})
+			}
+			ops := NewHpaOperations(logger, client, instanceID)
+			got, err := ops.CreateOrGetHpa(t.Context(), fn, winner.Name, execStrategy, "fn-container", depl, nil, annotations)
+			if change == "deleting winner" || change == "winner disappeared" {
+				assert.True(t, apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err), "must not clean up by name: %v", err)
+				assert.Nil(t, got)
+				assert.Zero(t, countUpdates(client))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, winner.UID, got.UID)
+			assert.Equal(t, desired(t).Spec, got.Spec)
+			assert.Equal(t, 1, countUpdates(client))
+		})
 	}
 
 	t.Run("stale min/max converge to the execution strategy", func(t *testing.T) {
