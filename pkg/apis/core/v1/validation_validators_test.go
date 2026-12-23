@@ -61,7 +61,9 @@ func TestValidateKubePort(t *testing.T) {
 func TestValidateKubeLabel(t *testing.T) {
 	t.Parallel()
 	require.NoError(t, ValidateKubeLabel("l", map[string]string{}), "empty labels are valid")
-	require.Error(t, ValidateKubeLabel("l", map[string]string{"in valid key": "v"}))
+	require.NoError(t, ValidateKubeLabel("l", map[string]string{"app": "selected", "example.org/empty": ""}))
+	require.ErrorContains(t, ValidateKubeLabel("l", map[string]string{"in valid key": "v"}), "l.Key")
+	require.ErrorContains(t, ValidateKubeLabel("l", map[string]string{"app": "not valid"}), "l.Value")
 }
 
 func TestValidateKubeReference(t *testing.T) {
