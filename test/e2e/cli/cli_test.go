@@ -37,10 +37,6 @@ func TestFissionCLI(t *testing.T) {
 	err = services.StartServices(ctx, f, mgr)
 	require.NoError(t, err)
 
-	// Capped by the route's ready timeout (WaitReady doc).
-	err = f.WaitReady(ctx, "webhook")
-	require.NoError(t, err)
-
 	fissionClient, err := f.ClientGen().GetFissionClient()
 	require.NoError(t, err)
 

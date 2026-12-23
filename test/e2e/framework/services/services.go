@@ -70,6 +70,11 @@ func StartServices(ctx context.Context, f *framework.Framework, mgr *errgroup.Gr
 	if err := f.RegisterService("webhook", webhookPort, framework.WithTLSReadyCheck()); err != nil {
 		return err
 	}
+	// envtest chose a port before the webhook opened its socket. Wait for
+	// TLS before another service can claim that port with Listen(":0").
+	if err := f.WaitReady(ctx, "webhook"); err != nil {
+		return fmt.Errorf("waiting for webhook TLS readiness: %w", err)
+	}
 
 	// namespace settings for components
 	os.Setenv("FISSION_BUILDER_NAMESPACE", "")
