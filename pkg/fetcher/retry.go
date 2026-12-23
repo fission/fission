@@ -6,6 +6,9 @@ package fetcher
 
 import (
 	"context"
+	"errors"
+	"net"
+	"syscall"
 	"time"
 )
 
@@ -70,4 +73,14 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-time.After(d):
 		return true
 	}
+}
+
+// SpecializationDialFailure identifies failures before a connection was made.
+// HTTP clients wrap the operation in a URL error. A reset or premature EOF
+// can follow a successful POST and must not trigger another load.
+func SpecializationDialFailure(err error) bool {
+	if op, ok := errors.AsType[*net.OpError](err); ok {
+		return op.Op == "dial"
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
 }

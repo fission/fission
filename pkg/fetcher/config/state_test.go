@@ -102,3 +102,14 @@ func TestSpecializePayloadCarriesNoToken(t *testing.T) {
 	require.True(t, json.Valid([]byte(payload)), "payload must be valid JSON")
 	assert.True(t, strings.HasPrefix(strings.TrimSpace(payload), "{"), "payload must be a JSON object")
 }
+
+func TestSpecializeImplicitPackageNamespace(t *testing.T) {
+	t.Parallel()
+	fn := stateTestFn(nil)
+	fn.Spec.Package.PackageRef.Namespace = ""
+	cfg, err := MakeFetcherConfig("/userfunc")
+	require.NoError(t, err)
+	req := cfg.NewSpecializeRequest(fn, stateTestEnv())
+	assert.Equal(t, fn.Namespace, req.FetchReq.Package.Namespace)
+	assert.Empty(t, fn.Spec.Package.PackageRef.Namespace)
+}
