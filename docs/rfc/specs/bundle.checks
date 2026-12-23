@@ -1,0 +1,5 @@
+bundle-startup:OnlyHealthyWaits
+bundle-worker:OnlyHealthyWaits
+bundle-job:OnlyHealthyWaits
+bundle-cancel:CanDrain
+bundle-status:ExitStatus
