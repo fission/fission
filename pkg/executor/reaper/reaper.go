@@ -65,7 +65,13 @@ func DeleteKubeObject(ctx context.Context, kubeClient kubernetes.Interface, kube
 	var err error
 	switch strings.ToLower(kubeobj.Kind) {
 	case "pod":
-		err = kubeClient.CoreV1().Pods(kubeobj.Namespace).Delete(ctx, kubeobj.Name, metav1.DeleteOptions{})
+		// A delayed drain can outlive the pod. Its resourceVersion
+		// changes during drain, but its UID must remain the same.
+		opts := metav1.DeleteOptions{}
+		if kubeobj.UID != "" {
+			opts.Preconditions = &metav1.Preconditions{UID: &kubeobj.UID}
+		}
+		err = kubeClient.CoreV1().Pods(kubeobj.Namespace).Delete(ctx, kubeobj.Name, opts)
 	case "service":
 		err = kubeClient.CoreV1().Services(kubeobj.Namespace).Delete(ctx, kubeobj.Name, metav1.DeleteOptions{})
 	case "deployment":

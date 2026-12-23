@@ -1,0 +1,5 @@
+deploymentcache-single:D1AddressOwners
+deploymentcache-clear:D1AddressOwners
+deploymentcache-reuse:D2KeepReplacement
+deploymentcache-stale:D3KeepTouched
+deploymentcache-hit:D3KeepTouched

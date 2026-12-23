@@ -1,0 +1,3 @@
+poolrelease-retry:NoForeignRelease
+poolrelease-reuse:NoForeignRelease
+poolrelease-legacy:NoForeignRelease
