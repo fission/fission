@@ -6,6 +6,7 @@ package asyncinvoke
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -81,7 +82,19 @@ func Enqueue(ctx context.Context, q statestore.Queue, w http.ResponseWriter, r *
 	if queue == "" {
 		queue = DefaultQueue
 	}
-	return encodeAndEnqueue(ctx, q, queue, env, statestore.EnqueueOptions{DedupKey: p.DedupKey})
+	return encodeAndEnqueue(ctx, q, queue, env, statestore.EnqueueOptions{DedupKey: p.scopedDedupKey()})
+}
+
+// scopedDedupKey keeps retries for one resolved target together on the shared
+// queue. Kubernetes names and version labels cannot contain '/', and the
+// caller key comes last. Hash the tuple to bound the size of the SQL index
+// entry. A newline cannot occur in a legacy raw HTTP header value.
+func (p Params) scopedDedupKey() string {
+	if p.DedupKey == "" {
+		return ""
+	}
+	target := p.Namespace + "/" + p.Function + "/" + p.FunctionVersion + "/" + p.DedupKey
+	return fmt.Sprintf("async-v1\n%x", sha256.Sum256([]byte(target)))
 }
 
 // encodeAndEnqueue is the single write path for the durable envelope wire-shape:

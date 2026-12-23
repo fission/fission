@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -20,6 +21,8 @@ import (
 	"github.com/fission/fission/pkg/utils"
 )
 
+// Use each server's transport. Closing a parallel httptest server calls
+// CloseIdleConnections on the default transport during delivery retries.
 func TestHTTPDelivererDelivers(t *testing.T) {
 	t.Parallel()
 	var (
@@ -35,7 +38,7 @@ func TestHTTPDelivererDelivers(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
 	env := Envelope{
 		Namespace: "ns", Function: "fn", Method: http.MethodPut, Query: "a=1",
 		Headers: map[string]string{"Content-Type": "application/json", "X-Request-Id": "r1"},
@@ -65,7 +68,7 @@ func TestHTTPDelivererCapturesAndTruncatesBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
 	// A destination is declared, so the response body is captured for the result
 	// envelope — and flagged truncated when it exceeds the cap.
 	env := Envelope{Namespace: "ns", Function: "fn", OnSuccess: &Destination{FunctionName: "next"}}
@@ -86,7 +89,7 @@ func TestHTTPDelivererSkipsBodyWithoutDestination(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
 	res := d.Deliver(context.Background(), Envelope{Namespace: "ns", Function: "fn"}, "id", 1)
 	require.NoError(t, res.Err)
 	assert.Equal(t, http.StatusOK, res.StatusCode)
@@ -107,7 +110,7 @@ func TestHTTPDelivererCapturesOnlyFiringDestinationBody(t *testing.T) {
 		}))
 		defer srv.Close()
 		env.Namespace, env.Function = "ns", "fn"
-		return NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard()).Deliver(context.Background(), env, "id", 1).Body
+		return NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard()).Deliver(context.Background(), env, "id", 1).Body
 	}
 	onSuccess := Envelope{OnSuccess: &Destination{FunctionName: "s"}}
 	onFailure := Envelope{OnFailure: &Destination{FunctionName: "f"}}
@@ -126,7 +129,7 @@ func TestHTTPDelivererDefaultNamespaceFold(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
 	d.Deliver(context.Background(), Envelope{Namespace: "default", Function: "fn"}, "id", 1)
 	assert.Equal(t, "/fission-function/fn", gotPath, "default namespace folds (matches the registered route)")
 }
@@ -139,7 +142,7 @@ func TestHTTPDelivererMethodDefaultsPost(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
 	d.Deliver(context.Background(), Envelope{Namespace: "ns", Function: "fn"}, "id", 1) // Method empty
 	assert.Equal(t, http.MethodPost, gotMethod)
 }
@@ -172,14 +175,14 @@ func TestHTTPDelivererHMACAcceptedByVerifier(t *testing.T) {
 
 	env := Envelope{Namespace: "ns", Function: "fn", Body: []byte("x")}
 
-	signed := NewHTTPDeliverer(srv.URL, master, nil, logr.Discard())
+	signed := NewHTTPDeliverer(srv.URL, master, srv.Client().Transport, logr.Discard())
 	res := signed.Deliver(context.Background(), env, "id", 1)
 	require.NoError(t, res.Err)
 	assert.Equal(t, http.StatusOK, res.StatusCode, "signed delivery accepted")
 	assert.True(t, reached)
 
 	reached = false
-	unsigned := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	unsigned := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
 	res = unsigned.Deliver(context.Background(), env, "id", 1)
 	require.NoError(t, res.Err) // a rejection is an HTTP status, not a transport error
 	assert.NotEqual(t, http.StatusOK, res.StatusCode, "unsigned delivery rejected")
@@ -198,7 +201,7 @@ func TestHTTPDelivererVersionPinned_TargetsVersionedRoute(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
 	env := Envelope{Namespace: "ns", Function: "hello", FunctionVersion: "hello-v1"}
 	res := d.Deliver(context.Background(), env, "id", 1)
 	require.NoError(t, res.Err)
@@ -228,7 +231,7 @@ func TestHTTPDelivererVersionPinned_FallsBackOnMarkedNotFound(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, nil, logr.Discard(), versionDeleted)
+	d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, srv.Client().Transport, logr.Discard(), versionDeleted)
 	env := Envelope{Namespace: "ns", Function: "hello", FunctionVersion: "hello-vGONE"}
 	res := d.Deliver(context.Background(), env, "id", 1)
 	require.NoError(t, res.Err)
@@ -253,7 +256,7 @@ func TestHTTPDelivererVersionPinned_MarkedNotFoundFallsBackExactlyOnce(t *testin
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, nil, logr.Discard(), versionDeleted)
+	d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, srv.Client().Transport, logr.Discard(), versionDeleted)
 	env := Envelope{Namespace: "ns", Function: "hello", FunctionVersion: "hello-vGONE"}
 	res := d.Deliver(context.Background(), env, "id", 1)
 	require.NoError(t, res.Err)
@@ -281,7 +284,7 @@ func TestHTTPDelivererVersionPinned_NoFallbackOnPlainFunction404(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, nil, logr.Discard(), versionDeleted)
+	d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, srv.Client().Transport, logr.Discard(), versionDeleted)
 	env := Envelope{
 		Namespace: "ns", Function: "lookup", FunctionVersion: "lookup-v3",
 		OnFailure: &Destination{FunctionName: "on-fail"},
@@ -309,7 +312,7 @@ func TestHTTPDelivererVersionPinned_NoFallbackOnOtherStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
 	env := Envelope{Namespace: "ns", Function: "hello", FunctionVersion: "hello-v1"}
 	res := d.Deliver(context.Background(), env, "id", 1)
 	require.NoError(t, res.Err)
@@ -331,7 +334,7 @@ func TestHTTPDelivererUnversioned_NoFallbackMachinery(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := NewHTTPDeliverer(srv.URL, nil, nil, logr.Discard())
+	d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
 	res := d.Deliver(context.Background(), Envelope{Namespace: "ns", Function: "hello"}, "id", 1)
 	require.NoError(t, res.Err)
 	assert.Equal(t, http.StatusNotFound, res.StatusCode)
@@ -362,7 +365,7 @@ func TestVersionMissRequiresDeletion(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			}))
 			t.Cleanup(srv.Close)
-			d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, nil, logr.Discard(), tc.check)
+			d := NewHTTPDelivererWithVersionCheck(srv.URL, nil, srv.Client().Transport, logr.Discard(), tc.check)
 			env := Envelope{Namespace: "ns", Function: "hello", FunctionVersion: "hello-v1"}
 			first := d.Deliver(t.Context(), env, "id", 1)
 			require.Equal(t, actionRetry, classify(first))
@@ -375,3 +378,37 @@ func TestVersionMissRequiresDeletion(t *testing.T) {
 }
 
 func versionDeleted(context.Context, string, string) (bool, error) { return true, nil }
+
+func TestHTTPDelivererReturnsRedirectToDispatcher(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{
+		http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect,
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) > 1 {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Location", "/next")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "original response")
+			}))
+			defer srv.Close()
+			d := NewHTTPDeliverer(srv.URL, nil, srv.Client().Transport, logr.Discard())
+			env := Envelope{
+				Namespace: "ns", Function: "fn", FunctionVersion: "fn-v1",
+				Body: []byte("event"), OnFailure: &Destination{FunctionName: "failed"},
+			}
+			res := d.Deliver(t.Context(), env, "id", 1)
+			require.NoError(t, res.Err)
+			assert.Equal(t, int32(1), requests.Load())
+			assert.Equal(t, status, res.StatusCode)
+			assert.Equal(t, "original response", string(res.Body))
+			assert.Equal(t, actionRetry, classify(res))
+		})
+	}
+}
