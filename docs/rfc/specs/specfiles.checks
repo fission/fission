@@ -1,0 +1,4 @@
+specfiles-honorfiles:Files
+specfiles-honordirs:Trees
+specfiles-requireinput:Input
+specfiles-cleanup:Clean

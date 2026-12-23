@@ -456,6 +456,7 @@ func TestSpecApplyListsPackagesOnce(t *testing.T) {
 
 	fr := &FissionResources{
 		DeploymentConfig: spectypes.DeploymentConfig{Name: "test", UID: "uid-1"},
+		Functions:        []fv1.Function{poolmgrFunction("fn", "hello", "")},
 		Packages:         []fv1.Package{*live.DeepCopy()},
 	}
 

@@ -308,3 +308,30 @@ func TestLocationString(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "spec.yaml:7", Location{Path: "spec.yaml", Line: 7}.String())
 }
+
+func TestValidateImplicitPackageNamespace(t *testing.T) {
+	t.Parallel()
+	fr := newFissionResources()
+	fr.Functions = []fv1.Function{poolmgrFunction("fn", "pkg", "")}
+	fr.Packages = []fv1.Package{{Name: "pkg", Namespace: "default"}}
+	fr.Functions[0].Spec.InvokeStrategy.StrategyType = "execution"
+	fr.Packages[0].Spec.Environment = fr.Functions[0].Spec.Environment
+	_, err := validateWith(t, fr)
+	require.NoError(t, err)
+}
+
+func TestSpecImplicitEnvironment(t *testing.T) {
+	t.Parallel()
+	fr := newFissionResources()
+	fn := poolmgrFunction("fn", "pkg", "default")
+	fn.Spec.Environment.Namespace = ""
+	fn.Spec.InvokeStrategy.StrategyType = "execution"
+	fr.Functions = []fv1.Function{fn}
+	fr.Packages = []fv1.Package{{Name: "pkg", Namespace: "default"}}
+	fr.Packages[0].Spec.Environment = fn.Spec.Environment
+	fr.Environments = []fv1.Environment{{Name: "env", Namespace: "default"}}
+	fr.Environments[0].Spec.Runtime.Image = "registry/team:v1"
+	warnings, err := validateWith(t, fr)
+	require.NoError(t, err)
+	assert.NotContains(t, warnings, "Environment env is referenced in function fn but not declared in specs")
+}

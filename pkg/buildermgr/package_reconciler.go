@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/generated/clientset/versioned"
 	"github.com/fission/fission/pkg/utils"
 )
@@ -497,7 +498,7 @@ func setInitialBuildStatus(ctx context.Context, fissionClient versioned.Interfac
 			fresh.Status.BuildStatus = fv1.BuildStatusFailed
 			fresh.Status.BuildLog = "Both deploy and source archive are empty"
 		}
-		setPackageBuildCondition(&fresh.Status, fresh.Status.BuildStatus, fresh.Status.BuildLog, fresh.Generation)
+		conditions.SetPackageBuild(&fresh.Status, fresh.Generation)
 		var uerr error
 		out, uerr = packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
 		return uerr

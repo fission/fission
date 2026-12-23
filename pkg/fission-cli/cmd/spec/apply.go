@@ -23,11 +23,9 @@ import (
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/cli"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
 	pkgutil "github.com/fission/fission/pkg/fission-cli/cmd/package/util"
-	spectypes "github.com/fission/fission/pkg/fission-cli/cmd/spec/types"
 	"github.com/fission/fission/pkg/fission-cli/console"
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
 	"github.com/fission/fission/pkg/fission-cli/util"
-	"github.com/fission/fission/pkg/utils"
 )
 
 type ApplySubCommand struct {
@@ -390,8 +388,13 @@ func applyArchives(input cli.Input, fclient cmd.Client, specDir string, fr *Fiss
 	// point at archive URLs.
 
 	// create archives locally and calculate checksums
+	var temps archiveTemps
+	defer temps.cleanup()
 	for _, aus := range fr.ArchiveUploadSpecs {
-		ar, err := localArchiveFromSpec(input.Context(), specDir, &aus)
+		if _, exists := archiveFiles[ARCHIVE_URL_PREFIX+aus.Name]; exists {
+			return fmt.Errorf("duplicate archive name %q", aus.Name)
+		}
+		ar, err := temps.localArchiveFromSpec(input.Context(), specDir, &aus)
 		if err != nil {
 			return err
 		}
@@ -399,15 +402,9 @@ func applyArchives(input cli.Input, fclient cmd.Client, specDir string, fr *Fiss
 		archiveFiles[archiveUrl] = *ar
 	}
 
-	// make content-indexed map of available archives from the caller's snapshot
-	availableArchives := make(map[string]string) // (sha256 -> url)
-	for _, pkg := range livePkgs {
-		for _, ar := range []fv1.Archive{pkg.Spec.Source, pkg.Spec.Deployment} {
-			if ar.Type == fv1.ArchiveTypeUrl && len(ar.URL) > 0 {
-				availableArchives[ar.Checksum.Sum] = ar.URL
-			}
-		}
-	}
+	// A checksum from another Package is only a candidate. Confirm ownership
+	// and existence with the configured storage service before sharing its URL.
+	lookup := newArchiveLookup(input.Context(), fclient, livePkgs)
 
 	// upload archives that we need to, updating the map
 	for name, ar := range archiveFiles {
@@ -415,7 +412,7 @@ func applyArchives(input cli.Input, fclient cmd.Client, specDir string, fr *Fiss
 			continue
 		}
 		// does the archive exist already?
-		if url, ok := availableArchives[ar.Checksum.Sum]; ok {
+		if url := lookup(ar.Checksum); url != "" {
 			fmt.Printf("archive %v exists, not uploading\n", name)
 			ar.URL = url
 			archiveFiles[name] = ar
@@ -548,9 +545,10 @@ func applyResources(input cli.Input, fclient cmd.Client, specDir string, fr *Fis
 		if f.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypeContainer {
 			continue
 		}
+		ref := f.ResolvedPackageRef()
 		k := k8sCache.MetaObjectToName(&metav1.ObjectMeta{
-			Namespace: f.Spec.Package.PackageRef.Namespace,
-			Name:      f.Spec.Package.PackageRef.Name,
+			Namespace: ref.Namespace,
+			Name:      ref.Name,
 		}).String()
 		m, ok := pkgMeta[k]
 		if !ok {
@@ -559,7 +557,7 @@ func applyResources(input cli.Input, fclient cmd.Client, specDir string, fr *Fis
 			// that as an error, so that we encourage self-contained specs.
 			// Is there a good use case for non-self contained specs?
 			return nil, nil, fmt.Errorf("function %v/%v references package %v/%v, which doesn't exist in the specs",
-				f.Namespace, f.Name, f.Spec.Package.PackageRef.Namespace, f.Spec.Package.PackageRef.Name)
+				f.Namespace, f.Name, ref.Namespace, ref.Name)
 		}
 
 		// Default to the package's current ResourceVersion. That is right when
@@ -580,8 +578,8 @@ func applyResources(input cli.Input, fclient cmd.Client, specDir string, fr *Fis
 		// package restamping only fires when pkgB itself is written.
 		fnKey := k8sCache.MetaObjectToName(&f.ObjectMeta).String()
 		if live, isLive := liveStamps[fnKey]; !written[k] && isLive &&
-			live.Name == f.Spec.Package.PackageRef.Name &&
-			live.Namespace == f.Spec.Package.PackageRef.Namespace {
+			live.Name == ref.Name &&
+			live.Namespace == ref.Namespace {
 			rv = live.ResourceVersion
 		}
 		fr.Functions[i].Spec.Package.PackageRef.ResourceVersion = rv
@@ -641,107 +639,6 @@ func applyResources(input cli.Input, fclient cmd.Client, specDir string, fr *Fis
 	applyStatus["MessageQueueTrigger"] = *ras
 
 	return pkgMeta, applyStatus, nil
-}
-
-// localArchiveFromSpec creates an archive on the local filesystem from the given spec,
-// and returns its path and checksum.
-func localArchiveFromSpec(ctx context.Context, specDir string, aus *spectypes.ArchiveUploadSpec) (*fv1.Archive, error) {
-	// get root dir
-	var rootDir string
-
-	if len(aus.RootDir) == 0 {
-		rootDir = filepath.Clean(specDir + "/..")
-	} else {
-		rootDir = aus.RootDir
-	}
-
-	// get a list of files from the include/exclude globs.
-	//
-	// XXX if there are lots of globs it's probably more efficient
-	// to do a filepath.Walk and call path.Match on each path...
-	files := make([]string, 0)
-
-	// checking if file is a zip
-	if match, _ := utils.IsZip(ctx, aus.IncludeGlobs[0]); match && len(aus.IncludeGlobs) == 1 {
-		files = append(files, aus.IncludeGlobs[0])
-	} else {
-		for _, relativeGlob := range aus.IncludeGlobs {
-			absGlob := filepath.Join(rootDir, relativeGlob)
-			console.Verbose(2, "try to find globs in path '%v'", absGlob)
-			fs, err := utils.FindAllGlobs(absGlob)
-			if err != nil {
-				return nil, fmt.Errorf("invalid glob in archive %v: %v: %w", aus.Name, relativeGlob, err)
-			}
-			files = append(files, fs...)
-		}
-	}
-
-	if len(files) == 0 {
-		return nil, fmt.Errorf("archive '%v' is empty", aus.Name)
-	}
-
-	// if it's just one file, use its path directly
-	var archiveFileName string
-	var isSingleFile bool
-
-	if len(files) == 1 {
-		// check whether a path destination is file or directory
-		f, err := os.Stat(files[0])
-		if err != nil {
-			return nil, err
-		}
-		if !f.IsDir() {
-			isSingleFile = true
-			archiveFileName = files[0]
-		}
-	}
-
-	if len(files) > 1 || !isSingleFile {
-		// Generate archive name with .zip extension and pack all files under it.
-		archiveFile, err := os.CreateTemp("", fmt.Sprintf("fission-archive-%v-*.zip", aus.Name))
-		if err != nil {
-			return nil, err
-		}
-		archiveFileName = archiveFile.Name()
-
-		_, err = utils.MakeZipArchiveWithGlobs(ctx, archiveFileName, files...)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	size, err := utils.FileSize(archiveFileName)
-	if err != nil {
-		return nil, err
-	}
-
-	// figure out if we're making a literal or a URL-based archive
-	if size < fv1.ArchiveLiteralSizeLimit {
-		contents, err := pkgutil.GetContents(archiveFileName)
-		if err != nil {
-			return nil, err
-		}
-		return &fv1.Archive{
-			Type:    fv1.ArchiveTypeLiteral,
-			Literal: contents,
-		}, nil
-	} else {
-		// checksum
-		csum, err := utils.GetFileChecksum(archiveFileName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to calculate archive checksum for %v (%v): %v", aus.Name, archiveFileName, err)
-		}
-
-		// archive object
-		return &fv1.Archive{
-			Type: fv1.ArchiveTypeUrl,
-			// we should be actually be adding a "file://" prefix, but this archive is only an
-			// intermediate step, so just the path works fine.
-			URL:      archiveFileName,
-			Checksum: *csum,
-		}, nil
-
-	}
 }
 
 func waitForPackageBuild(ctx context.Context, fclient cmd.Client, pkg *fv1.Package) (*fv1.Package, error) {
@@ -888,7 +785,7 @@ func liveFunctionStamps(ctx context.Context, fclient cmd.Client) (map[string]fv1
 	out := make(map[string]fv1.PackageRef, len(list.Items))
 	for i := range list.Items {
 		fn := &list.Items[i]
-		out[k8sCache.MetaObjectToName(&fn.ObjectMeta).String()] = fn.Spec.Package.PackageRef
+		out[k8sCache.MetaObjectToName(&fn.ObjectMeta).String()] = fn.ResolvedPackageRef()
 	}
 	return out, nil
 }
