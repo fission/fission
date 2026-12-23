@@ -1,0 +1,5 @@
+fetchrecovery-active:Protected
+fetchrecovery-foreign:Protected
+fetchrecovery-swap:Protected
+fetchrecovery-early:Reclaimed
+fetchrecovery-inherited:Reclaimed
