@@ -14,20 +14,29 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/fetcher"
+	"github.com/fission/fission/pkg/fission-cli/cliwrapper/driver/dummy"
+	"github.com/fission/fission/pkg/fission-cli/cmd"
+	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
+	fissionfake "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 	"github.com/fission/fission/pkg/utils/correlation"
 )
 
@@ -290,13 +299,63 @@ func TestRunLocalV1UsesTextSpecialize(t *testing.T) {
 	assert.Empty(t, f.specializeBody, "v1 specialize body is empty")
 }
 
+func TestRunLocalCancelledStart(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	removed := make(chan string, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1.52/containers/create", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"Id":"created"}`)
+	})
+	mux.HandleFunc("POST /v1.52/containers/created/start", func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("DELETE /v1.52/containers/created", func(w http.ResponseWriter, r *http.Request) {
+		removed <- r.URL.Query().Get("force")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	cli, err := client.New(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithAPIVersion("1.52"))
+	require.NoError(t, err)
+	rt := &dockerRuntime{cli: cli}
+	t.Cleanup(func() { _ = rt.Close() })
+	binding := t.TempDir()
+	var stderr bytes.Buffer
+	// Call the real Docker start path without pulling an image.
+	f := &cancelStartRuntime{dockerRuntime: rt}
+	cfg := runConfig{image: "test", containerPort: 8888, keep: true,
+		extraMounts: []bindMount{{HostDir: binding, ContainerDir: "/configs/default/settings"}}}
+	err = runLocal(ctx, f, cfg, io.Discard, &stderr)
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case force := <-removed:
+		assert.Equal(t, "1", force)
+	default:
+		t.Error("created container was not removed")
+	}
+	assert.NoDirExists(t, binding)
+	assert.NotContains(t, stderr.String(), "Keeping")
+}
+
+type cancelStartRuntime struct{ *dockerRuntime }
+
+func (*cancelStartRuntime) PullImage(context.Context, string) error { return nil }
+
 func TestRunLocalKeepLeavesContainer(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
 	f := &fakeRuntime{echo: "ok"}
 	// The --keep path intentionally leaves the fake's HTTP server running; reclaim
 	// it after the test regardless of assertion outcome.
 	t.Cleanup(func() { _ = f.Stop(context.Background(), "") })
 
+	binding := t.TempDir()
 	cfg := runConfig{
+		extraMounts:   []bindMount{{HostDir: binding, ContainerDir: "/configs/default/one"}},
 		image:         "img:test",
 		containerPort: envContainerPort,
 		specialize:    true,
@@ -310,8 +369,85 @@ func TestRunLocalKeepLeavesContainer(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	require.NoError(t, runLocal(t.Context(), f, cfg, &stdout, &stderr))
 
+	require.NotEmpty(t, f.lastSpec.Mounts)
+	dir := f.lastSpec.Mounts[0].HostDir
+	assert.DirExists(t, dir)
+	assert.DirExists(t, binding)
+	assert.Contains(t, stderr.String(), binding)
 	assert.False(t, f.stopped, "container should be left running with --keep")
 	assert.Contains(t, stderr.String(), "Keeping container")
+}
+
+func TestRunPreparationFailureCleanup(t *testing.T) {
+	meta := metav1.ObjectMeta{Name: "one", Namespace: "default"}
+	kc := k8sfake.NewClientset(&corev1.Secret{ObjectMeta: meta, Data: map[string][]byte{"key": []byte("value")}},
+		&corev1.ConfigMap{ObjectMeta: meta, Data: map[string]string{"key": "value"}})
+	cmd.ResetClientsetForTest()
+	cmd.SetClientset(cmd.Client{KubernetesClient: kc, FissionClientSet: &fissionfake.Clientset{}})
+	t.Cleanup(cmd.ResetClientsetForTest)
+	for _, tc := range []struct {
+		name  string
+		flags []dummy.Flag
+	}{
+		{"second secret missing", []dummy.Flag{dummy.StringSlice(flagkey.FnSecret, []string{"one", "missing"})}},
+		{"config map missing", []dummy.Flag{dummy.StringSlice(flagkey.FnSecret, []string{"one"}), dummy.StringSlice(flagkey.FnCfgMap, []string{"missing"})}},
+		{"invalid secret path", []dummy.Flag{dummy.StringSlice(flagkey.FnSecretMount, []string{"one=../invalid"})}},
+		{"invalid config map path", []dummy.Flag{dummy.StringSlice(flagkey.FnCfgMapMount, []string{"one=../invalid"})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkRunTempDir(t)
+			mounts, err := (&RunSubCommand{}).materializeBindings(dummy.TestFlagSetWith(tc.flags...), "default")
+			require.Error(t, err)
+			assert.Nil(t, mounts)
+		})
+	}
+	for _, keep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure after binding setup keep=%t", keep), func(t *testing.T) {
+			input := dummy.TestFlagSetWith(
+				dummy.String(flagkey.Namespace, "default"),
+				dummy.String(flagkey.FnExecutorType, string(fv1.ExecutorTypePoolmgr)),
+				dummy.String(flagkey.FnImageName, "test"),
+				dummy.String(flagkey.PkgCode, filepath.Join(t.TempDir(), "missing")),
+				dummy.StringSlice(flagkey.FnSecret, []string{"one"}),
+				dummy.StringSlice(flagkey.FnCfgMap, []string{"one"}),
+			)
+			input.SetBool(flagkey.FnRunKeep, keep)
+			t.Setenv("DOCKER_HOST", "tcp://127.0.0.1:1")
+			t.Setenv("DOCKER_CERT_PATH", "")
+			t.Setenv("DOCKER_TLS_VERIFY", "")
+			t.Setenv("DOCKER_API_VERSION", "")
+			checkRunTempDir(t)
+			kc.ClearActions()
+			require.ErrorContains(t, Run(input), "reading source")
+			require.Len(t, kc.Actions(), 2)
+		})
+	}
+	t.Run("binding write failure", func(t *testing.T) {
+		checkRunTempDir(t)
+		_, err := writeBindingDir("binding-", map[string][]byte{"../invalid": nil})
+		require.Error(t, err)
+	})
+	t.Run("source staging failure", func(t *testing.T) {
+		cfg := runConfig{builderImage: "builder:test", codePath: filepath.Join(t.TempDir(), "missing")}
+		checkRunTempDir(t)
+		require.NotPanics(t, func() {
+			_, err := prepareEnvSource(t.Context(), &fakeRuntime{}, cfg, io.Discard)
+			assert.ErrorContains(t, err, "staging source")
+		})
+	})
+}
+
+func checkRunTempDir(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, dir)
+	}
+	t.Cleanup(func() {
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		assert.Empty(t, entries)
+	})
 }
 
 func TestWriteBindingDirRejectsTraversalKey(t *testing.T) {
@@ -427,31 +563,156 @@ func TestRunLocalPropagatesEnvAndPorts(t *testing.T) {
 	assert.Equal(t, 5005, f.lastSpec.Ports[1].Host)
 }
 
-// requireReSpecialize waits for an edit to path to trigger a re-specialize,
-// rewriting the file on every tick rather than once.
-//
-// serveAndWatch registers the fsnotify watch AFTER the initial specialize —
-// runLocal specializes inside launch(), then calls serveAndWatch, which is
-// where addWatchTree/watcher.Add happen. A caller that writes as soon as it
-// observes that first specialize can therefore land its write in the gap
-// before the watch exists, and inotify has no replay: the event is lost for
-// good and the reload never comes. Rewriting each tick closes the gap.
-//
-// The tick must stay above serveAndWatch's 250ms debounce. A faster rewrite
-// loop would keep restarting drainBurst's quiet period, so the burst would
-// never drain and no reload would fire at all.
+// One edit must be enough, even while the first runtime is starting.
 func requireReSpecialize(t *testing.T, f *fakeRuntime, path, content, msg string) {
 	t.Helper()
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	require.Eventually(t, func() bool {
-		if f.getSpecializePath() == "/v2/specialize" {
-			return true
+		return f.getSpecializePath() == "/v2/specialize"
+	}, 5*time.Second, 10*time.Millisecond, msg)
+}
+
+type editDuringPullRuntime struct {
+	fakeRuntime
+	path     string
+	launches chan string
+}
+
+func (f *editDuringPullRuntime) PullImage(context.Context, string) error {
+	// The first copy is already staged, but the runtime has yet to start.
+	return os.WriteFile(f.path, []byte("v2"), 0o644)
+}
+
+func (f *editDuringPullRuntime) StartContainer(ctx context.Context, spec containerSpec) (string, error) {
+	data, err := os.ReadFile(filepath.Join(spec.Mounts[0].HostDir, targetFilename(2)))
+	if err != nil {
+		return "", err
+	}
+	select {
+	case f.launches <- string(data):
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	return f.fakeRuntime.StartContainer(ctx, spec)
+}
+
+func TestRunWatchEditDuringPull(t *testing.T) {
+	t.Parallel()
+	f := &editDuringPullRuntime{path: writeTempCode(t, "v1"), launches: make(chan string, 2)}
+	cfg := runConfig{image: "img:test", codePath: f.path, specialize: true, watch: true, envVersion: 2, containerPort: envContainerPort}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runLocal(ctx, f, cfg, io.Discard, io.Discard) }()
+	for _, expected := range []string{"v1", "v2"} {
+		select {
+		case data := <-f.launches:
+			require.Equal(t, expected, data)
+		case err := <-done:
+			t.Fatalf("watch ended before loading %s: %v", expected, err)
+		case <-ctx.Done():
+			t.Fatalf("watch missed %s during startup", expected)
 		}
-		// Errors are not asserted here: this runs on Eventually's goroutine,
-		// where FailNow is invalid. A failing write simply leaves the
-		// condition unsatisfied and fails with msg below.
-		_ = os.WriteFile(path, []byte(content), 0o644)
-		return false
-	}, 12*time.Second, 500*time.Millisecond, msg)
+	}
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestLocalZipRebuild(t *testing.T) {
+	t.Parallel()
+	cfg := runConfig{codePath: filepath.Join(t.TempDir(), "code.zip"), envVersion: 2}
+	stage := func(name string) localSource {
+		t.Helper()
+		file, err := os.Create(cfg.codePath)
+		require.NoError(t, err)
+		zw := zip.NewWriter(file)
+		w, err := zw.Create(name)
+		require.NoError(t, err)
+		_, err = w.Write([]byte(name))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+		require.NoError(t, file.Close())
+		src, err := prepareEnvSource(t.Context(), &fakeRuntime{}, cfg, io.Discard)
+		require.NoError(t, err)
+		t.Cleanup(src.cleanup)
+		return src
+	}
+	old := stage("old.py")
+	next := stage("new.py")
+	assert.FileExists(t, filepath.Join(old.mount.HostDir, "old.py"))
+	assert.NoFileExists(t, filepath.Join(next.mount.HostDir, "old.py"))
+	assert.FileExists(t, filepath.Join(next.mount.HostDir, "new.py"))
+}
+
+type failReplacementRuntime struct {
+	fakeRuntime
+	attempts        []string
+	contents        []string
+	cancelOnRestore context.CancelFunc
+}
+
+func (f *failReplacementRuntime) StartContainer(ctx context.Context, spec containerSpec) (string, error) {
+	dir := spec.Mounts[0].HostDir
+	data, err := os.ReadFile(filepath.Join(dir, targetFilename(2)))
+	if err != nil {
+		return "", err
+	}
+	f.attempts = append(f.attempts, dir)
+	f.contents = append(f.contents, string(data))
+	if len(f.attempts) == 2 {
+		return "", fmt.Errorf("replacement failed")
+	}
+	if len(f.attempts) == 3 && f.cancelOnRestore != nil {
+		f.cancelOnRestore()
+		return "", fmt.Errorf("restore failed")
+	}
+	return f.fakeRuntime.StartContainer(ctx, spec)
+}
+
+func TestRunWatchRestoresStagedSource(t *testing.T) {
+	f := &failReplacementRuntime{}
+	cfg := runConfig{image: "img:test", codePath: writeTempCode(t, "v1"), specialize: true, envVersion: 2, watch: true, containerPort: envContainerPort}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runLocal(ctx, f, cfg, io.Discard, io.Discard) }()
+	require.Eventually(t, func() bool { return f.getSpecializePath() == "/v2/specialize" }, 3*time.Second, 10*time.Millisecond)
+	f.setSpecializePath("")
+	requireReSpecialize(t, &f.fakeRuntime, cfg.codePath, "v2", "failed launch must restore the previous version")
+	cancel()
+	require.NoError(t, <-done)
+	require.GreaterOrEqual(t, len(f.attempts), 3)
+	assert.Equal(t, []string{"v1", "v2", "v1"}, f.contents[:3])
+	assert.NotEqual(t, f.attempts[0], f.attempts[1])
+	assert.Equal(t, f.attempts[0], f.attempts[2])
+	for _, dir := range f.attempts {
+		assert.NoDirExists(t, dir)
+	}
+}
+
+func TestRunWatchKeepAfterFailedRestore(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := &failReplacementRuntime{cancelOnRestore: cancel}
+	binding := t.TempDir()
+	cfg := runConfig{
+		image: "img:test", codePath: writeTempCode(t, "v1"), specialize: true, envVersion: 2,
+		watch: true, keep: true, containerPort: envContainerPort,
+		extraMounts: []bindMount{{HostDir: binding, ContainerDir: "/secrets/default/one"}},
+	}
+	var stderr bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- runLocal(ctx, f, cfg, io.Discard, &stderr) }()
+	require.Eventually(t, func() bool { return f.getSpecializePath() == "/v2/specialize" }, 3*time.Second, 10*time.Millisecond)
+	require.NoError(t, os.WriteFile(cfg.codePath, []byte("v2"), 0o644))
+	require.Eventually(t, func() bool { return ctx.Err() != nil }, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, <-done)
+	assert.Contains(t, stderr.String(), "restore failed")
+	assert.NotContains(t, stderr.String(), "Keeping")
+	assert.NoDirExists(t, binding)
+	for _, dir := range f.attempts {
+		assert.NoDirExists(t, dir)
+	}
 }
 
 func TestRunLocalWatchReloadsOnChange(t *testing.T) {
@@ -481,6 +742,69 @@ func TestRunLocalWatchReloadsOnChange(t *testing.T) {
 	cancel()
 	require.NoError(t, <-done)
 	assert.True(t, f.stopped)
+}
+
+func TestSourceWatchDebounce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		watcher := &fsnotify.Watcher{Events: make(chan fsnotify.Event), Errors: make(chan error)}
+		cfg := runConfig{codePath: "main.go"}
+		reloads := 0
+		done := make(chan error, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			done <- serveAndWatch(ctx, cfg, 0, watcher, cfg.codePath, func() error {
+				reloads++
+				return nil
+			}, io.Discard)
+		}()
+		edit := fsnotify.Event{Name: cfg.codePath, Op: fsnotify.Write}
+		watcher.Events <- edit
+		time.Sleep(200 * time.Millisecond)
+		watcher.Events <- edit
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		assert.Zero(t, reloads)
+		// Other files in the same parent must not postpone this reload.
+		watcher.Events <- fsnotify.Event{Name: "other.go", Op: fsnotify.Write}
+		time.Sleep(60 * time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, 1, reloads)
+		watcher.Errors <- fsnotify.ErrEventOverflow
+		time.Sleep(260 * time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, 2, reloads)
+		watcher.Events <- edit
+		close(watcher.Events)
+		require.NoError(t, <-done)
+		assert.Equal(t, 2, reloads)
+	})
+}
+
+func TestSourceWatchNewDirectories(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	watcher, match, err := watchSource(root)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = watcher.Close() })
+	first := filepath.Join(root, "first")
+	second := filepath.Join(root, "second", "nested")
+	skipped := filepath.Join(root, "node_modules")
+	for _, dir := range []string{first, second, skipped} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var watched []string
+	err = serveAndWatch(ctx, runConfig{codePath: root}, 0, watcher, match, func() error {
+		watched = watcher.WatchList()
+		cancel()
+		return nil
+	}, io.Discard)
+	require.NoError(t, err)
+	assert.Contains(t, watched, first)
+	assert.Contains(t, watched, second)
+	assert.NotContains(t, watched, skipped)
 }
 
 func TestWatchTriggers(t *testing.T) {

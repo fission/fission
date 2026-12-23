@@ -1,0 +1,3 @@
+pluginorder-shadow:Once
+pluginorder-last:Direct
+pluginorder-early:Alias
