@@ -139,8 +139,9 @@ func (EnvironmentList) SwaggerDoc() map[string]string {
 }
 
 var map_EnvironmentReference = map[string]string{
-	"":     "EnvironmentReference is a reference to an environment. It is used by both FunctionSpec.Environment and PackageSpec.Environment.",
-	"name": "Name of the referenced environment. Optional + omitempty: an unset reference is omitted and its Pattern skipped (a container function has no environment; a Package with an unset environment is admitted and fails later with a clear builder error — the fission CLI still rejects it). When set, it must be a DNS-1123 label.",
+	"":          "EnvironmentReference is a reference to an environment. It is used by both FunctionSpec.Environment and PackageSpec.Environment.",
+	"namespace": "Namespace defaults to the namespace of the referring function or package.",
+	"name":      "Name of the referenced environment. Optional + omitempty: an unset reference is omitted and its Pattern skipped (a container function has no environment; a Package with an unset environment is admitted and fails later with a clear builder error — the fission CLI still rejects it). When set, it must be a DNS-1123 label.",
 }
 
 func (EnvironmentReference) SwaggerDoc() map[string]string {
@@ -620,12 +621,14 @@ func (PackageSpec) SwaggerDoc() map[string]string {
 }
 
 var map_PackageStatus = map[string]string{
-	"":                    "PackageStatus contains the build status of a package also the build log for examination.",
-	"buildstatus":         "BuildStatus is the package build status.",
-	"buildlog":            "BuildLog stores build log during the compilation.",
-	"contentHash":         "ContentHash fingerprints the package's INPUT content (RFC-0029 §3): the source archive when one is present, otherwise the deployment archive. A source package's deployment is the build's own product, so folding it in would make every successful build look like a fresh change and rebuild forever.\n\nIt is what makes a Git-applied Package converge without the CLI: buildermgr compares the spec's current hash against this one to decide whether the content actually changed, rather than relying on the CLI's status->pending poke.\n\nIt also covers packages that never build. A deploy-only or OCI package settles at BuildStatusNone, so the build-success path that re-stamps referencing Functions never runs for it — exactly the digest-pinned-OCI-in-Git golden path. Keying the re-stamp on this hash instead covers both shapes on one code path.\n\nAn EMPTY value means \"not yet recorded\" and must never read as \"changed\": every package has an empty hash on the first reconcile after this ships, and treating that as a change would rebuild the whole cluster at once. The reconciler seeds it without rebuilding.",
-	"lastUpdateTimestamp": "LastUpdateTimestamp will store the timestamp the package was last updated metav1.Time is a wrapper around time.Time which supports correct marshaling to YAML and JSON. https://github.com/kubernetes/apimachinery/blob/44bd77c24ef93cd3a5eb6fef64e514025d10d44e/pkg/apis/meta/v1/time.go#L26-L35",
-	"conditions":          "Conditions represent the latest observations of the package's state.",
+	"":                        "PackageStatus contains the build status of a package also the build log for examination.",
+	"buildstatus":             "BuildStatus is the package build status.",
+	"buildAttemptID":          "BuildAttemptID identifies the manager attempt that owns a running build. A restart replaces it even when the inputs are identical.",
+	"buildlog":                "BuildLog stores build log during the compilation.",
+	"contentHash":             "ContentHash fingerprints the package's INPUT content (RFC-0029 §3): the source archive when one is present, otherwise the deployment archive. A source package's deployment is the build's own product, so folding it in would make every successful build look like a fresh change and rebuild forever.\n\nIt is what makes a Git-applied Package converge without the CLI: buildermgr compares the spec's current hash against this one to decide whether the content actually changed, rather than relying on the CLI's status->pending poke.\n\nIt also covers packages that never build. A deploy-only or OCI package settles at BuildStatusNone, so the build-success path that re-stamps referencing Functions never runs for it — exactly the digest-pinned-OCI-in-Git golden path. Keying the re-stamp on this hash instead covers both shapes on one code path.\n\nAn EMPTY value means \"not yet recorded\" and must never read as \"changed\": every package has an empty hash on the first reconcile after this ships, and treating that as a change would rebuild the whole cluster at once. The reconciler seeds it without rebuilding.",
+	"pendingReferenceVersion": "PendingReferenceVersion is the Package resource version selected for Functions while ReferencesUpdating is true. Status writes advance resourceVersion without changing the deployment. Retries reuse this target within the condition's observed generation.",
+	"lastUpdateTimestamp":     "LastUpdateTimestamp will store the timestamp the package was last updated metav1.Time is a wrapper around time.Time which supports correct marshaling to YAML and JSON. https://github.com/kubernetes/apimachinery/blob/44bd77c24ef93cd3a5eb6fef64e514025d10d44e/pkg/apis/meta/v1/time.go#L26-L35",
+	"conditions":              "Conditions represent the latest observations of the package's state.",
 }
 
 func (PackageStatus) SwaggerDoc() map[string]string {
