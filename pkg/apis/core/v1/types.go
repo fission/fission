@@ -994,6 +994,8 @@ type (
 	// EnvironmentReference is a reference to an environment. It is used by both
 	// FunctionSpec.Environment and PackageSpec.Environment.
 	EnvironmentReference struct {
+		// Namespace defaults to the namespace of the referring function or package.
+		// +optional
 		Namespace string `json:"namespace"`
 		// Name of the referenced environment. Optional + omitempty: an unset
 		// reference is omitted and its Pattern skipped (a container function has
@@ -1081,6 +1083,11 @@ type (
 		// +kubebuilder:validation:Enum="";pending;running;succeeded;failed;none
 		BuildStatus BuildStatus `json:"buildstatus,omitempty"`
 
+		// BuildAttemptID identifies the manager attempt that owns a running
+		// build. A restart replaces it even when the inputs are identical.
+		// +optional
+		BuildAttemptID string `json:"buildAttemptID,omitempty"`
+
 		// BuildLog stores build log during the compilation.
 		// +optional
 		BuildLog string `json:"buildlog,omitempty"` // output of the build (errors etc)
@@ -1108,6 +1115,13 @@ type (
 		// whole cluster at once. The reconciler seeds it without rebuilding.
 		// +optional
 		ContentHash string `json:"contentHash,omitempty"`
+
+		// PendingReferenceVersion is the Package resource version selected
+		// for Functions while ReferencesUpdating is true. Status writes
+		// advance resourceVersion without changing the deployment. Retries
+		// reuse this target within the condition's observed generation.
+		// +optional
+		PendingReferenceVersion string `json:"pendingReferenceVersion,omitempty"`
 
 		// LastUpdateTimestamp will store the timestamp the package was last updated
 		// metav1.Time is a wrapper around time.Time which supports correct marshaling to YAML and JSON.

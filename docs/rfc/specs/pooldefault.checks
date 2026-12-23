@@ -1,0 +1,4 @@
+pooldefault-routerdefault:WarmLocal
+pooldefault-executordefault:Accepted
+pooldefault-releasedefault:Balanced
+pooldefault-watchdefault:Rotated

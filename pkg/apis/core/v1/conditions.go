@@ -24,6 +24,9 @@ const (
 	// Package conditions
 	PackageConditionBuildSucceeded = "BuildSucceeded"
 	PackageConditionReady          = "Ready"
+	// PackageConditionReferencesUpdating is present while the builder manager
+	// propagates a deployment to Functions. It survives interrupted rollouts.
+	PackageConditionReferencesUpdating = "ReferencesUpdating"
 	// PackageConditionOCIPublished reports the RFC-0012 producer outcome:
 	// True = the build was published as a digest-pinned OCI image; False
 	// with reason OCIPublishDegraded = the push failed and the build fell
@@ -132,6 +135,9 @@ const (
 	// jsonpath='{.status.conditions}'` can tell snapshot-serving from
 	// fallback-serving without reading logs.
 	FunctionReasonToolAliasFallback = "ToolAliasFallback"
+	// The alias or target belongs to another Function, or the snapshot
+	// predates Tool opt-in. The MCP server removes any previous entry.
+	FunctionReasonToolAliasUnavailable = "ToolAliasUnavailable"
 
 	// Provisioned condition reasons (RFC-0026 provisioner).
 	FunctionReasonProvisionedSatisfied = "ProvisionedSatisfied" // ProvisionedReady >= ProvisionedTarget
@@ -171,7 +177,8 @@ const (
 	TimeTriggerReasonInvalidCron    = "InvalidCron" // cron failed the robfig/cron parser (CEL cannot express it)
 
 	// MessageQueueTrigger condition reasons
-	MessageQueueTriggerReasonSubscribed = "Subscribed"
+	MessageQueueTriggerReasonSubscribed      = "Subscribed"
+	MessageQueueTriggerReasonSubscribeFailed = "SubscribeFailed"
 	// MessageQueueTriggerReasonNotOwned: the head that held this trigger's
 	// subscription tore it down because a spec change moved the trigger to a
 	// different MQ type/kind — whether another head picks it up depends on that
