@@ -17,6 +17,7 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
+  Fault,        \* "none" for the protocol, otherwise one omitted guard
   NumSteps,     \* steps in the workflow, executed 1..NumSteps
   MaxAttempts,  \* attempts per step before the run fails
   Reconcilers   \* reconciler ids (model values)
@@ -73,7 +74,10 @@ NextOptions ==
        ELSE LET a == AttemptsOf(s) IN
             IF a = 0 THEN {Ev("sched", s, 1)}
             ELSE IF ~HasResult(s, a)
-                 THEN {Ev("ok", s, a), Ev("fail", s, a)}   \* (re-)invoke
+                 THEN {Ev("ok", s, a), Ev("fail", s, a)}
+                      \cup (IF Fault = "overlap" /\ a < MaxAttempts
+                            THEN {Ev("sched", s, a + 1)} ELSE {})
+                      \cup (IF Fault = "zero" THEN {Ev("ok", s, 0)} ELSE {})
                  ELSE IF a < MaxAttempts
                       THEN {Ev("sched", s, a + 1)}          \* retry
                       ELSE {Ev("failed", 0, 0)}             \* exhausted
@@ -101,7 +105,7 @@ Read(r) ==
 (* grown since Read; otherwise it is a no-op and the reconciler replans.  *)
 TryAppend(r) ==
   /\ planned[r] # NoEvent
-  /\ IF Len(log) = snap[r]
+  /\ IF Fault = "cas" \/ Len(log) = snap[r]
      THEN log' = Append(log, planned[r])
      ELSE log' = log
   /\ planned' = [planned EXCEPT ![r] = NoEvent]

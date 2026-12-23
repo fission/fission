@@ -18,6 +18,7 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
+  Fault,        \* "none" for the protocol, otherwise one omitted guard
   Branches,     \* number of parallel branches, 1..Branches
   MaxAttempts,  \* attempts per branch step before the run fails (fail-fast)
   Reconcilers   \* reconciler ids (model values)
@@ -84,7 +85,9 @@ NextOptions ==
   ELSE IF cancelReq THEN {Ev("cancelled", 0, 0)}
   ELSE IF Joined THEN {Ev("done", 0, 0)}
   ELSE IF \E b \in 1..Branches: BranchExhausted(b) THEN {Ev("failed", 0, 0)}
-  ELSE IF \A b \in 1..Branches: BranchOk(b) THEN {Ev("joined", 0, 0)}
+  ELSE IF (IF Fault = "early" THEN \E b \in 1..Branches: BranchOk(b)
+           ELSE \A b \in 1..Branches: BranchOk(b))
+       THEN {Ev("joined", 0, 0)}
   ELSE UNION {BranchOptions(b) : b \in 1..Branches}
 
 -----------------------------------------------------------------------------

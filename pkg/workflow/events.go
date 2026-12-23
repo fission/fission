@@ -101,6 +101,9 @@ func decodeEvent(se statestore.Event) (Event, error) {
 	if err := json.Unmarshal(se.Payload, &e, docDecOpts); err != nil {
 		return Event{}, fmt.Errorf("decoding %s event at seq %d: %w", se.Type, se.Seq, err)
 	}
+	if e.Type != EventType(se.Type) {
+		return Event{}, fmt.Errorf("workflow event at seq %d has type %q but payload says %q", se.Seq, se.Type, e.Type)
+	}
 	return e, nil
 }
 

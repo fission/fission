@@ -163,12 +163,9 @@ func (h *harness) callCount(name string) int {
 // Assert retry policy here rather than on the harness call counter. The
 // engine guarantees exactly one EvStepScheduled and one result per attempt
 // (W1/W2) — it does not guarantee exactly one HTTP delivery per attempt.
-// execute() sets X-Fission-Workflow-{Run,Attempt} precisely because
-// delivery is at-least-once and functions are expected to dedup on that
-// pair: a redelivered attempt re-runs the side effect, and its result then
-// loses the append guard, leaving the log correct and the call counter
-// high. Asserting an exact call count therefore tests a property the
-// design deliberately does not offer, and fails under CI contention.
+// Functions can use X-Fission-Workflow-Attempt-Key to deduplicate
+// deliveries. The harness counts every call, including duplicate results
+// discarded by the append guard.
 func attempts(log []Event, state string) int {
 	n := 0
 	for _, e := range log {
@@ -489,4 +486,175 @@ func TestEngineSpillsLargeOutputs(t *testing.T) {
 		}
 	}
 	assert.True(t, sawRef)
+}
+
+func TestW11ReplayWinningBytes(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, pipelineSpec())
+	stream := streamName(h.run)
+	head, err := h.el.Append(t.Context(), stream, 0, wfLog(t,
+		Event{Type: EvRunStarted},
+		Event{Type: EvStepScheduled, State: "a", Attempt: 1},
+	))
+	require.NoError(t, err)
+	iv := invocation{
+		runKey:    types.NamespacedName{Namespace: h.run.Namespace, Name: h.run.Name},
+		namespace: h.run.Namespace, runUID: string(h.run.UID), stream: stream, expectedSeq: head,
+		state: "a", stateSpec: h.spec.States["a"], attempt: 1,
+	}
+	large := func(s string) []byte { return []byte(`"` + strings.Repeat(s, spillThreshold+1) + `"`) }
+	winner := large("a")
+	for _, body := range [][]byte{winner, large("b")} {
+		seq, err := h.engine.invoker.appendResult(iv, outcome{succeeded: true, body: body})
+		require.NoError(t, err)
+		require.Equal(t, head+1, seq)
+	}
+	events := h.log(t)
+	require.Len(t, events, 3)
+	require.Equal(t, EvStepSucceeded, events[2].Type)
+	require.NotEmpty(t, events[2].OutputRef)
+	got, err := h.newEngine().derefFor(h.run)(events[2].OutputRef)
+	require.NoError(t, err)
+	assert.True(t, string(got) == string(winner), "late result overwrote the accepted result")
+}
+
+func TestEngineRetryThenCatchAndReturn(t *testing.T) {
+	t.Parallel()
+	spec := pipelineSpec()
+	a, b := spec.States["a"], spec.States["b"]
+	a.Next, b.Next = "done", "a"
+	a.Retry = &fv1.RetryPolicy{
+		MaxAttempts: new(2),
+		BackoffBase: &metav1.Duration{Duration: time.Millisecond},
+	}
+	a.Catch = []fv1.WorkflowCatchRoute{{ErrorType: fv1.WorkflowErrAll, Next: "b"}}
+	spec.States["a"], spec.States["b"] = a, b
+	h := newHarness(t, spec)
+	// Script by durable attempt so a duplicate request cannot change the
+	// outcome. The third invocation is the visit after b recovered.
+	h.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/fn-a") && r.Header.Get("X-Fission-Workflow-Attempt") != "3" {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+	state := h.drive(t, h.engine, 10*time.Second)
+	require.Equal(t, fv1.WorkflowRunSucceeded, state.Terminal)
+	history := h.log(t)
+	assert.Equal(t, 3, attempts(history, "a"))
+	assert.Equal(t, 1, attempts(history, "b"))
+	var timers []int32
+	for _, ev := range history {
+		if ev.Type == EvTimerFired {
+			timers = append(timers, ev.Attempt)
+		}
+	}
+	assert.Equal(t, []int32{1}, timers, "only the retry before Catch needs backoff")
+}
+
+// Pause a reader at the last empty page while another controller closes
+// the run. The reader still holds a valid scheduled task in memory.
+type afterTailRead struct {
+	statestore.EventLog
+	once     sync.Once
+	closeRun func()
+}
+
+func (l *afterTailRead) Read(ctx context.Context, stream string, from int64, limit int) ([]statestore.Event, error) {
+	page, err := l.EventLog.Read(ctx, stream, from, limit)
+	if err == nil && len(page) == 0 {
+		l.once.Do(l.closeRun)
+	}
+	return page, err
+}
+
+func TestDispatchAfterTailRead(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"cancel", "cleanup"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, pipelineSpec())
+			ctx := t.Context()
+			run := h.run
+			stream := streamName(run)
+			// Loop until a scheduled task falls on a real checkpoint boundary.
+			task := h.spec.States["a"]
+			task.Next = "a"
+			h.spec.States["a"] = task
+			events := []Event{{Type: EvRunStarted, Spec: h.spec}}
+			for attempt := int32(1); len(events) < checkpointEvery; attempt++ {
+				events = append(events, Event{Type: EvStepScheduled, State: "a", Attempt: attempt})
+				if len(events) < checkpointEvery {
+					events = append(events, Event{Type: EvStepSucceeded, State: "a", Attempt: attempt, Output: []byte("null")})
+				}
+			}
+			head, err := h.el.Append(ctx, stream, 0, wfLog(t, events...))
+			require.NoError(t, err)
+			checkpoint := newRunState()
+			require.NoError(t, h.engine.foldTail(ctx, stream, checkpoint, nil))
+			h.engine.saveCheckpoint(ctx, run, checkpoint)
+			restored, err := h.engine.loadCheckpoint(ctx, run)
+			require.NoError(t, err)
+			require.EqualValues(t, checkpointEvery, restored.LastSeq)
+			e := h.newEngine()
+			e.el = &afterTailRead{EventLog: h.el, closeRun: func() {
+				if mode == "cleanup" {
+					require.NoError(t, h.engine.CleanupRun(ctx, run.Namespace, run.Name, run.UID))
+				} else {
+					_, err := h.engine.appendAt(ctx, stream, head, Event{Type: EvRunCancelled})
+					require.NoError(t, err)
+				}
+			}}
+			s, err := e.Reconcile(ctx, run, h.fetch)
+			e.invoker.mu.Lock()
+			_, dispatched := e.invoker.done[string(run.UID)]
+			e.invoker.mu.Unlock()
+			assert.False(t, dispatched, "dispatched a task after %s", mode)
+			if mode == "cleanup" {
+				require.ErrorContains(t, err, "missing events")
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, fv1.WorkflowRunCancelled, s.Terminal)
+			}
+		})
+	}
+}
+
+func TestWorkflowHistoryGap(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newHarness(t, pipelineSpec())
+	stream := streamName(h.run)
+	history := wfLog(t, Event{Type: EvRunStarted, Spec: h.spec}, Event{Type: EvRunCancelled},
+		Event{Type: EvTimerFired, State: "a", Attempt: 1})
+	head, err := h.el.Append(ctx, stream, 0, history)
+	require.NoError(t, err)
+	require.NoError(t, h.el.Trim(ctx, stream, head))
+	state := newRunState()
+	require.NoError(t, state.fold(history[:1], nil))
+	assert.ErrorContains(t, h.engine.foldTail(ctx, stream, state, nil), "sequence")
+	_, err = appendGuarded(ctx, h.el, stream, 1, Event{Type: EvTimerFired}, func(ev Event) bool {
+		return isTerminalEvent(ev.Type)
+	})
+	require.NoError(t, err)
+	after, err := h.el.Head(ctx, stream)
+	require.NoError(t, err)
+	assert.Equal(t, head, after, "retried across a missing terminal event")
+}
+
+func TestNoTimerAfterCleanup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	spec := waitSpec()
+	spec.States["pause"].Duration.Duration = 0
+	h := newHarness(t, spec)
+	e := h.newEngine()
+	_, err := h.el.Append(ctx, streamName(h.run), 0, wfLog(t, Event{Type: EvRunStarted, Spec: spec}))
+	require.NoError(t, err)
+	e.el = &afterTailRead{EventLog: h.el, closeRun: func() {
+		require.NoError(t, h.engine.CleanupRun(ctx, h.run.Namespace, h.run.Name, h.run.UID))
+	}}
+	_, err = e.Reconcile(ctx, h.run, h.fetch)
+	require.ErrorContains(t, err, "missing events")
+	assert.Zero(t, e.timerPollOnce(ctx), "stale timer reached the queue")
 }

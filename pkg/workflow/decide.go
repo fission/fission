@@ -45,12 +45,13 @@ const (
 )
 
 type action struct {
-	kind    actionKind
-	state   string
-	branch  string // parallel-region actions; "" = main flow
-	region  string // the region instance the branch action belongs to
-	attempt int32
-	delay   time.Duration // actArmTimer
+	kind        actionKind
+	state       string
+	branch      string // parallel-region actions; "" = main flow
+	region      string // the region instance the branch action belongs to
+	attempt     int32
+	delay       time.Duration // actArmTimer
+	lastWaitSeq int64         // previous Wait completion in this machine
 }
 
 // defaultMaxConcurrency is the engine-applied MaxConcurrency default (the
@@ -93,11 +94,7 @@ func decide(s *RunState, cancelRequested bool, now time.Time, rand func() float6
 		return one(action{kind: actFailRun})
 	}
 
-	timeout := fv1.DefaultWorkflowTimeout
-	if s.Spec.Timeout != nil {
-		timeout = s.Spec.Timeout.Duration
-	}
-	if now.After(s.StartedAt.Add(timeout)) {
+	if !now.Before(s.deadline()) {
 		return one(action{kind: actTimeoutRun})
 	}
 
@@ -109,6 +106,15 @@ func decide(s *RunState, cancelRequested bool, now time.Time, rand func() float6
 		return decideRegion(s, rand)
 	}
 	return one(decideStep(s, "", s.Current, rand))
+}
+
+// deadline is fixed by RunStarted, including the original spec snapshot.
+func (s *RunState) deadline() time.Time {
+	timeout := fv1.DefaultWorkflowTimeout
+	if s.Spec.Timeout != nil {
+		timeout = s.Spec.Timeout.Duration
+	}
+	return s.StartedAt.Add(timeout)
 }
 
 // decideStep computes the next step-level action for one machine (the main
@@ -124,7 +130,7 @@ func decideStep(s *RunState, branch, current string, rand func() float64) action
 		if st.Duration != nil {
 			delay = st.Duration.Duration
 		}
-		return action{kind: actArmTimer, branch: branch, state: current, attempt: waitAttempt, delay: delay}
+		return action{kind: actArmTimer, branch: branch, state: current, attempt: waitAttempt, delay: delay, lastWaitSeq: s.LastWaitSeq}
 	}
 
 	attempt := s.Attempts[current]
@@ -136,9 +142,9 @@ func decideStep(s *RunState, branch, current string, rand func() float64) action
 	if !resolved {
 		return action{kind: actInvoke, branch: branch, state: current, attempt: attempt}
 	}
-	if res.Succeeded {
-		// Only reachable when a loop revisits a state (the fold advances past
-		// a fresh success): open the next attempt window.
+	if res.Succeeded || !s.shouldRetry(current, attempt, res.ErrorType) {
+		// The fold advanced past this result. A loop has returned to
+		// the task, so the previous visit needs no backoff timer.
 		return action{kind: actScheduleStep, branch: branch, state: current, attempt: attempt + 1}
 	}
 
