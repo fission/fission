@@ -1,0 +1,4 @@
+archivereuse-checkscope:Shared
+archivereuse-checkorigin:Storage
+archivereuse-checkdigest:Matching
+archivereuse-checkexists:Present
