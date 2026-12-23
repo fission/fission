@@ -1,0 +1,4 @@
+prebuilt-recover:Fetchable
+prebuilt-respectinput:NoBuild
+prebuilt-checkrevision:Current
+prebuilt-setready:Ready
