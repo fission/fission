@@ -1,0 +1,5 @@
+envscope-resolvebuild:BuildScope
+envscope-resolvedelete:InUse
+envscope-resolvewatch:Coverage
+envscope-checklive:Current
+envscope-retrylist:Coverage

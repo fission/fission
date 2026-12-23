@@ -91,13 +91,7 @@ func RegisterAutoPublishReconciler(mgr ctrl.Manager, logger logr.Logger, clients
 		Watches(&fv1.Package{}, handler.EnqueueRequestsFromMapFunc(r.mapPackageToFunctions),
 			builder.WithPredicates(pkgPredicates...))
 
-	if utils.CrdWatchClusterWide() {
-		b = b.Watches(&fv1.FissionTenant{},
-			controller.TenantReenqueueHandler(mgr.GetAPIReader(), mgr.GetScheme(), &fv1.Function{}),
-			builder.WithPredicates(controller.TenantOnboardPredicate()))
-	}
-
-	return b.Complete(r)
+	return controller.CompleteTenantScoped(mgr, b, &fv1.Function{}, r)
 }
 
 // packageBuildReadyPredicate admits a Package Create already in a
@@ -157,7 +151,7 @@ func (r *AutoPublishReconciler) mapPackageToFunctions(ctx context.Context, obj c
 	var reqs []reconcile.Request
 	for i := range fns.Items {
 		fn := &fns.Items[i]
-		if fn.Spec.Package.PackageRef.Name != pkg.Name || fn.Spec.Package.PackageRef.Namespace != pkg.Namespace {
+		if !fn.ReferencesPackage(pkg) {
 			continue
 		}
 		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(fn)})

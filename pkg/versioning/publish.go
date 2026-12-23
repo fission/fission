@@ -122,10 +122,11 @@ func publish(ctx context.Context, cl versioned.Interface, fn *fv1.Function, desc
 // against the same class of concurrent-publisher race. A stale newest can at
 // worst cost one extra AlreadyExists round trip; it cannot corrupt state.
 func publishWithNewest(ctx context.Context, cl versioned.Interface, fn *fv1.Function, description string, allowRetry bool, newest *fv1.FunctionVersion, maxSeq int64) (*PublishResult, error) {
-	pkg, err := cl.CoreV1().Packages(fn.Spec.Package.PackageRef.Namespace).Get(ctx, fn.Spec.Package.PackageRef.Name, metav1.GetOptions{})
+	ref := fn.ResolvedPackageRef()
+	pkg, err := cl.CoreV1().Packages(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("versioning: getting package %s/%s referenced by function %s/%s: %w",
-			fn.Spec.Package.PackageRef.Namespace, fn.Spec.Package.PackageRef.Name, fn.Namespace, fn.Name, err)
+			ref.Namespace, ref.Name, fn.Namespace, fn.Name, err)
 	}
 
 	if pkg.Status.BuildStatus != fv1.BuildStatusSucceeded && pkg.Status.BuildStatus != fv1.BuildStatusNone {
