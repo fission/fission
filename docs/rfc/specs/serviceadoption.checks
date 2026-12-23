@@ -1,0 +1,4 @@
+serviceadoption-blind:RetireOrphan
+serviceadoption-sweep:PreserveUnknown
+serviceadoption-delete:ProtectNewer
+serviceadoption-stamp:ProtectNewer

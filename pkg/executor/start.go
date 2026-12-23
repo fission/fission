@@ -174,6 +174,9 @@ type executorControllers struct {
 func (c *executorControllers) NeedLeaderElection() bool { return true }
 
 func (c *executorControllers) Start(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return nil
+	}
 	gm := &errgroup.Group{}
 
 	for _, et := range c.executorTypes {
@@ -190,61 +193,64 @@ func (c *executorControllers) Start(ctx context.Context) error {
 	idleReaper := idle.NewReaper(c.logger, strategies...)
 	gm.Go(func() error { idleReaper.Start(ctx); return nil })
 
-	runAdoptCleanup(ctx, c.executorTypes, c.adoptResources)
+	runAdoptCleanup(ctx, c.logger, c.executorTypes, c.adoptResources)
 
-	c.api.isLeader.Store(true)
-	go c.markSyncedWhenCachesWarm(ctx)
-
+	// The manager already started the cache. Keep sync and shutdown
+	// in this runnable so a late sync cannot restore readiness after exit.
+	if ctx.Err() == nil && c.waitForSync(ctx) && ctx.Err() == nil {
+		c.api.cachesSynced.Store(true)
+		c.api.isLeader.Store(true)
+		c.logger.Info("executor caches synced; ready to serve")
+	}
 	<-ctx.Done()
 	c.api.isLeader.Store(false)
+	c.api.cachesSynced.Store(false)
 	_ = gm.Wait()
 	return nil
 }
 
-// markSyncedWhenCachesWarm flips the readiness bit once the Manager cache has
-// synced, so /readyz starts reporting ready on the leader.
-func (c *executorControllers) markSyncedWhenCachesWarm(ctx context.Context) {
-	if c.waitForSync(ctx) {
-		c.api.cachesSynced.Store(true)
-		c.logger.Info("executor caches synced; ready to serve")
-	}
-}
-
 // executorAPIServer serves the executor HTTP API (getServiceForFunction plus the
-// /healthz and /readyz probes) on every replica, so non-leaders report
-// not-ready and are kept out of the Service endpoints.
+// health and readiness probes) on every replica. In HA mode it also
+// reconciles the Service endpoint with the current Lease holder.
 type executorAPIServer struct {
 	api      *Executor
 	port     int
 	listener net.Listener
+	routes   *executorRoutes
 }
 
 func (a *executorAPIServer) NeedLeaderElection() bool { return false }
 
 func (a *executorAPIServer) Start(ctx context.Context) error {
-	gm := &errgroup.Group{}
+	gm, ctx := errgroup.WithContext(ctx)
+	if a.routes != nil {
+		gm.Go(func() error { a.routes.run(ctx, a.api); return nil })
+	}
 	a.api.Serve(ctx, gm, a.port, a.listener)
-	_ = gm.Wait()
-	return nil
+	return gm.Wait()
 }
 
 // adoptCleanupMaxWait caps how long startup readiness waits for the adopt +
 // cleanup pass before proceeding. It's a safety bound only: the pass itself is
 // context-bound and continues in the background if it outlasts this, and
-// CleanupOldExecutorObjects runs after AdoptExistingResources within each
-// goroutine regardless, so it never reaps objects adopt hasn't re-stamped.
+// cleanup only starts while the leader context is active.
 const adoptCleanupMaxWait = 30 * time.Second
 
 // runAdoptCleanup adopts pre-existing resources (optional) and cleans up stale
 // executor objects. Runs on the leader.
-func runAdoptCleanup(ctx context.Context, executorTypes map[fv1.ExecutorType]executortype.ExecutorType, adopt bool) {
+func runAdoptCleanup(ctx context.Context, logger logr.Logger, executorTypes map[fv1.ExecutorType]executortype.ExecutorType, adopt bool) {
 	wg := &sync.WaitGroup{}
-	for _, et := range executorTypes {
+	for kind, et := range executorTypes {
 		wg.Go(func() {
 			if adopt {
-				et.AdoptExistingResources(ctx)
+				if err := et.AdoptExistingResources(ctx); err != nil {
+					logger.Error(err, "skipping orphan cleanup after incomplete adoption", "executorType", kind)
+					return
+				}
 			}
-			et.CleanupOldExecutorObjects(ctx)
+			if ctx.Err() == nil {
+				et.CleanupOldExecutorObjects(ctx)
+			}
 		})
 	}
 	// Wait for the pass, but honour ctx (executor shutdown / leader-lease loss)
@@ -393,7 +399,7 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 		Metrics:                       metricsserver.Options{BindAddress: metricsBind},
 		HealthProbeBindAddress:        "0", // /healthz + /readyz stay on the API mux (port)
 		LeaderElection:                leaderElectionEnabled,
-		LeaderElectionID:              "fission-executor",
+		LeaderElectionID:              executorLease,
 		LeaderElectionReleaseOnCancel: true,
 		Logger:                        logger,
 	})
@@ -404,7 +410,7 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 	// ConfigMap/Secret changes recycle the pods of functions that mount them.
 	// These reconcilers replace the cms informer event handlers and, like the
 	// other mutating controllers, run on the elected leader only.
-	if err := cms.RegisterReconcilers(crMgr, logger, fissionClient, executorTypes); err != nil {
+	if err := cms.RegisterReconcilers(ctx, crMgr, logger, fissionClient, executorTypes); err != nil {
 		return err
 	}
 
@@ -451,15 +457,12 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 		return err
 	}
 
-	// versiongc (RFC-0025): when a FunctionVersion CR is deleted (retention GC
-	// sweep or manual delete), tear down that version's per-version
-	// Deployment/Service/HPA set for the newdeploy and container executor
-	// types — nothing else removes it before the whole Function is deleted.
-	// Label-driven, not ownerRef-driven; see versiongc's package doc for the
-	// cross-namespace (functionNamespace) analysis. Poolmgr is deliberately
-	// absent: its per-version pods are pool-managed and idle-reaped via
-	// versionretain.
-	versionCleaners := make([]versiongc.VersionObjectCleaner, 0, 2)
+	// Version retirement removes per-version headless Services as well as
+	// newdeploy/container workloads. The idle reaper handles pool pods.
+	versionCleaners := make([]versiongc.VersionObjectCleaner, 0, 3)
+	if pm, ok := gpm.(*poolmgr.GenericPoolManager); ok {
+		versionCleaners = append(versionCleaners, pm)
+	}
 	if nd, ok := ndm.(*newdeploy.NewDeploy); ok {
 		versionCleaners = append(versionCleaners, nd)
 	}
@@ -501,7 +504,25 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 	if err := crMgr.Add(controllers); err != nil {
 		return fmt.Errorf("unable to add executor controllers: %w", err)
 	}
-	if err := crMgr.Add(&executorAPIServer{api: api, port: opts.Port, listener: opts.Listener}); err != nil {
+	server := &executorAPIServer{api: api, port: opts.Port, listener: opts.Listener}
+	if ips := os.Getenv("EXECUTOR_SERVICE_POD_IPS"); ips != "" {
+		if !leaderElectionEnabled {
+			return fmt.Errorf("executor Service publication requires leader election")
+		}
+		port := opts.Port
+		if opts.Listener != nil {
+			addr, ok := opts.Listener.Addr().(*net.TCPAddr)
+			if !ok {
+				return fmt.Errorf("executor Service publication requires a TCP listener")
+			}
+			port = addr.Port
+		}
+		server.routes, err = newExecutorRoutes(kubernetesClient, os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"), os.Getenv("POD_UID"), ips, port)
+		if err != nil {
+			return err
+		}
+	}
+	if err := crMgr.Add(server); err != nil {
 		return fmt.Errorf("unable to add executor api server: %w", err)
 	}
 

@@ -1,0 +1,5 @@
+envroll-retry:Converged
+envroll-checkgeneration:Converged
+envroll-skipcurrent:NoRepeat
+envroll-protectscale:ScaleSafe
+envroll-copydefaults:Isolated

@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"strings"
-	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -38,10 +37,6 @@ func IsIPv6(podIP string) bool {
 func (gp *GenericPool) getFetcherURL(podIP string) string {
 	testURL := os.Getenv("TEST_FETCHER_URL")
 	if len(testURL) != 0 {
-		// it takes a second or so for the test service to
-		// become routable once a pod is relabeled. This is
-		// super hacky, but only runs in unit tests.
-		time.Sleep(5 * time.Second)
 		return testURL
 	}
 
@@ -95,6 +90,18 @@ func (gp poolSnapshot) specializePod(ctx context.Context, pod *apiv1.Pod, fn *fv
 	defer span.End()
 
 	err := gp.doSpecializePod(ctx, pod, fn)
+	if err == nil {
+		// The fetcher reads the current Package. Its success alone cannot
+		// prove the router's Function snapshot still owns this pod. Reject
+		// stale loads before caching, marking served or returning an address.
+		var current bool
+		current, err = functionOwnerCurrent(ctx, gp.fissionClient, fn)
+		if err != nil {
+			err = fmt.Errorf("verify function after specialization: %w", err)
+		} else if !current {
+			err = ferror.MakeError(ferror.ErrorServiceUnavailable, "function changed during specialization")
+		}
+	}
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, ferror.ReasonSpecializationFailed)

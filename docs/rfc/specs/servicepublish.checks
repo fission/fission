@@ -1,0 +1,5 @@
+servicepublish-debounce:NewGenerationScheduled
+servicepublish-stale:NoResurrection
+servicepublish-overlap:NoResurrection
+servicepublish-failure:PreserveNewer
+servicepublish-late:MonotoneSelector

@@ -1,0 +1,4 @@
+poollifecycle-zero:NoDisabledPool
+poollifecycle-stale:CurrentCache
+poollifecycle-early:OnlyCurrentImage
+poollifecycle-late:NoStaleRequest

@@ -27,7 +27,7 @@ func (deploy *NewDeploy) getFunctionOCIArchive(ctx context.Context, fn *fv1.Func
 	if !deploy.imageVolumeOK {
 		return nil, nil
 	}
-	pkgRef := fn.Spec.Package.PackageRef
+	pkgRef := fn.ResolvedPackageRef()
 	pkg, err := deploy.fissionClient.CoreV1().Packages(pkgRef.Namespace).Get(ctx, pkgRef.Name, metav1.GetOptions{})
 	if err != nil {
 		if k8serrors.IsNotFound(err) {

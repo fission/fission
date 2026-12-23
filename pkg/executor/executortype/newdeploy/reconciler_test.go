@@ -131,6 +131,18 @@ func TestNewdeployReconcileEnvironment(t *testing.T) {
 		assert.Equal(t, []string{"env"}, up.updated)
 	})
 
+	t.Run("replacement with the same image refreshes functions", func(t *testing.T) {
+		t.Parallel()
+		up := &fakeEnvUpdater{}
+		old := envWithImage("env", "img:1")
+		old.UID = "old"
+		next := old.DeepCopy()
+		next.UID = "new"
+		_, err := reconcileNewdeployEnv(t.Context(), up, old, next)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"env"}, up.updated)
+	})
+
 	t.Run("non-image spec change is a no-op", func(t *testing.T) {
 		up := &fakeEnvUpdater{}
 		_, err := reconcileNewdeployEnv(t.Context(), up, envWithImage("env", "img:1"), envWithImage("env", "img:1"))

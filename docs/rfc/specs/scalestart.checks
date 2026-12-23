@@ -1,0 +1,6 @@
+scalestart-scaleversion:PreserveScale
+scalestart-specversion:PreserveScale
+scalestart-checkminimum:PreserveScale
+scalestart-checkowner:Owned
+scalestart-checkready:ReadyOwner
+scalestart-safeexit:NoCleanup

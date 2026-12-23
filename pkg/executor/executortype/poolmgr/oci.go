@@ -102,7 +102,7 @@ func (gpm *GenericPoolManager) getFunctionOCIPool(ctx context.Context, fn *fv1.F
 	if env.Spec.KeepArchive {
 		return nil, nil
 	}
-	pkgRef := fn.Spec.Package.PackageRef
+	pkgRef := fn.ResolvedPackageRef()
 	pkg, err := gpm.fissionClient.CoreV1().Packages(pkgRef.Namespace).Get(ctx, pkgRef.Name, metav1.GetOptions{})
 	if err != nil {
 		if k8serrors.IsNotFound(err) {

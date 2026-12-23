@@ -1,0 +1,4 @@
+podpublish-uid:LeaveReplacement
+podpublish-pending:StayDrained
+podpublish-clear:StayDrained
+podpublish-retry:LeaveReplacement
