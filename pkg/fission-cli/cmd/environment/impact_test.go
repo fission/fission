@@ -310,3 +310,18 @@ func TestImpactCommandUnknownEnvironmentErrors(t *testing.T) {
 	err := Impact(impactFlags("does-not-exist"))
 	require.Error(t, err)
 }
+
+func TestDeleteImplicitEnvironment(t *testing.T) {
+	// The CLI client is process-wide.
+	cmd.ResetClientsetForTest()
+	t.Cleanup(cmd.ResetClientsetForTest)
+	env := &fv1.Environment{Name: "nodejs", Namespace: "default"}
+	fc := fissionfake.NewClientset(env, impactFn("hello", env.Name, ""))
+	cmd.SetClientset(cmd.Client{FissionClientSet: fc, Namespace: env.Namespace})
+	in := impactFlags(env.Name)
+	in.SetString(flagkey.Namespace, env.Namespace)
+	require.ErrorContains(t, Delete(in), "environment is used")
+	for _, action := range fc.Actions() {
+		assert.NotEqual(t, "delete", action.GetVerb())
+	}
+}

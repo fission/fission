@@ -68,7 +68,7 @@ func (opts *PublishSubCommand) run(input cli.Input) error {
 	// right after `fn update` kicked off a builder run) doesn't need a retry loop
 	// at the call site.
 	if input.Bool(flagkey.PublishWait) {
-		pkgRef := opts.function.Spec.Package.PackageRef
+		pkgRef := opts.function.ResolvedPackageRef()
 		timeout := input.Duration(flagkey.WaitTimeout)
 		if err := waitForPackageBuild(input.Context(), cl, pkgRef.Namespace, pkgRef.Name, timeout); err != nil {
 			return fmt.Errorf("error waiting for package build: %w", err)

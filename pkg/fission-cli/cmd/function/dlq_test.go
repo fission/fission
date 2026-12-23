@@ -7,9 +7,12 @@ package function
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -185,4 +188,79 @@ func TestDLQCLIServerError(t *testing.T) {
 	err := (&dlqSubCommand{}).purge(fakeDLQInput{})
 	assert.ErrorContains(t, err, "500")
 	assert.ErrorContains(t, err, "boom")
+}
+
+func TestDLQCLIRedriveLargeQueue(t *testing.T) {
+	// SQL IDs use the queue name plus 32 hex digits. A single request
+	// containing this list exceeds the router's 1 MiB body limit.
+	const total = 24001
+	want := make([]string, total)
+	for i := range want {
+		want[i] = fmt.Sprintf("asyncinv/%032x", i)
+	}
+	got := mockRouter(t, func(r *http.Request) (int, string) {
+		if r.Method == http.MethodPost {
+			if r.ContentLength > 1<<20 {
+				return http.StatusRequestEntityTooLarge, "redrive body too large"
+			}
+			return http.StatusOK, `{"count":1}`
+		}
+		start, _ := strconv.Atoi(r.URL.Query().Get("token"))
+		end := min(start+dlqPageSize, total)
+		resp := dlqListResp{}
+		for _, id := range want[start:end] {
+			resp.Messages = append(resp.Messages, dlqMessage{ID: id})
+		}
+		if end < total {
+			resp.NextToken = strconv.Itoa(end)
+		}
+		body, err := json.Marshal(resp)
+		assert.NoError(t, err)
+		return http.StatusOK, string(body)
+	})
+	in := fakeDLQInput{b: map[string]bool{flagkey.DlqAll: true}}
+	require.NoError(t, (&dlqSubCommand{}).redrive(in))
+	var submitted []string
+	for _, req := range *got {
+		if req.Method == http.MethodGet {
+			require.Empty(t, submitted, "finish listing before mutating the queue")
+			continue
+		}
+		var batch dlqRedriveReq
+		require.NoError(t, json.Unmarshal([]byte(req.Body), &batch))
+		require.LessOrEqual(t, len(batch.IDs), dlqPageSize)
+		submitted = append(submitted, batch.IDs...)
+	}
+	assert.Equal(t, want, submitted)
+}
+
+func TestDLQCLIRedrivePartialFailure(t *testing.T) {
+	var posts atomic.Int32
+	got := mockRouter(t, func(r *http.Request) (int, string) {
+		if r.Method == http.MethodGet {
+			page, _ := strconv.Atoi(r.URL.Query().Get("token"))
+			resp := dlqListResp{}
+			for i := range dlqPageSize {
+				resp.Messages = append(resp.Messages, dlqMessage{ID: fmt.Sprint(page*dlqPageSize + i)})
+			}
+			if page < 2 {
+				resp.NextToken = strconv.Itoa(page + 1)
+			}
+			body, err := json.Marshal(resp)
+			assert.NoError(t, err)
+			return http.StatusOK, string(body)
+		}
+		if posts.Add(1) == 1 {
+			return http.StatusOK, `{"count":997}`
+		}
+		return http.StatusServiceUnavailable, "store unavailable"
+	})
+	in := fakeDLQInput{b: map[string]bool{flagkey.DlqAll: true}, s: map[string]string{flagkey.DlqQueue: "mq-egress-kafka"}}
+	err := (&dlqSubCommand{}).redrive(in)
+	require.ErrorContains(t, err, "997")
+	assert.ErrorContains(t, err, "store unavailable")
+	assert.Equal(t, int32(2), posts.Load())
+	for _, req := range *got {
+		assert.Contains(t, req.Query, "queue=mq-egress-kafka")
+	}
 }

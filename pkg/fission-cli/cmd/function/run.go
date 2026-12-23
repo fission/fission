@@ -97,22 +97,17 @@ func (opts *RunSubCommand) do(input cli.Input) error {
 	if err != nil {
 		return err
 	}
-	// Own the materialized Secret/ConfigMap dirs' lifetime from here, so they are
-	// reclaimed on every exit path (including a failed Docker connect) rather than
-	// leaking decrypted Secret material in /tmp.
-	for _, m := range cfg.extraMounts {
-		if cfg.keep {
-			note(os.Stderr, "Keeping mount dir %s", m.HostDir)
-		} else {
-			defer os.RemoveAll(m.HostDir)
-		}
-	}
-
 	rt, err := newDockerRuntime(logr.Logger{})
 	if err != nil {
 		return err
 	}
 	defer rt.Close()
+
+	// Create bindings only after Docker client setup. runLocal takes ownership.
+	cfg.extraMounts, err = opts.materializeBindings(input, cfg.functionMeta.Namespace)
+	if err != nil {
+		return err
+	}
 	return runLocal(input.Context(), rt, cfg, os.Stdout, os.Stderr)
 }
 
@@ -176,12 +171,6 @@ func (opts *RunSubCommand) resolveRunConfig(input cli.Input) (runConfig, error) 
 
 	if cfg.watch && !cfg.specialize {
 		return runConfig{}, fmt.Errorf("--%v is only supported for env executors (poolmgr/newdeploy), not container", flagkey.FnRunWatch)
-	}
-
-	// Materialize cluster Secrets/ConfigMaps last, so no validation above can fail
-	// after their temp dirs are created (do() owns the cleanup once we return).
-	if cfg.extraMounts, err = opts.materializeBindings(input, namespace); err != nil {
-		return runConfig{}, err
 	}
 
 	return cfg, nil
@@ -326,7 +315,7 @@ func parseMountFlags(values []string, flagName string) (map[string]string, error
 	return out, nil
 }
 
-func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string) (mounts []bindMount, err error) {
+func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string) (_ []bindMount, err error) {
 	secrets := input.StringSlice(flagkey.FnSecret)
 	cfgMaps := input.StringSlice(flagkey.FnCfgMap)
 
@@ -359,7 +348,8 @@ func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string
 	if !opts.ClusterAvailable() {
 		return nil, fmt.Errorf("--%v/--%v need a Kubernetes cluster to read the referenced objects; omit them to run cluster-less", flagkey.FnSecret, flagkey.FnCfgMap)
 	}
-	// Don't leave decrypted Secret material on disk if a later read fails.
+	// Keep the partial list separate from the nil result returned on failure.
+	var mounts []bindMount
 	defer func() {
 		if err != nil {
 			for _, m := range mounts {
@@ -373,13 +363,13 @@ func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string
 		if err != nil {
 			return nil, fmt.Errorf("read secret %q: %w", name, err)
 		}
-		dir, err := writeBindingDir("fission-run-secret-", s.Data)
-		if err != nil {
-			return nil, err
-		}
 		sub, err := fv1.ObjectSubPath(secretMounts[name], namespace, name)
 		if err != nil {
 			return nil, fmt.Errorf("--%v %v: %w", flagkey.FnSecretMount, name, err)
+		}
+		dir, err := writeBindingDir("fission-run-secret-", s.Data)
+		if err != nil {
+			return nil, err
 		}
 		mounts = append(mounts, bindMount{HostDir: dir, ContainerDir: filepath.Join(secretsMountPath, sub)})
 	}
@@ -393,21 +383,21 @@ func (opts *RunSubCommand) materializeBindings(input cli.Input, namespace string
 			data[k] = []byte(v)
 		}
 		maps.Copy(data, c.BinaryData)
-		dir, err := writeBindingDir("fission-run-cfgmap-", data)
-		if err != nil {
-			return nil, err
-		}
 		sub, err := fv1.ObjectSubPath(cfgMapMounts[name], namespace, name)
 		if err != nil {
 			return nil, fmt.Errorf("--%v %v: %w", flagkey.FnCfgMapMount, name, err)
+		}
+		dir, err := writeBindingDir("fission-run-cfgmap-", data)
+		if err != nil {
+			return nil, err
 		}
 		mounts = append(mounts, bindMount{HostDir: dir, ContainerDir: filepath.Join(configsMountPath, sub)})
 	}
 	return mounts, nil
 }
 
-func writeBindingDir(prefix string, data map[string][]byte) (dir string, err error) {
-	dir, err = os.MkdirTemp("", prefix)
+func writeBindingDir(prefix string, data map[string][]byte) (_ string, err error) {
+	dir, err := os.MkdirTemp("", prefix)
 	if err != nil {
 		return "", err
 	}
@@ -433,19 +423,47 @@ func writeBindingDir(prefix string, data map[string][]byte) (dir string, err err
 // --watch) serve and re-specialize on source change. It takes a localRuntime so
 // the flow is unit-testable.
 func runLocal(ctx context.Context, rt localRuntime, cfg runConfig, stdout, stderr io.Writer) error {
-	mounts := append([]bindMount(nil), cfg.extraMounts...)
-
-	// prepare lays the function code out for the runtime; it is reused on every
-	// --watch reload (a no-op for a directly-mounted deploy directory).
-	prepare := func() error { return nil }
-	if cfg.specialize {
-		srcMounts, p, cleanup, err := prepareEnvSource(ctx, rt, cfg, stderr)
+	var source localSource
+	var id string
+	// Source and binding directories belong to the final container. A failed
+	// start or failed recovery leaves no container to keep.
+	defer func() {
+		if cfg.keep && id != "" {
+			note(stderr, "Keeping container %s (remove it with: docker rm -f %s)", shortID(id), shortID(id))
+			if source.temporary {
+				note(stderr, "Keeping mount dir %s", source.mount.HostDir)
+			}
+			for _, m := range cfg.extraMounts {
+				note(stderr, "Keeping mount dir %s", m.HostDir)
+			}
+			return
+		}
+		if id != "" {
+			stopQuietly(ctx, rt, id)
+		}
+		source.cleanup()
+		for _, m := range cfg.extraMounts {
+			_ = os.RemoveAll(m.HostDir)
+		}
+	}()
+	// Subscribe before reading the first snapshot. An edit during staging,
+	// image pull or startup must still trigger a reload once ready.
+	var watcher *fsnotify.Watcher
+	var matchFile string
+	if cfg.watch {
+		var err error
+		watcher, matchFile, err = watchSource(cfg.codePath)
 		if err != nil {
 			return err
 		}
-		defer cleanup()
-		prepare = p
-		mounts = append(srcMounts, mounts...)
+		defer watcher.Close()
+	}
+	if cfg.specialize {
+		initial, err := prepareEnvSource(ctx, rt, cfg, stderr)
+		if err != nil {
+			return err
+		}
+		source = initial
 	}
 
 	hostPort, err := utils.FindFreePort()
@@ -462,12 +480,15 @@ func runLocal(ctx context.Context, rt localRuntime, cfg runConfig, stdout, stder
 		return fmt.Errorf("pulling image %q: %w", cfg.image, err)
 	}
 
-	spec := containerSpec{Image: cfg.image, Mounts: mounts, Ports: ports, Env: cfg.env}
-
 	// launch starts a fresh container and makes it ready: specialize for env
 	// runtimes, or wait for a container image's own server. It returns the new
 	// container id, tearing the container down if it fails to come up.
-	launch := func() (string, error) {
+	launch := func(src localSource) (string, error) {
+		mounts := cfg.extraMounts
+		if cfg.specialize {
+			mounts = append([]bindMount{src.mount}, mounts...)
+		}
+		spec := containerSpec{Image: cfg.image, Mounts: mounts, Ports: ports, Env: cfg.env}
 		step(stderr, "Starting %s on %s:%d ...", cfg.image, localhostAddr, hostPort)
 		id, err := rt.StartContainer(ctx, spec)
 		if err != nil {
@@ -488,35 +509,42 @@ func runLocal(ctx context.Context, rt localRuntime, cfg runConfig, stdout, stder
 		return id, nil
 	}
 
-	id, err := launch()
+	id, err = launch(source)
 	if err != nil {
 		return err
 	}
-	if cfg.keep {
-		note(stderr, "Keeping container %s (remove it with: docker rm -f %s)", shortID(id), shortID(id))
-	} else {
-		// Tear down the current container; --watch replaces id below.
-		defer func() { stopQuietly(ctx, rt, id) }()
-	}
-
 	if cfg.watch {
 		// Env runtimes reject a second /v2/specialize on an already-specialized
 		// ("not a generic") container, so a reload replaces the container: it
 		// re-prepares the code, stops the old container (freeing the host port),
 		// and launches a fresh one on the same port.
 		reload := func() error {
-			if err := prepare(); err != nil {
-				return err
-			}
-			stopQuietly(ctx, rt, id)
-			newID, err := launch()
+			next, err := prepareEnvSource(ctx, rt, cfg, stderr)
 			if err != nil {
 				return err
 			}
-			id = newID
+			if id != "" {
+				stopQuietly(ctx, rt, id)
+			}
+			id, err = launch(next)
+			if err != nil {
+				next.cleanup()
+				// Staged files from the previous build remain intact. Restore
+				// that runtime on the same port if the replacement failed.
+				if ctx.Err() == nil && source.temporary {
+					var restoreErr error
+					id, restoreErr = launch(source)
+					if restoreErr != nil {
+						return errors.Join(err, fmt.Errorf("restoring previous function: %w", restoreErr))
+					}
+				}
+				return err
+			}
+			source.cleanup()
+			source = next
 			return nil
 		}
-		return serveAndWatch(ctx, cfg, hostPort, reload, stderr)
+		return serveAndWatch(ctx, cfg, hostPort, watcher, matchFile, reload, stderr)
 	}
 	// Note: an invoke that returns 4xx/5xx is a normal function response (already
 	// rendered by invokeLocal), not a container failure, so we don't dump logs
@@ -524,36 +552,36 @@ func runLocal(ctx context.Context, rt localRuntime, cfg runConfig, stdout, stder
 	return invokeLocal(ctx, cfg, hostPort, stdout, stderr)
 }
 
-// serveAndWatch prints the local URL, then blocks until the context is canceled,
-// re-running reload (rebuild/recopy + re-specialize) whenever the source file
-// changes. File-change bursts are debounced so a save triggers one reload.
-func serveAndWatch(ctx context.Context, cfg runConfig, hostPort int, reload func() error, stderr io.Writer) error {
+// Watch the parent of a single file so that atomic saves remain visible.
+func watchSource(path string) (*fsnotify.Watcher, string, error) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, "", fmt.Errorf("creating file watcher: %w", err)
+	}
+	var matchFile string
+	if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+		err = addWatchTree(watcher, path)
+	} else {
+		matchFile = filepath.Clean(path)
+		err = watcher.Add(filepath.Dir(path))
+	}
+	if err != nil {
+		_ = watcher.Close()
+		return nil, "", fmt.Errorf("watching %s: %w", path, err)
+	}
+	return watcher, matchFile, nil
+}
+
+// Debounce reloads, but process every event so new subdirectories are
+// registered even when multiple directories arrive in a single save.
+func serveAndWatch(ctx context.Context, cfg runConfig, hostPort int, watcher *fsnotify.Watcher, matchFile string, reload func() error, stderr io.Writer) error {
 	url := fmt.Sprintf("http://%s:%d", localhostAddr, hostPort)
 	success(stderr, "Serving %s at %s — watching %s for changes (Ctrl-C to stop)", cfg.functionMeta.Name, url, cfg.codePath)
 
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		return fmt.Errorf("creating file watcher: %w", err)
-	}
-	defer watcher.Close()
-
-	// A single --code file: watch its parent dir (editors rename on save) and
-	// match the one file. A directory source (--deploy, or a builder source like
-	// a Go/Java project): watch the whole tree so any file inside triggers a
-	// reload, recompiling for builder envs.
-	var matchFile string
-	if info, serr := os.Stat(cfg.codePath); serr == nil && info.IsDir() {
-		if err := addWatchTree(watcher, cfg.codePath); err != nil {
-			return fmt.Errorf("watching %s: %w", cfg.codePath, err)
-		}
-	} else {
-		if err := watcher.Add(filepath.Dir(cfg.codePath)); err != nil {
-			return fmt.Errorf("watching %s: %w", cfg.codePath, err)
-		}
-		matchFile = filepath.Clean(cfg.codePath)
-	}
-
 	const debounce = 250 * time.Millisecond
+	timer := time.NewTimer(debounce)
+	timer.Stop()
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -563,6 +591,15 @@ func serveAndWatch(ctx context.Context, cfg runConfig, hostPort int, reload func
 				return nil
 			}
 			fail(stderr, "watch error: %v", werr)
+			if !errors.Is(werr, fsnotify.ErrEventOverflow) {
+				continue
+			}
+			// Lost events may include both edits and newly created directories.
+			if matchFile == "" {
+				if err := addWatchTree(watcher, cfg.codePath); err != nil {
+					return fmt.Errorf("refreshing source watches: %w", err)
+				}
+			}
 		case ev, ok := <-watcher.Events:
 			if !ok {
 				return nil
@@ -570,21 +607,28 @@ func serveAndWatch(ctx context.Context, cfg runConfig, hostPort int, reload func
 			if !watchTriggers(ev, matchFile) {
 				continue
 			}
-			// Pick up newly-created subdirectories of a directory source.
 			if matchFile == "" && ev.Op&fsnotify.Create != 0 {
-				if fi, serr := os.Stat(ev.Name); serr == nil && fi.IsDir() {
-					_ = addWatchTree(watcher, ev.Name)
+				if info, err := os.Lstat(ev.Name); err == nil && info.IsDir() {
+					if skipWatchDir(info.Name()) {
+						continue
+					}
+					if err := addWatchTree(watcher, ev.Name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+						fail(stderr, "watching %s: %v", ev.Name, err)
+					}
 				}
 			}
-			if !drainBurst(ctx, watcher, debounce) {
+		case <-timer.C:
+			if ctx.Err() != nil {
 				return nil
 			}
 			if err := reload(); err != nil {
 				fail(stderr, "reload failed: %v", err)
-				continue
+			} else {
+				success(stderr, "reloaded")
 			}
-			success(stderr, "reloaded")
+			continue
 		}
+		timer.Reset(debounce)
 	}
 }
 
@@ -613,32 +657,19 @@ func addWatchTree(watcher *fsnotify.Watcher, dir string) error {
 		if !d.IsDir() {
 			return nil
 		}
-		switch d.Name() {
-		case ".git", "node_modules", "vendor", "target", ".next", "__pycache__":
-			if p != dir {
-				return filepath.SkipDir
-			}
+		if p != dir && skipWatchDir(d.Name()) {
+			return filepath.SkipDir
 		}
 		return watcher.Add(p)
 	})
 }
 
-// drainBurst waits for the file-event burst to settle: it resets a timer on each
-// new event and returns true once the source is quiet for the debounce window,
-// or false if the context is canceled first.
-func drainBurst(ctx context.Context, watcher *fsnotify.Watcher, debounce time.Duration) bool {
-	timer := time.NewTimer(debounce)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-watcher.Events:
-			timer.Reset(debounce)
-		case <-timer.C:
-			return true
-		}
+func skipWatchDir(name string) bool {
+	switch name {
+	case ".git", "node_modules", "vendor", "target", ".next", "__pycache__":
+		return true
 	}
+	return false
 }
 
 // waitForServer probes the container's HTTP server until it responds, used for
@@ -711,105 +742,57 @@ func invokeLocal(ctx context.Context, cfg runConfig, hostPort int, stdout, stder
 	return err
 }
 
-// prepareEnvSource lays out the function code for an env runtime: it extracts a
-// zip package, then either bind-mounts a deploy directory directly (large dirs
-// like node_modules are not copied — the kubelet image-volume path mounts a
-// package dir the same way) or copies a single --code file / builder artifact
-// into a temp userfunc dir. It returns the bind mounts to prepend, a prepare
-// closure rerun on every --watch reload (a no-op for a direct directory mount),
-// and a cleanup for any temp dir it created.
-func prepareEnvSource(ctx context.Context, rt localRuntime, cfg runConfig, stderr io.Writer) (mounts []bindMount, prepare func() error, cleanup func(), err error) {
-	// Accumulate temp-dir cleanups; unwind them on an error return, hand them to
-	// the caller on success. mkTemp registers each dir so no error path has to
-	// remember to clean up by hand.
-	var cleanups []func()
-	cleanup = func() {
-		for _, fn := range slices.Backward(cleanups) {
-			fn()
-		}
-	}
-	defer func() {
-		if err != nil {
-			cleanup()
-		}
-	}()
-	mkTemp := func(prefix, label string) (dir string) {
-		var c func()
-		if dir, c, err = tempDir(prefix, label, cfg.keep, stderr); err == nil {
-			cleanups = append(cleanups, c)
-		}
-		return dir
-	}
-	userfuncMount := func(dir string) []bindMount {
-		return []bindMount{{HostDir: dir, ContainerDir: localMountPath}}
-	}
-
-	// Build leg: compile the source into a temp userfunc dir (re-built on reload).
-	// There is no zip-extract or direct directory mount.
-	if cfg.builderImage != "" {
-		dir := mkTemp("fission-run-", "mount dir")
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		target := filepath.Join(dir, targetFilename(cfg.envVersion))
-		prepare = func() error { return runBuilder(ctx, rt, cfg, target, stderr) }
-		if err = prepare(); err != nil {
-			return nil, nil, nil, fmt.Errorf("preparing function code: %w", err)
-		}
-		return userfuncMount(dir), prepare, cleanup, nil
-	}
-
-	// Source leg: the Fission convention packages a multi-file function as a zip;
-	// extract it (zip-slip-safe, like the fetcher) and treat it as a directory.
-	source := cfg.codePath
-	if isZip, _ := utils.IsZip(ctx, source); isZip {
-		dir := mkTemp("fission-run-zip-", "extracted dir")
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if err = utils.Unarchive(ctx, source, dir); err != nil {
-			return nil, nil, nil, fmt.Errorf("extracting %q: %w", source, err)
-		}
-		source = dir
-	}
-
-	var info os.FileInfo
-	if info, err = os.Stat(source); err != nil {
-		return nil, nil, nil, fmt.Errorf("reading source %q: %w", source, err)
-	}
-	// A pre-built deploy directory (--deploy or an extracted zip) is bind-mounted
-	// live; --watch only re-specializes.
-	if info.IsDir() {
-		deployTarget := filepath.Join(localMountPath, targetFilename(cfg.envVersion))
-		return []bindMount{{HostDir: source, ContainerDir: deployTarget}}, func() error { return nil }, cleanup, nil
-	}
-
-	// A single --code file: copy it into a temp userfunc dir, re-copied on reload.
-	dir := mkTemp("fission-run-", "mount dir")
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	target := filepath.Join(dir, targetFilename(cfg.envVersion))
-	prepare = func() error { return copyFile(source, target, 0o644) }
-	if err = prepare(); err != nil {
-		return nil, nil, nil, fmt.Errorf("preparing function code: %w", err)
-	}
-	return userfuncMount(dir), prepare, cleanup, nil
+type localSource struct {
+	mount     bindMount
+	temporary bool
 }
 
-// tempDir creates a temp dir and returns a cleanup that removes it — unless keep
-// is set, in which case it prints the path for the developer and the cleanup is
-// a no-op. The cleanup decision thus lives in exactly one place.
-func tempDir(prefix, label string, keep bool, stderr io.Writer) (string, func(), error) {
+func (src localSource) cleanup() {
+	if src.temporary {
+		_ = os.RemoveAll(src.mount.HostDir)
+	}
+}
+
+// Each reload gets a fresh staging directory. Never merge new artifacts
+// into the running function's mount or reuse an earlier zip extraction.
+func prepareEnvSource(ctx context.Context, rt localRuntime, cfg runConfig, stderr io.Writer) (localSource, error) {
+	deploy := targetFilename(cfg.envVersion)
+	deployTarget := filepath.Join(localMountPath, deploy)
+	prefix := "fission-run-"
+	isZip := false
+	if cfg.builderImage == "" {
+		info, err := os.Stat(cfg.codePath)
+		if err != nil {
+			return localSource{}, fmt.Errorf("reading source %q: %w", cfg.codePath, err)
+		}
+		if info.IsDir() {
+			// Direct mounts belong to the user and never need cleanup.
+			return localSource{mount: bindMount{HostDir: cfg.codePath, ContainerDir: deployTarget}}, nil
+		}
+		if isZip, _ = utils.IsZip(ctx, cfg.codePath); isZip {
+			prefix = "fission-run-zip-"
+		}
+	}
 	dir, err := os.MkdirTemp("", prefix)
 	if err != nil {
-		return "", nil, fmt.Errorf("creating %s: %w", label, err)
+		return localSource{}, fmt.Errorf("creating mount dir: %w", err)
 	}
-	if keep {
-		note(stderr, "Keeping %s %s", label, dir)
-		return dir, func() {}, nil
+	src := localSource{mount: bindMount{HostDir: dir, ContainerDir: localMountPath}, temporary: true}
+	target := filepath.Join(dir, deploy)
+	switch {
+	case cfg.builderImage != "":
+		err = runBuilder(ctx, rt, cfg, target, stderr)
+	case isZip:
+		src.mount.ContainerDir = deployTarget
+		err = utils.Unarchive(ctx, cfg.codePath, dir)
+	default:
+		err = copyFile(cfg.codePath, target, 0o644)
 	}
-	return dir, func() { _ = os.RemoveAll(dir) }, nil
+	if err != nil {
+		src.cleanup()
+		return localSource{}, fmt.Errorf("preparing function code: %w", err)
+	}
+	return src, nil
 }
 
 // invokePath normalizes the optional --subpath into the request path.

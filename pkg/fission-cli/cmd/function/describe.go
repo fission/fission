@@ -88,7 +88,7 @@ func (opts *DescribeSubCommand) doVersion(ctx context.Context, namespace, name, 
 // packageFor fetches the function's package, best-effort: an unreferenced or
 // unreadable package renders as unavailable rather than failing the view.
 func (opts *DescribeSubCommand) packageFor(ctx context.Context, fn *fv1.Function) *fv1.Package {
-	ref := fn.Spec.Package.PackageRef
+	ref := fn.ResolvedPackageRef()
 	if ref.Name == "" {
 		return nil
 	}
