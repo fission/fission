@@ -13,6 +13,10 @@ import (
 
 // ResolvedEntry is what the transport needs to proxy one request.
 type ResolvedEntry struct {
+	// executorFunction is the exact snapshot sent to a per-request RPC.
+	// It may differ from the handler snapshot after a Function update.
+	executorFunction *fv1.Function
+	admissionID      string
 	// SvcURL is the dialable address for the function.
 	SvcURL *url.URL
 	// FromCache reports whether the address came from a cache (a cached

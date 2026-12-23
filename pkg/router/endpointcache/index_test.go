@@ -562,3 +562,14 @@ func TestH1PublishedSliceReachable(t *testing.T) {
 		})
 	}
 }
+
+func TestEndpointIPv6(t *testing.T) {
+	t.Parallel()
+	es := slice("v6", "fn", "default", 8888, "2001:db8::1")
+	es.AddressType = discoveryv1.AddressTypeIPv6
+	eps := endpointsFromSlice(es)
+	require.Len(t, eps, 1)
+	assert.Equal(t, "[2001:db8::1]:8888", eps[0].Address)
+	assert.Equal(t, "2001:db8::1", eps[0].URL.Hostname())
+	assert.Equal(t, "8888", eps[0].URL.Port())
+}
