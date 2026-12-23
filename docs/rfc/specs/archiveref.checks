@@ -1,0 +1,4 @@
+archiveref-readsource:Preserve
+archiveref-readdeployment:Preserve
+archiveref-readpath:Preserve
+archiveref-matchbucket:RemoveOrphan

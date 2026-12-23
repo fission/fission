@@ -5,6 +5,7 @@
 package storagesvc
 
 import (
+	"context"
 	"io"
 	"time"
 )
@@ -37,9 +38,9 @@ type objectStore interface {
 	// ErrNotFound if the object does not exist.
 	size(id string) (int64, error)
 	// remove deletes the object with the given id.
-	remove(id string) error
+	remove(ctx context.Context, id string) error
 	// list returns metadata for every object under prefix.
-	list(prefix string) ([]objectInfo, error)
+	list(ctx context.Context, prefix string) ([]objectInfo, error)
 	// exists reports whether an object with the given id is present.
 	exists(id string) (bool, error)
 }

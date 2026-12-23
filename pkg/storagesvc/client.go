@@ -5,6 +5,7 @@
 package storagesvc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -113,8 +114,8 @@ func (client *StorageClient) copyFileToStream(fileId string, w io.Writer) error 
 }
 
 // removeFileByID deletes the file from storage
-func (client *StorageClient) removeFileByID(itemID string) error {
-	return client.backend.remove(itemID)
+func (client *StorageClient) removeFileByID(ctx context.Context, itemID string) error {
+	return client.backend.remove(ctx, itemID)
 }
 
 func (client *StorageClient) getFileSize(itemID string) (int64, error) {
@@ -146,8 +147,8 @@ type filter func(objectInfo) bool
 
 // getItemIDsWithFilter returns the IDs of all items in the container that the
 // filter does not exclude.
-func (client *StorageClient) getItemIDsWithFilter(exclude filter) ([]string, error) {
-	items, err := client.backend.list(client.config.storage.getSubDir())
+func (client *StorageClient) getItemIDsWithFilter(ctx context.Context, exclude filter) ([]string, error) {
+	items, err := client.backend.list(ctx, client.config.storage.getSubDir())
 	if err != nil {
 		return nil, fmt.Errorf("error getting items from container: %w", err)
 	}

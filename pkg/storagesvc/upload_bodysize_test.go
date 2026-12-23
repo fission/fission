@@ -132,3 +132,26 @@ func TestMaxUploadBytesFromEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestUploadDeclaredSize(t *testing.T) {
+	t.Parallel()
+	for name, values := range map[string][]string{"short": {"2"}, "long": {"4"}, "negative": {"-1"}, "duplicate": {"3", "3"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			sc, err := MakeStorageClient(logr.Discard(), localStorage{storageType: StorageTypeLocal, containerName: "objects", localPath: t.TempDir()})
+			require.NoError(t, err)
+			ss := MakeStorageService(logr.Discard(), sc, nil, nil, 0)
+			req := signedArchiveUpload(t, []byte("test"), []byte("abc"))
+			req.Header["X-File-Size"] = values
+			rr := httptest.NewRecorder()
+			ss.uploadHandler(rr, req)
+			if req.MultipartForm != nil {
+				require.NoError(t, req.MultipartForm.RemoveAll())
+			}
+			require.Equal(t, http.StatusBadRequest, rr.Code)
+			items, err := sc.backend.list(t.Context(), "")
+			require.NoError(t, err)
+			require.Empty(t, items)
+		})
+	}
+}
