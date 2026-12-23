@@ -53,7 +53,7 @@ func (opts *RebuildSubCommand) run(input cli.Input) error {
 			pkg.Name, fv1.BuildStatusFailed)
 	}
 
-	_, err = updatePackageStatus(input.Context(), opts.Client(), pkg, fv1.BuildStatusPending)
+	_, err = updatePackageStatus(input.Context(), opts.Client(), pkg, fv1.BuildStatusPending, fv1.BuildStatusFailed)
 	if err != nil {
 		return fmt.Errorf("update package status: %w", err)
 	}

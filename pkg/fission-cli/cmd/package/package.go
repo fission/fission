@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"errors"
 
@@ -28,7 +27,6 @@ import (
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
 	"github.com/fission/fission/pkg/fission-cli/util"
 	"github.com/fission/fission/pkg/utils"
-	"github.com/fission/fission/pkg/utils/uuid"
 )
 
 // secretFlagRequiresURL validates that a credential secret flag rides a
@@ -68,8 +66,11 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 	var rootDir string
 	var err error
 
-	if len(specFile) > 0 {
-		rootDir, err = filepath.Abs(specDir + "/..")
+	if input.Bool(flagkey.SpecSave) {
+		if specDir == "" {
+			specDir = util.GetSpecDir(input)
+		}
+		rootDir, err = filepath.Abs(filepath.Join(specDir, ".."))
 		if err != nil {
 			return nil, fmt.Errorf("error getting root directory of spec directory: %w", err)
 		}
@@ -77,7 +78,11 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 	var errs error
 	fileURL := ""
 
+	if len(includeFiles) == 0 {
+		return nil, errors.New("no archive inputs")
+	}
 	// check files existence
+	patterns := make([]string, 0, len(includeFiles))
 	for _, path := range includeFiles {
 		// ignore http files
 		if utils.IsURL(path) {
@@ -89,20 +94,24 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 			break
 		}
 
-		// Get files from inputs as number of files decide next steps
-		absPath, err := filepath.Abs(path)
-		if err != nil {
-			errs = errors.Join(errs, fmt.Errorf("error converting path to the absolute path \"%v\": %w", path, err))
-			continue
+		if path == "" {
+			return nil, errors.New("empty archive pattern")
 		}
-
-		if !strings.HasPrefix(absPath, rootDir) {
-			errs = errors.Join(errs, fmt.Errorf("the files (%v) should be put under the same parent directory (%v) of spec directory; otherwise, the archive will be empty when applying spec files", path, rootDir))
-			continue
+		if rootDir != "" {
+			// Persist the pattern relative to the project so that apply can
+			// resolve it from another working directory or a moved checkout.
+			absolute, err := filepath.Abs(path)
+			if err != nil {
+				return nil, err
+			}
+			relative, err := filepath.Rel(rootDir, absolute)
+			if err != nil || !filepath.IsLocal(relative) {
+				return nil, fmt.Errorf("archive input %q is outside the spec project %q", path, rootDir)
+			}
+			path = filepath.ToSlash(relative)
 		}
-
-		path := filepath.Join(rootDir, path)
-		files, err := utils.FindAllGlobs(path)
+		patterns = append(patterns, path)
+		files, err := spec.MatchArchiveGlob(rootDir, path)
 		if err != nil {
 			errs = errors.Join(errs, fmt.Errorf("error finding all globs: %w", err))
 			continue
@@ -136,18 +145,19 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 			console.Info(fmt.Sprintf("Downloading file to generate SHA256 checksum. To skip this step, please use --%v / --%v / --%v",
 				flagkey.PkgSrcChecksum, flagkey.PkgDeployChecksum, flagkey.PkgInsecure))
 
-			tmpDir, err := utils.GetTempDir()
+			req, err := http.NewRequestWithContext(input.Context(), http.MethodGet, fileURL, nil)
 			if err != nil {
 				return nil, err
 			}
-
-			file := filepath.Join(tmpDir, uuid.NewString())
-			err = utils.DownloadUrl(input.Context(), http.DefaultClient, fileURL, file)
+			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				return nil, fmt.Errorf("error downloading file from the given URL: %w", err)
 			}
-
-			csum, err = utils.GetFileChecksum(file)
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return nil, fmt.Errorf("error downloading file from the given URL: %s", resp.Status)
+			}
+			csum, err = utils.GetChecksum(resp.Body)
 			if err != nil {
 				return nil, fmt.Errorf("error generating file SHA256 checksum: %w", err)
 			}
@@ -163,8 +173,8 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 	if input.Bool(flagkey.SpecSave) || input.Bool(flagkey.SpecDry) {
 		// create an ArchiveUploadSpec and reference it from the archive
 		aus := &spectypes.ArchiveUploadSpec{
-			Name:         archiveName("", includeFiles),
-			IncludeGlobs: includeFiles,
+			Name:         archiveName("", patterns),
+			IncludeGlobs: patterns,
 		}
 
 		if input.Bool(flagkey.SpecDry) {
@@ -180,7 +190,7 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 				return nil, fmt.Errorf("error reading specs: %w", err)
 			}
 
-			if oldAus := fr.ArchiveUploadSpecInSpecs(aus, true, true); oldAus != nil {
+			if oldAus := fr.ArchiveUploadSpecInSpecs(aus, false, true); oldAus != nil {
 				fmt.Printf("Re-using previously created archive %v\n", oldAus.Name)
 				aus.Name = oldAus.Name
 			} else {
@@ -200,57 +210,37 @@ func CreateArchive(client cmd.Client, input cli.Input, includeFiles []string, no
 		return &archive, nil
 	}
 
-	archivePath, err := makeArchiveFile(input.Context(), "", includeFiles, noZip)
-	if err != nil {
-		return nil, err
-	}
-
-	return pkgutil.UploadArchiveFile(input.Context(), client, archivePath, namespace)
+	return uploadLocalArchive(input.Context(), client, includeFiles, noZip, namespace)
 }
 
-// makeArchiveFile creates a zip file from the given list of input files,
-// unless that list has only one item and that item is a zip file.
-//
-// If the inputs have only one file and noZip is true, the file is
-// returned as-is with no zipping.  (This is used for compatibility
-// with v1 envs.)  noZip is IGNORED if there is more than one input
-// file.
-func makeArchiveFile(ctx context.Context, archiveNameHint string, archiveInput []string, noZip bool) (string, error) {
-
-	// Unique name for the archive
-	archiveFileName := archiveName(archiveNameHint, archiveInput) + ".zip"
-
-	// Get files from inputs as number of files decide next steps
-	files, err := utils.FindAllGlobs(archiveInput...)
+// uploadLocalArchive owns the temporary ZIP until the upload returns.
+// Only regular files can bypass packaging, even when noZip is requested.
+func uploadLocalArchive(ctx context.Context, client cmd.Client, inputs []string, noZip bool, namespace string) (*fv1.Archive, error) {
+	files, err := utils.FindAllGlobs(inputs...)
 	if err != nil {
-		return "", fmt.Errorf("error finding all globs: %w", err)
+		return nil, fmt.Errorf("error finding all globs: %w", err)
 	}
-
-	// We have one file; if it's a zip file, no need to archive it
 	if len(files) == 1 {
-		// make sure it exists
-		if _, err := os.Stat(files[0]); err != nil {
-			return "", fmt.Errorf("open input file %v: %w", files[0], err)
+		info, err := os.Stat(files[0])
+		if err != nil {
+			return nil, fmt.Errorf("open input file %v: %w", files[0], err)
 		}
-
-		// if it's an existing zip file OR we're not supposed to zip it, don't do anything
-		if match, _ := utils.IsZip(ctx, files[0]); match || noZip {
-			return files[0], nil
+		if info.Mode().IsRegular() {
+			if match, _ := utils.IsZip(ctx, files[0]); match || noZip {
+				return pkgutil.UploadArchiveFile(ctx, client, files[0], namespace)
+			}
 		}
 	}
-
-	// For anything else, create a new archive
 	tmpDir, err := utils.GetTempDir()
 	if err != nil {
-		return "", fmt.Errorf("error create temporary archive directory: %w", err)
+		return nil, fmt.Errorf("create temporary archive directory: %w", err)
 	}
-
-	archivePath, err := utils.MakeZipArchiveWithGlobs(ctx, filepath.Join(tmpDir, archiveFileName), archiveInput...)
+	defer os.RemoveAll(tmpDir)
+	archivePath, err := utils.MakeZipArchiveWithGlobs(ctx, filepath.Join(tmpDir, "package.zip"), inputs...)
 	if err != nil {
-		return "", fmt.Errorf("create archive file: %w", err)
+		return nil, fmt.Errorf("create archive file: %w", err)
 	}
-
-	return archivePath, nil
+	return pkgutil.UploadArchiveFile(ctx, client, archivePath, namespace)
 }
 
 // Name an archive
@@ -271,7 +261,7 @@ func GetFunctionsByPackage(ctx context.Context, client cmd.Client, pkgName, pkgN
 	}
 	fns := []fv1.Function{}
 	for _, fn := range fnList.Items {
-		if fn.Spec.Package.PackageRef.Name == pkgName {
+		if ref := fn.ResolvedPackageRef(); ref.Name == pkgName && ref.Namespace == fn.Namespace {
 			fns = append(fns, fn)
 		}
 	}

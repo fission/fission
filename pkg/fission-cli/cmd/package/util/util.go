@@ -6,6 +6,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,16 +31,24 @@ import (
 func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespace string) (*fv1.Archive, error) {
 	var archive fv1.Archive
 
-	size, err := utils.FileSize(fileName)
+	file, err := os.Open(fileName)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
 
-	if size < fv1.ArchiveLiteralSizeLimit {
+	if info.Size() < fv1.ArchiveLiteralSizeLimit {
 		archive.Type = fv1.ArchiveTypeLiteral
-		archive.Literal, err = GetContents(fileName)
+		archive.Literal, err = io.ReadAll(io.LimitReader(file, fv1.ArchiveLiteralSizeLimit))
 		if err != nil {
 			return nil, err
+		}
+		if int64(len(archive.Literal)) != info.Size() {
+			return nil, errors.New("archive size changed while reading")
 		}
 	} else {
 		storagesvcURL, err := util.GetStorageURL(ctx, client)
@@ -57,12 +66,12 @@ func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespa
 		// master-derived/unscoped for an empty namespace.
 		storageClient := storageSvcClient.MakeClientNS(storagesvcURL.String(), hmacSecret, namespace)
 		// TODO add a progress bar
-		id, err := storageClient.Upload(ctx, fileName, nil)
+		id, sum, err := storageSvcClient.UploadWithChecksum(ctx, storageClient, fileName, file, info.Size())
 		if err != nil {
 			return nil, fmt.Errorf("error uploading to fission storage service: %w", err)
 		}
 
-		archiveURL, err := getArchiveURL(ctx, client, id, storagesvcURL)
+		archiveURL, err := GetArchiveURL(ctx, client, id, storagesvcURL)
 		if err != nil {
 			return nil, fmt.Errorf("could not get URL of archive: %w", err)
 		}
@@ -70,18 +79,14 @@ func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespa
 		archive.Type = fv1.ArchiveTypeUrl
 		archive.URL = archiveURL
 
-		csum, err := utils.GetFileChecksum(fileName)
-		if err != nil {
-			return nil, fmt.Errorf("calculate checksum for file %v: %w", fileName, err)
-		}
-
-		archive.Checksum = *csum
+		archive.Checksum = sum
 	}
 
 	return &archive, nil
 }
 
-func getArchiveURL(ctx context.Context, client cmd.Client, archiveID string, serverURL *url.URL) (archiveURL string, err error) {
+// GetArchiveURL checks that an archive exists and returns the URL for the configured backend.
+func GetArchiveURL(ctx context.Context, client cmd.Client, archiveID string, serverURL *url.URL) (archiveURL string, err error) {
 	hmacSecret, err := storageSvcClient.HMACSecretFromCluster(ctx, client.KubernetesClient, util.GetFissionNamespace())
 	if err != nil {
 		return "", err
@@ -111,11 +116,15 @@ func getArchiveURL(ctx context.Context, client cmd.Client, archiveID string, ser
 		return ssClient.GetUrl(archiveID), nil
 	case "s3":
 		storageBucket := resp.Header.Get("X-FISSION-BUCKET")
-		s3url := fmt.Sprintf("https://%s.s3.amazonaws.com/%s", storageBucket, archiveID)
+		if storageBucket == "" {
+			return "", errors.New("storage response missing S3 bucket")
+		}
+		s3url := storageSvcClient.S3ArchiveURL(storageBucket, archiveID)
 		return s3url, nil
 	}
-	return "", nil
+	return "", fmt.Errorf("unknown storage type %q", storageType)
 }
+
 func GetContents(filePath string) ([]byte, error) {
 	code, err := os.ReadFile(filePath)
 	if err != nil {
@@ -143,6 +152,7 @@ func DownloadToTempFile(fileUrl string) (string, error) {
 
 	err = WriteArchiveToFile(destination, reader)
 	if err != nil {
+		_ = os.Remove(tmpDir)
 		return "", fmt.Errorf("error writing archive to file %v: %w", destination, err)
 	}
 
@@ -151,83 +161,99 @@ func DownloadToTempFile(fileUrl string) (string, error) {
 
 // DownloadURL downloads file from given url
 func DownloadURL(fileUrl string) (io.ReadCloser, error) {
-	resp, err := http.Get(fileUrl)
+	return downloadURL(context.Background(), fileUrl)
+}
+
+func downloadURL(ctx context.Context, raw string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	return archiveResponse(http.DefaultClient.Do(req))
+}
+
+func archiveResponse(resp *http.Response, err error) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
 		return nil, fmt.Errorf("%v - HTTP response returned non 200 status", resp.StatusCode)
 	}
 	return resp.Body, nil
 }
 
 func DownloadStrorageURL(ctx context.Context, client cmd.Client, fileUrl string) (io.ReadCloser, error) {
-	var resp *http.Response
-	var err error
-
 	valid, err := validArchiveURL(fileUrl)
 	if err != nil {
 		return nil, err
 	}
-
-	if valid {
-		storagesvcURL, err := util.GetStorageURL(ctx, client)
-		if err != nil {
-			return nil, err
-		}
-
-		url, err := url.Parse(fileUrl)
-		if err != nil {
-			return nil, err
-		}
-		id := url.Query().Get("id")
-
-		hmacSecret, err := storageSvcClient.HMACSecretFromCluster(ctx, client.KubernetesClient, util.GetFissionNamespace())
-		if err != nil {
-			return nil, err
-		}
-
-		ssClient := storageSvcClient.MakeClient(storagesvcURL.String(), hmacSecret)
-		resp, err = ssClient.GetFile(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		resp, err = http.Get(fileUrl)
+	if !valid {
+		return downloadURL(ctx, fileUrl)
 	}
-
+	storagesvcURL, err := util.GetStorageURL(ctx, client)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%v - HTTP response returned non 200 status", resp.StatusCode)
+	u, err := url.Parse(fileUrl)
+	if err != nil {
+		return nil, err
 	}
-	return resp.Body, nil
+	hmacSecret, err := storageSvcClient.HMACSecretFromCluster(ctx, client.KubernetesClient, util.GetFissionNamespace())
+	if err != nil {
+		return nil, err
+	}
+	ssClient := storageSvcClient.MakeClient(storagesvcURL.String(), hmacSecret)
+	return archiveResponse(ssClient.GetFile(ctx, u.Query().Get("id")))
 }
 
 func WriteArchiveToFile(fileName string, reader io.Reader) error {
-	// Create the target file directly
-	file, err := os.Create(fileName)
+	return WritePackageArchive(context.Background(), fileName, reader, fv1.Checksum{})
+}
+
+// WritePackageArchive replaces a regular file only after the transfer,
+// checksum verification and close succeed. Keep source code private from
+// the first write and stage it on the destination filesystem.
+func WritePackageArchive(ctx context.Context, fileName string, reader io.Reader, checksum fv1.Checksum) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := os.Lstat(fileName)
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("package output %q is not a regular file", fileName)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(fileName), ".fission-package-*")
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer os.Remove(file.Name())
+	copyErr := CopyArchive(file, reader, checksum)
+	if err := errors.Join(copyErr, file.Close(), ctx.Err()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), fileName)
+}
 
-	// Copy data from the reader to the target file
-	_, err = io.Copy(file, reader)
+// CopyArchive verifies the declared SHA-256 digest while streaming.
+// A streaming caller can only learn of a mismatch after the last byte.
+func CopyArchive(dst io.Writer, reader io.Reader, checksum fv1.Checksum) error {
+	if checksum.Sum == "" {
+		_, err := io.Copy(dst, reader)
+		return err
+	}
+	if checksum.Type != fv1.ChecksumTypeSHA256 {
+		return fmt.Errorf("unsupported archive checksum type %q", checksum.Type)
+	}
+	actual, err := utils.GetChecksum(io.TeeReader(reader, dst))
 	if err != nil {
 		return err
 	}
-
-	// Function archives may contain proprietary source; restrict to the
-	// owner. The CLI runs as the invoking user, so this is the right
-	// scope — collaborators get archives via re-running `fission package
-	// fetch`, not by reading each other's home directories.
-	err = os.Chmod(fileName, 0o600)
-	if err != nil {
-		return err
+	if !strings.EqualFold(actual.Sum, checksum.Sum) {
+		return errors.New("archive checksum mismatch")
 	}
-
 	return nil
 }
 
@@ -276,8 +302,8 @@ func validArchiveURL(urlStr string) (bool, error) {
 		return false, fmt.Errorf("failed to parse URL: %w", err)
 	}
 
-	// Check if the path starts with /v1/archive
-	if !strings.HasPrefix(parsedURL.Path, "/v1/archive") {
+	// Similar external paths such as /v1/archive.zip are ordinary downloads.
+	if parsedURL.Path != "/v1/archive" {
 		return false, nil
 	}
 
