@@ -6,6 +6,7 @@ package client
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 
@@ -31,7 +32,14 @@ func recordRouterProcess(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	marker, writeErr := writeRouterMarker(file)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return "", err
+	}
+	return marker, nil
+}
+
+func writeRouterMarker(file *os.File) (string, error) {
 	info, err := file.Stat()
 	if err != nil {
 		return "", err
