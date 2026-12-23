@@ -1,0 +1,4 @@
+mqconsumer-filter:Current
+mqconsumer-uid:Current
+mqconsumer-restart:Stable
+mqconsumer-dead:Running

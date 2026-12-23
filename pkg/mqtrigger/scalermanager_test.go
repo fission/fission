@@ -210,10 +210,6 @@ func Test_getEnvVarlist(t *testing.T) {
 			Name:  "CONSUMER_GROUP",
 			Value: "my-group",
 		},
-		{
-			Name:  "TOPIC",
-			Value: "topic",
-		},
 		secretEnv("KEY", "test-kafka-secrets", "key"),
 		secretEnv("AUTH_MODE", "test-kafka-secrets", "authMode"),
 		secretEnv("USERNAME", "test-kafka-secrets", "username"),
@@ -281,133 +277,6 @@ func Test_getEnvVarlist(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("getEnvVarlist() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func Test_checkAndUpdateTriggerFields(t *testing.T) {
-	pollingInterval := int32(30)
-	cooldownPeriod := int32(300)
-	minReplicaCount := int32(0)
-	maxReplicaCount := int32(100)
-
-	// Test 1 with difference
-	mqt := &fv1.MessageQueueTrigger{
-		Name:      "Test",
-		Namespace: "default",
-		Spec: fv1.MessageQueueTriggerSpec{
-			FunctionReference: fv1.FunctionReference{
-				Type: fv1.FunctionReferenceTypeFunctionName,
-				Name: "test",
-			},
-			MessageQueueType: "kafka",
-			Topic:            "topic",
-			ResponseTopic:    "response-topic",
-			ErrorTopic:       "error-topic",
-			MaxRetries:       4,
-			ContentType:      "application/json",
-			PollingInterval:  &pollingInterval,
-			CooldownPeriod:   &cooldownPeriod,
-			MinReplicaCount:  &minReplicaCount,
-			MaxReplicaCount:  &maxReplicaCount,
-			Metadata: map[string]string{
-				"bootstrapServers": "my-cluster-kafka-brokers.my-kafka-project.svc:9092",
-				"consumerGroup":    "my-group",
-				"topic":            "topic",
-			},
-			Secret:  "test-kafka-secrets",
-			MqtKind: "keda",
-		},
-	}
-	newMqt1 := &fv1.MessageQueueTrigger{
-		Name:      "Test",
-		Namespace: "default",
-		Spec: fv1.MessageQueueTriggerSpec{
-			FunctionReference: fv1.FunctionReference{
-				Type: fv1.FunctionReferenceTypeFunctionName,
-				Name: "test2",
-			},
-			MessageQueueType: "kafka",
-			Topic:            "my-topic",
-			ResponseTopic:    "response-topic",
-			ErrorTopic:       "error-topic",
-			MaxRetries:       2,
-			ContentType:      "application/json",
-			PollingInterval:  &pollingInterval,
-			CooldownPeriod:   &cooldownPeriod,
-			MinReplicaCount:  &minReplicaCount,
-			MaxReplicaCount:  &maxReplicaCount,
-			Metadata: map[string]string{
-				"bootstrapServers": "my-cluster-kafka-brokers-2.my-kafka-project.svc:9092",
-				"consumerGroup":    "my-group-2",
-				"topic":            "my-topic",
-			},
-			Secret:  "new-test-kafka-secrets",
-			MqtKind: "keda",
-		},
-	}
-
-	// Test 2 with no difference
-	mqt2 := &fv1.MessageQueueTrigger{
-		Name:      "Test",
-		Namespace: "default",
-		Spec: fv1.MessageQueueTriggerSpec{
-			FunctionReference: fv1.FunctionReference{
-				Type: fv1.FunctionReferenceTypeFunctionName,
-				Name: "test",
-			},
-			MessageQueueType: "kafka",
-			Topic:            "topic",
-			ResponseTopic:    "response-topic",
-			ErrorTopic:       "error-topic",
-			MaxRetries:       4,
-			ContentType:      "application/json",
-			PollingInterval:  &pollingInterval,
-			CooldownPeriod:   &cooldownPeriod,
-			MinReplicaCount:  &minReplicaCount,
-			MaxReplicaCount:  &maxReplicaCount,
-			Metadata: map[string]string{
-				"bootstrapServers": "my-cluster-kafka-brokers.my-kafka-project.svc:9092",
-				"consumerGroup":    "my-group",
-				"topic":            "topic",
-			},
-			Secret:  "test-kafka-secrets",
-			MqtKind: "keda",
-		},
-	}
-	newMqt2 := &fv1.MessageQueueTrigger{
-		Name:      "Test",
-		Namespace: "default",
-		Spec: fv1.MessageQueueTriggerSpec{
-			FunctionReference: fv1.FunctionReference{
-				Type: fv1.FunctionReferenceTypeFunctionName,
-				Name: "test",
-			},
-			MaxRetries:      4,
-			PollingInterval: &pollingInterval,
-			CooldownPeriod:  &cooldownPeriod,
-			MinReplicaCount: &minReplicaCount,
-			MaxReplicaCount: &maxReplicaCount,
-			MqtKind:         "keda",
-		},
-	}
-	type args struct {
-		mqt    *fv1.MessageQueueTrigger
-		newMqt *fv1.MessageQueueTrigger
-	}
-	tests := []struct {
-		name string
-		args args
-		want bool
-	}{
-		{"With diff", args{mqt, newMqt1}, true},
-		{"With no diff", args{mqt2, newMqt2}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := checkAndUpdateTriggerFields(tt.args.mqt, tt.args.newMqt); got != tt.want {
-				t.Errorf("checkAndUpdateTriggerFields() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -600,4 +469,22 @@ func Test_getAuthTriggerSpec(t *testing.T) {
 
 		})
 	}
+}
+
+func TestConnectorEnvCollisions(t *testing.T) {
+	t.Parallel()
+	tr := mqtForKind("orders", MqtKindKeda)
+	tr.Spec.Metadata = map[string]string{"topic": "events", "region": "east", "httpEndpoint": "ignored"}
+	tr.Spec.Secret = "connector"
+	secret := &apiv1.Secret{Name: tr.Spec.Secret, Namespace: tr.Namespace, Data: map[string][]byte{"region": nil, "HTTP_ENDPOINT": nil}}
+	vars, err := getEnvVarlist(t.Context(), tr, "http://router.fission", fake.NewClientset(secret))
+	require.NoError(t, err)
+	byName := make(map[string]apiv1.EnvVar)
+	for _, v := range vars {
+		require.NotContains(t, byName, v.Name)
+		byName[v.Name] = v
+	}
+	assert.Equal(t, "events", byName["TOPIC"].Value)
+	assert.Equal(t, secretEnv("REGION", "connector", "region"), byName["REGION"])
+	assert.Equal(t, "http://router.fission/fission-function/test-func", byName["HTTP_ENDPOINT"].Value)
 }

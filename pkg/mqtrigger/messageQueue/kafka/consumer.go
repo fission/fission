@@ -5,15 +5,16 @@
 package kafka
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
-
-	"errors"
 
 	"github.com/IBM/sarama"
 	"github.com/go-logr/logr"
@@ -62,7 +63,9 @@ type MqtConsumerGroupHandler struct {
 	fissionHeaders map[string]string
 	producer       sarama.SyncProducer
 	fnUrl          string
-	ready          chan bool
+	ready          chan struct{}
+	signalReady    func()
+	pendingClaims  *atomic.Int64
 	// httpClient invokes the function via the router. It signs each
 	// request when FISSION_INTERNAL_AUTH_SECRET is set, so the
 	// router's internal-listener HMAC verifier accepts it.
@@ -74,20 +77,16 @@ func NewMqtConsumerGroupHandler(version sarama.KafkaVersion,
 	trigger *fv1.MessageQueueTrigger,
 	producer sarama.SyncProducer,
 	routerUrl string) MqtConsumerGroupHandler {
+	ready := make(chan struct{})
 	ch := MqtConsumerGroupHandler{
-		version:    version,
-		logger:     logger,
-		trigger:    trigger,
-		producer:   producer,
-		ready:      make(chan bool),
-		httpClient: newKafkaHTTPClient(),
-	}
-	// Support other function ref types
-	if ch.trigger.Spec.FunctionReference.Type != fv1.FunctionReferenceTypeFunctionName {
-		ch.logger.Info("unsupported function reference type for trigger",
-			"function_reference_type", ch.trigger.Spec.FunctionReference.Type,
-			"trigger", ch.trigger.Name)
-		os.Exit(1)
+		version:       version,
+		logger:        logger,
+		trigger:       trigger,
+		producer:      producer,
+		ready:         ready,
+		pendingClaims: new(atomic.Int64),
+		signalReady:   sync.OnceFunc(func() { close(ready) }),
+		httpClient:    newKafkaHTTPClient(),
 	}
 	// Generate the Headers
 	ch.fissionHeaders = map[string]string{
@@ -116,8 +115,18 @@ func (ch MqtConsumerGroupHandler) Setup(session sarama.ConsumerGroupSession) err
 		"generationID", session.GenerationID(),
 		"claims", fmt.Sprintf("%v", session.Claims()),
 	).Info("consumer group session setup")
-	// Mark the consumer as ready
-	close(ch.ready)
+	// Sarama resolves OffsetNewest after Setup. Reporting readiness here
+	// could skip records published before each partition opens. Sarama
+	// starts one ConsumeClaim per assignment and joins them before the
+	// next session. An idle group member has no claims to wait for.
+	var pending int64
+	for _, partitions := range session.Claims() {
+		pending += int64(len(partitions))
+	}
+	ch.pendingClaims.Store(pending)
+	if pending == 0 {
+		ch.signalReady()
+	}
 	return nil
 }
 
@@ -141,7 +150,11 @@ func (ch MqtConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSessi
 	trigger := ch.trigger.Name
 	triggerNamespace := ch.trigger.Namespace
 	topic := claim.Topic()
-	partition := string(claim.Partition())
+	partition := strconv.FormatInt(int64(claim.Partition()), 10)
+	ctx := session.Context()
+	if ch.pendingClaims.Add(-1) == 0 {
+		ch.signalReady()
+	}
 
 	// initially set message lag count
 	mqtrigger.SetMessageLagCount(trigger, triggerNamespace, topic, partition, claim.HighWaterMarkOffset()-claim.InitialOffset())
@@ -150,38 +163,73 @@ func (ch MqtConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSessi
 	// The `ConsumeClaim` itself is called within a goroutine
 	for {
 		select {
-		case msg := <-claim.Messages():
-			if msg != nil {
-				ch.kafkaMsgHandler(msg)
-				session.MarkMessage(msg, "")
-				mqtrigger.IncreaseMessageCount(trigger, triggerNamespace)
+		case msg, ok := <-claim.Messages():
+			if !ok || ctx.Err() != nil {
+				return nil
 			}
-
+			if msg == nil {
+				continue
+			}
+			// A later mark would also commit this offset. End the claim on a
+			// failed output so the next session can replay the unmarked record.
+			err := ch.kafkaMsgHandler(ctx, msg)
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			session.MarkMessage(msg, "")
+			mqtrigger.IncreaseMessageCount(trigger, triggerNamespace)
 			mqtrigger.SetMessageLagCount(trigger, triggerNamespace, topic, partition,
 				claim.HighWaterMarkOffset()-msg.Offset-1)
 
 		// Should return when `session.Context()` is done.
-		case <-session.Context().Done():
+		case <-ctx.Done():
 			return nil
 		}
 	}
 }
 
-func (ch *MqtConsumerGroupHandler) kafkaMsgHandler(msg *sarama.ConsumerMessage) {
-	value := string(msg.Value)
-
-	// Create request
-	req, err := http.NewRequest("POST", ch.fnUrl, strings.NewReader(value))
-	if err != nil {
-		ch.logger.Error(err, "failed to create HTTP request to invoke function", "function_url", ch.fnUrl)
-		return
+// RecycleCounter belongs to the record. Unrelated failures on other
+// partitions must not share a counter or retain response bodies as keys.
+func (ch *MqtConsumerGroupHandler) errorHeaders(msg *sarama.ConsumerMessage) []sarama.RecordHeader {
+	if !ch.version.IsAtLeast(sarama.V0_11_0_0) {
+		return nil
 	}
+	count := uint64(0)
+	for _, h := range msg.Headers {
+		if h != nil && string(h.Key) == "RecycleCounter" {
+			if n, err := strconv.ParseUint(string(h.Value), 10, 63); err == nil {
+				count = n
+			}
+		}
+	}
+	return []sarama.RecordHeader{
+		{Key: []byte("MessageSource"), Value: []byte(ch.trigger.Spec.Topic)},
+		{Key: []byte("RecycleCounter"), Value: []byte(strconv.FormatUint(count+1, 10))},
+	}
+}
 
+func (ch *MqtConsumerGroupHandler) kafkaMsgHandler(ctx context.Context, msg *sarama.ConsumerMessage) error {
+	report := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errorHandler(ch.logger, ch.trigger, ch.producer, ch.fnUrl, err, ch.errorHeaders(msg))
+	}
+	value := string(msg.Value)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ch.fnUrl, strings.NewReader(value))
+	if err != nil {
+		return report(err)
+	}
 	// Set the headers came from Kafka record
 	// Using Header.Add() as msg.Headers may have keys with more than one value
 	if ch.version.IsAtLeast(sarama.V0_11_0_0) {
 		for _, h := range msg.Headers {
-			req.Header.Add(string(h.Key), string(h.Value))
+			if h != nil {
+				req.Header.Add(string(h.Key), string(h.Value))
+			}
 		}
 	} else {
 		ch.logger.Error(nil, "headers are not supported by current Kafka version, needs v0.11+: no record headers to add in HTTP request",
@@ -192,107 +240,73 @@ func (ch *MqtConsumerGroupHandler) kafkaMsgHandler(msg *sarama.ConsumerMessage) 
 		req.Header.Set(k, v)
 	}
 
-	// Make the request via the per-handler client so HMAC
-	// signing (when configured) is applied. Reset the body on every
-	// retry: net/http closes req.Body after each Do() call, AND the
-	// HMAC signing transport reads it for the canonical hash —
-	// without resetting we'd send an empty body on retry and fail
-	// signature verification on the receiving side.
-	var resp *http.Response
-	for attempt := 0; attempt <= ch.trigger.Spec.MaxRetries; attempt++ {
-		req.Body = io.NopCloser(strings.NewReader(value))
-		// GetBody is also set so net/http's redirect / retryablehttp
-		// paths can re-read the body if they need to.
-		req.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(strings.NewReader(value)), nil
+	// Clone the request per attempt. A transport can still be closing
+	// the previous body when Do returns.
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		resp, err = ch.httpClient.Do(req)
+		attemptReq := req.Clone(ctx)
+		attemptReq.Body, err = req.GetBody()
 		if err != nil {
-			ch.logger.Error(err, "sending function invocation request failed", "function_url", ch.fnUrl,
-				"trigger", ch.trigger.Name)
+			return report(err)
+		}
+		resp, err := ch.httpClient.Do(attemptReq)
+		if err != nil {
+			if attempt >= ch.trigger.Spec.MaxRetries {
+				return report(fmt.Errorf("request exceed retries: %v", ch.trigger.Spec.MaxRetries))
+			}
 			continue
 		}
-		if resp == nil {
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			if attempt >= ch.trigger.Spec.MaxRetries {
+				return report(fmt.Errorf("request returned failure: %v", resp.StatusCode))
+			}
 			continue
 		}
-		if err == nil && resp.StatusCode == http.StatusOK {
-			// Success, quit retrying
-			break
-		}
-	}
-
-	generateErrorHeaders := func(errString string) []sarama.RecordHeader {
-		var errorHeaders []sarama.RecordHeader
-		if ch.version.IsAtLeast(sarama.V0_11_0_0) {
-			if count, ok := errorMessageMap[errString]; ok {
-				errorMessageMap[errString] = count + 1
-			} else {
-				errorMessageMap[errString] = 1
-			}
-			errorHeaders = append(errorHeaders, sarama.RecordHeader{Key: []byte("MessageSource"), Value: []byte(ch.trigger.Spec.Topic)})
-			errorHeaders = append(errorHeaders, sarama.RecordHeader{Key: []byte("RecycleCounter"), Value: []byte(strconv.Itoa(errorMessageMap[errString]))})
-		}
-		return errorHeaders
-	}
-
-	if resp == nil {
-		errorString := fmt.Sprintf("request exceed retries: %v", ch.trigger.Spec.MaxRetries)
-		errorHeaders := generateErrorHeaders(errorString)
-		errorHandler(ch.logger, ch.trigger, ch.producer, ch.fnUrl,
-			errors.New(errorString), errorHeaders)
-		return
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-
-	ch.logger.V(1).Info("got response from function invocation",
-		"function_url", ch.fnUrl,
-		"trigger", ch.trigger.Name,
-		"body", string(body))
-
-	if err != nil {
-		errorString := "request body error: " + string(body)
-		errorHeaders := generateErrorHeaders(errorString)
-		errorHandler(ch.logger, ch.trigger, ch.producer, ch.fnUrl,
-			fmt.Errorf("%s: %w", errorString, err), errorHeaders)
-		return
-	}
-	if resp.StatusCode != 200 {
-		errorString := fmt.Sprintf("request returned failure: %v, request body error: %v", resp.StatusCode, body)
-		errorHeaders := generateErrorHeaders(errorString)
-		errorHandler(ch.logger, ch.trigger, ch.producer, ch.fnUrl,
-			fmt.Errorf("request returned failure: %v", resp.StatusCode), errorHeaders)
-		return
-	}
-	if len(ch.trigger.Spec.ResponseTopic) > 0 {
-		// Generate Kafka record headers
-		var kafkaRecordHeaders []sarama.RecordHeader
-		if ch.version.IsAtLeast(sarama.V0_11_0_0) {
-			for k, v := range resp.Header {
-				// One key may have multiple values
-				for _, v := range v {
-					kafkaRecordHeaders = append(kafkaRecordHeaders, sarama.RecordHeader{Key: []byte(k), Value: []byte(v)})
-				}
-			}
-		} else {
-			ch.logger.Error(nil, "headers are not supported by current Kafka version, needs v0.11+: no record headers to add in HTTP request",
-				"current_version", ch.version)
-		}
-
-		_, _, err := ch.producer.SendMessage(&sarama.ProducerMessage{
-			Topic:   ch.trigger.Spec.ResponseTopic,
-			Value:   sarama.StringEncoder(body),
-			Headers: kafkaRecordHeaders,
-		})
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
 		if err != nil {
-			ch.logger.Error(err, "failed to publish response body from function invocation to topic", "topic", ch.trigger.Spec.Topic,
-				"function_url", ch.fnUrl)
-			return
+			return report(fmt.Errorf("request body error: %w", err))
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if ch.trigger.Spec.ResponseTopic == "" {
+			return nil
+		}
+		return ch.publishResponse(resp.Header, body)
 	}
 }
 
-func errorHandler(logger logr.Logger, trigger *fv1.MessageQueueTrigger, producer sarama.SyncProducer, funcUrl string, err error, errorTopicHeaders []sarama.RecordHeader) {
+func (ch *MqtConsumerGroupHandler) publishResponse(headers http.Header, body []byte) error {
+	// Generate Kafka record headers
+	var kafkaRecordHeaders []sarama.RecordHeader
+	if ch.version.IsAtLeast(sarama.V0_11_0_0) {
+		for k, v := range headers {
+			// One key may have multiple values
+			for _, v := range v {
+				kafkaRecordHeaders = append(kafkaRecordHeaders, sarama.RecordHeader{Key: []byte(k), Value: []byte(v)})
+			}
+		}
+	} else {
+		ch.logger.Error(nil, "headers are not supported by current Kafka version, needs v0.11+: no record headers to add in HTTP request",
+			"current_version", ch.version)
+	}
+
+	_, _, err := ch.producer.SendMessage(&sarama.ProducerMessage{
+		Topic:   ch.trigger.Spec.ResponseTopic,
+		Value:   sarama.StringEncoder(body),
+		Headers: kafkaRecordHeaders,
+	})
+	if err != nil {
+		return fmt.Errorf("publish response to %s: %w", ch.trigger.Spec.ResponseTopic, err)
+	}
+	return nil
+}
+
+func errorHandler(logger logr.Logger, trigger *fv1.MessageQueueTrigger, producer sarama.SyncProducer, funcUrl string, err error, errorTopicHeaders []sarama.RecordHeader) error {
 	if len(trigger.Spec.ErrorTopic) > 0 {
 		_, _, e := producer.SendMessage(&sarama.ProducerMessage{
 			Topic:   trigger.Spec.ErrorTopic,
@@ -300,11 +314,11 @@ func errorHandler(logger logr.Logger, trigger *fv1.MessageQueueTrigger, producer
 			Headers: errorTopicHeaders,
 		})
 		if e != nil {
-			logger.Error(e, "failed to publish message to error topic", "trigger", trigger.Name,
-				"message", err.Error(),
-				"topic", trigger.Spec.Topic)
+			return fmt.Errorf("publish error to %s: %w", trigger.Spec.ErrorTopic, e)
 		}
 	} else {
-		logger.Error(nil, "message received to publish to error topic, but no error topic was set", "message", err.Error(), "trigger", trigger.Name, "function_url", funcUrl)
+		// Preserve the terminal drop policy when no error topic is configured.
+		logger.Error(err, "function failed and no error topic is configured", "trigger", trigger.Name, "function_url", funcUrl)
 	}
+	return nil
 }

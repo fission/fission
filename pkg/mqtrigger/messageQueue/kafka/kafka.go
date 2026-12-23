@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/go-logr/logr"
@@ -32,13 +33,7 @@ func init() {
 	validator.Register(fv1.MessageQueueTypeKafka, IsTopicValid)
 }
 
-var (
-	// Need to use raw string to support escape sequence for - & . chars
-	validKafkaTopicName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9\-\._]*[a-zA-Z0-9]$`)
-
-	// Map for ErrorTopic messages to maintain recycle counter
-	errorMessageMap = make(map[string]int)
-)
+var validKafkaTopicName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9\-\._]*[a-zA-Z0-9]$`)
 
 type (
 	Kafka struct {
@@ -55,16 +50,16 @@ type (
 
 // KafkaSubscription implements messageQueue.Subscription for Kafka consumers.
 type KafkaSubscription struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	consumer sarama.ConsumerGroup
-	done     chan struct{}
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error // published by closing done
 }
 
 // Stop gracefully stops the Kafka subscription.
 func (s *KafkaSubscription) Stop() error {
 	s.cancel()
-	return s.consumer.Close()
+	<-s.done
+	return s.err
 }
 
 // Done returns a channel that is closed when the subscription is stopped.
@@ -202,6 +197,12 @@ func (kafka Kafka) NewEgressPublisher() (egress.PublishFunc, io.Closer, error) {
 }
 
 func (kafka Kafka) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTrigger) (messageQueue.Subscription, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if trigger.Spec.FunctionReference.Type != fv1.FunctionReferenceTypeFunctionName {
+		return nil, fmt.Errorf("unsupported function reference type %q for trigger %s", trigger.Spec.FunctionReference.Type, trigger.Name)
+	}
 	kafka.logger.V(1).Info("inside kafka subscribe", "trigger", trigger)
 	kafka.logger.V(1).Info("brokers set", "brokers", kafka.brokers)
 
@@ -221,7 +222,7 @@ func (kafka Kafka) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTrigg
 
 	producer, err := sarama.NewSyncProducer(kafka.brokers, producerConfig)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, consumer.Close())
 	}
 
 	kafka.logger.Info("created a new producer and a new consumer", "brokers", kafka.brokers,
@@ -232,47 +233,67 @@ func (kafka Kafka) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTrigg
 		"function namespace", trigger.Namespace,
 		"function name", trigger.Spec.FunctionReference.Name)
 
-	// consume errors
-	go func() {
-		for err := range consumer.Errors() {
-			kafka.logger.WithValues("trigger", trigger.ObjectMeta.Name, "topic", trigger.Spec.Topic).Error(err, "consumer error received")
-		}
-	}()
+	return kafka.startSubscription(ctx, trigger, consumer, producer, consumerConfig.Consumer.Group.Rebalance.Timeout)
+}
 
-	// Create a cancellable context that respects both parent context and our cancel function
+func (kafka Kafka) startSubscription(ctx context.Context, trigger *fv1.MessageQueueTrigger, consumer sarama.ConsumerGroup, producer sarama.SyncProducer, startupTimeout time.Duration) (messageQueue.Subscription, error) {
 	subCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
+	sub := &KafkaSubscription{cancel: cancel, done: make(chan struct{})}
 	ch := NewMqtConsumerGroupHandler(kafka.version, kafka.logger, trigger, producer, kafka.routerUrl)
 
-	// consume messages
 	go func() {
-		defer close(done)
-		topic := []string{trigger.Spec.Topic}
-		// Create a new session for the consumer group until the context is cancelled
 		for {
-			// Consume messages
-			err := consumer.Consume(subCtx, topic, ch)
-			if err != nil {
-				kafka.logger.Error(err, "consumer error", "trigger", trigger.Name)
-			}
-
-			if subCtx.Err() != nil {
-				kafka.logger.Info("consumer context cancelled", "trigger", trigger.Name)
+			select {
+			case <-sub.done:
 				return
+			case err, ok := <-consumer.Errors():
+				if !ok {
+					return
+				}
+				kafka.logger.Error(err, "consumer error received", "trigger", trigger.Name)
 			}
-			ch.ready = make(chan bool)
 		}
 	}()
 
-	<-ch.ready // wait for consumer to be ready
+	go func() {
+		// Consume joins all claims before it returns. Only this goroutine
+		// closes the clients, so cancellation and concurrent Stops are safe.
+		defer close(sub.done)
+		defer cancel()
+		defer func() {
+			sub.err = errors.Join(sub.err, consumer.Close(), producer.Close())
+		}()
+		topic := []string{trigger.Spec.Topic}
+		for subCtx.Err() == nil {
+			if err := consumer.Consume(subCtx, topic, ch); err != nil && subCtx.Err() == nil {
+				select {
+				case <-ch.ready:
+					kafka.logger.Error(err, "consumer error", "trigger", trigger.Name)
+				default:
+					// Return setup failures to the reconciler for backoff.
+					sub.err = err
+					return
+				}
+			}
+		}
+	}()
 
-	subscription := &KafkaSubscription{
-		ctx:      subCtx,
-		cancel:   cancel,
-		consumer: consumer,
-		done:     done,
+	// Sarama can wait indefinitely for a partition to become readable.
+	// Limit the initial wait to one rebalance window. The subscription
+	// itself must survive this timer once all claims have opened.
+	timer := time.NewTimer(startupTimeout)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil, errors.Join(fmt.Errorf("Kafka subscription startup: %w", context.DeadlineExceeded), ctx.Err(), sub.Stop())
+	case <-ch.ready:
+		if ctx.Err() == nil {
+			return sub, nil
+		}
+	case <-ctx.Done():
+	case <-sub.done:
 	}
-	return subscription, nil
+	return nil, errors.Join(ctx.Err(), sub.Stop())
 }
 
 func (kafka Kafka) getTLSConfig() (*tls.Config, error) {
