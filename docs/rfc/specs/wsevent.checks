@@ -1,0 +1,4 @@
+wsevent-uid:CurrentPod
+wsevent-order:LatestState
+wsevent-end:NoBusyEviction
+wsevent-scan:RecheckHold

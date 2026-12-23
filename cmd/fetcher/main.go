@@ -22,17 +22,18 @@ import (
 // Usage: fetcher <shared volume path>
 func main() {
 
-	mgr := &errgroup.Group{}
-	defer func() { _ = mgr.Wait() }()
-
 	logger := loggerfactory.GetLogger()
 
-	ctx := signals.SetupSignalHandler()
+	mgr, ctx := errgroup.WithContext(signals.SetupSignalHandler())
 	profile.ProfileIfEnabled(ctx, logger, mgr)
 
 	err := app.Run(ctx, crd.NewClientGenerator(), logger, mgr, strconv.Itoa(svcinfo.PortFetcher), fv1.PodInfoMount)
 	if err != nil {
 		logger.Error(err, "fetcher failed")
+		os.Exit(1)
+	}
+	if err := mgr.Wait(); err != nil {
+		logger.Error(err, "fetcher worker failed")
 		os.Exit(1)
 	}
 }

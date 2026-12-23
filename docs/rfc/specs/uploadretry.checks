@@ -1,0 +1,4 @@
+uploadretry-keepsource:Retryable
+uploadretry-hashstream:Consistent
+uploadretry-ownstaging:Isolated
+uploadretry-checkid:Identified
