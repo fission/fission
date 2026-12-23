@@ -5,7 +5,10 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -64,4 +67,59 @@ func TestBundleDispatchTableComplete(t *testing.T) {
 		seen[svc.name] = true
 	}
 	assert.Len(t, seen, 16)
+}
+
+func TestBundleLifecycle(t *testing.T) {
+	t.Parallel()
+	failed := errors.New("startup failed")
+	for _, tc := range []struct {
+		name                      string
+		job, block                bool
+		startErr, workerErr, want error
+	}{
+		{name: "partial startup", startErr: failed, want: failed},
+		{name: "job success", job: true},
+		{name: "job failure", job: true, startErr: failed, want: failed},
+		{name: "worker failure", workerErr: failed, want: failed},
+		{name: "worker interrupts blocking service", block: true, workerErr: failed, want: failed},
+		{name: "signal after startup"},
+		{name: "signal during blocking service", block: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				stopped := make(chan struct{})
+				svc := &bundleService{oneShot: tc.job, run: func(ctx context.Context, d bundleDeps) error {
+					d.mgr.Go(func() error {
+						defer close(stopped)
+						if tc.workerErr != nil {
+							return tc.workerErr
+						}
+						<-ctx.Done()
+						return nil
+					})
+					if tc.block {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					return tc.startErr
+				}}
+				result := make(chan error, 1)
+				go func() { result <- runService(ctx, svc, bundleDeps{}) }()
+				if !tc.job && tc.want == nil {
+					synctest.Wait()
+					assert.Empty(t, result, "healthy service must wait for shutdown")
+					stop()
+				}
+				assert.ErrorIs(t, <-result, tc.want)
+				select {
+				case <-stopped:
+				default:
+					t.Error("worker still running at exit")
+				}
+			})
+		})
+	}
 }
