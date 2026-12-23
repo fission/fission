@@ -1,0 +1,3 @@
+prunescope-wideread:CompleteRead
+prunescope-requiresuccess:FailClosed
+prunescope-checkowner:KnownOwner

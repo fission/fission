@@ -1,0 +1,4 @@
+s3scan-delimit:Directory
+s3scan-validatekey:ArchiveOnly
+s3scan-requirecomplete:Complete
+s3scan-cancelio:Stop

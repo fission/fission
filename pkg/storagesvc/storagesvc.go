@@ -86,9 +86,10 @@ func (ss *StorageService) listItems(w http.ResponseWriter, r *http.Request) {
 	// get all archives on storage
 	// out of them, there may be some just created but not referenced by packages yet.
 	// need to filter them out.
-	archivesInStorage, err := ss.storageClient.getItemIDsWithFilter(ss.storageClient.filterAllItems)
+	archivesInStorage, err := ss.storageClient.getItemIDsWithFilter(r.Context(), ss.storageClient.filterAllItems)
 	if err != nil {
 		logger.Error(err, "error getting items from storage")
+		http.Error(w, "error listing archives", http.StatusInternalServerError)
 		return
 	}
 	// A namespace-scoped caller sees only its own archives; an unrestricted
@@ -143,17 +144,17 @@ func (ss *StorageService) uploadHandler(w http.ResponseWriter, r *http.Request) 
 	// encoded file in the HTTP request. So we require an
 	// "X-File-Size" header in bytes.
 
-	fileSizeS, ok := r.Header["X-File-Size"]
-	if !ok {
-		logger.Error(nil, "upload is missing the 'X-File-Size' header",
+	fileSizeS := r.Header.Values("X-File-Size")
+	if len(fileSizeS) != 1 {
+		logger.Error(nil, "upload requires exactly one X-File-Size header",
 			"filename", handler.Filename)
-		http.Error(w, "missing X-File-Size header", http.StatusBadRequest)
+		http.Error(w, "expected one X-File-Size header", http.StatusBadRequest)
 		return
 	}
 
-	fileSize, err := strconv.Atoi(fileSizeS[0])
-	if err != nil {
-		logger.Error(err, "error parsing 'X-File-Size' header", "header", fileSizeS,
+	fileSize, err := strconv.ParseInt(fileSizeS[0], 10, 64)
+	if err != nil || fileSize != handler.Size {
+		logger.Error(err, "invalid or mismatched X-File-Size header", "header", fileSizeS,
 			"filename", handler.Filename)
 		http.Error(w, "missing or bad X-File-Size header", http.StatusBadRequest)
 		return
@@ -173,14 +174,14 @@ func (ss *StorageService) uploadHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	id, err := ss.storageClient.putFile(file, int64(fileSize), authNS)
+	id, err := ss.storageClient.putFile(file, fileSize, authNS)
 	if err != nil {
 		logger.Error(err, "error saving uploaded file", "filename", handler.Filename)
 		http.Error(w, "Error saving uploaded file", http.StatusInternalServerError)
 		return
 	}
 
-	totalMemoryUsage.Add(r.Context(), int64(fileSize))
+	totalMemoryUsage.Add(r.Context(), fileSize)
 
 	// respond with an ID that can be used to retrieve the file
 	ur := &UploadResponse{
@@ -247,7 +248,7 @@ func (ss *StorageService) deleteHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	err = ss.storageClient.removeFileByID(fileId)
+	err = ss.storageClient.removeFileByID(r.Context(), fileId)
 	if err != nil {
 		msg := fmt.Sprintf("Error deleting item: %v", err)
 		http.Error(w, msg, http.StatusInternalServerError)

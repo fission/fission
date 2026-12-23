@@ -1,0 +1,7 @@
+archiveput-stage:Atomic
+archiveput-hidestaging:Private
+archiveput-checksize:Complete
+archiveput-checkcancel:Complete
+archiveput-checkdigest:Complete
+archiveput-checkclose:Complete
+archiveput-cleanfailure:Clean

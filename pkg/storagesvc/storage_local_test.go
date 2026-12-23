@@ -7,6 +7,8 @@ package storagesvc
 import (
 	"bytes"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -64,7 +66,7 @@ func TestLocalObjectStoreRoundTrip(t *testing.T) {
 
 	t.Run("list contains the id", func(t *testing.T) {
 		t.Parallel()
-		infos, err := store.list("")
+		infos, err := store.list(t.Context(), "")
 		require.NoError(t, err)
 		ids := make([]string, 0, len(infos))
 		for _, info := range infos {
@@ -88,7 +90,7 @@ func TestLocalObjectStoreRemove(t *testing.T) {
 	id, err := store.put("archive-2", bytes.NewReader(payload), int64(len(payload)))
 	require.NoError(t, err)
 
-	require.NoError(t, store.remove(id))
+	require.NoError(t, store.remove(t.Context(), id))
 
 	_, err = store.open(id)
 	assert.ErrorIs(t, err, ErrNotFound)
@@ -130,11 +132,11 @@ func TestStorageClientLocalRoundTrip(t *testing.T) {
 
 	require.NoError(t, client.exists(id))
 
-	ids, err := client.getItemIDsWithFilter(client.filterAllItems)
+	ids, err := client.getItemIDsWithFilter(t.Context(), client.filterAllItems)
 	require.NoError(t, err)
 	assert.Contains(t, ids, id)
 
-	require.NoError(t, client.removeFileByID(id))
+	require.NoError(t, client.removeFileByID(t.Context(), id))
 
 	assert.ErrorIs(t, client.copyFileToStream(id, &buf), ErrNotFound)
 	_, err = client.getFileSize(id)
@@ -172,7 +174,7 @@ func TestLocalObjectStoreRejectsPathTraversal(t *testing.T) {
 			assert.ErrorIs(t, err, ErrNotFound)
 			_, err = store.size(id)
 			assert.ErrorIs(t, err, ErrNotFound)
-			assert.ErrorIs(t, store.remove(id), ErrNotFound)
+			assert.ErrorIs(t, store.remove(t.Context(), id), ErrNotFound)
 			ok, err := store.exists(id)
 			require.NoError(t, err)
 			assert.False(t, ok)
@@ -183,4 +185,151 @@ func TestLocalObjectStoreRejectsPathTraversal(t *testing.T) {
 	got, err := os.ReadFile(secret)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("top secret"), got)
+}
+
+func TestListMissingContainer(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	storage := localStorage{storageType: StorageTypeLocal, containerName: "objects", localPath: root}
+	client, err := MakeStorageClient(logr.Discard(), storage)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(root, storage.getContainerName())))
+	service := &StorageService{logger: logr.Discard(), storageClient: client}
+	w := httptest.NewRecorder()
+	service.getOrListHandler(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/archive", nil))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.NotEmpty(t, w.Body.String())
+	assert.NotContains(t, w.Body.String(), root)
+}
+
+func TestListConcurrentDelete(t *testing.T) {
+	t.Parallel()
+	store, err := newLocalObjectStore(t.TempDir(), "objects")
+	require.NoError(t, err)
+	stable, err := store.put("stable", bytes.NewReader(nil), 0)
+	require.NoError(t, err)
+	ctx := t.Context()
+	start := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		<-start
+		for range 200 {
+			id, err := store.put("changing", bytes.NewReader(nil), 0)
+			if err != nil {
+				done <- err
+				return
+			}
+			if err := store.remove(ctx, id); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	// Join before the test context is cancelled at cleanup.
+	defer func() { assert.NoError(t, <-done) }()
+	close(start)
+	for range 200 {
+		items, err := store.list(t.Context(), "")
+		require.NoError(t, err)
+		var ids []string
+		for _, item := range items {
+			ids = append(ids, item.id)
+		}
+		require.Contains(t, ids, stable)
+	}
+}
+
+func TestLocalUploadPublication(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		size int64
+		fail bool
+	}{
+		{"success", 6, false}, {"interrupted", 6, true}, {"short", 7, false}, {"long", 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, err := newLocalObjectStore(t.TempDir(), "objects")
+			require.NoError(t, err)
+			const name = "_tenant_/team/archive"
+			r, w := io.Pipe()
+			defer r.Close()
+			type result struct {
+				id  string
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				id, err := store.put(name, r, tc.size)
+				done <- result{id, err}
+			}()
+			_, err = w.Write([]byte("abc"))
+			require.NoError(t, err)
+			items, err := store.list(t.Context(), "")
+			require.NoError(t, err)
+			assert.Empty(t, items)
+			ok, err := store.exists(name)
+			require.NoError(t, err)
+			assert.False(t, ok)
+			if tc.fail {
+				require.NoError(t, w.CloseWithError(assert.AnError))
+			} else {
+				_, err = w.Write([]byte("def"))
+				require.NoError(t, err)
+				require.NoError(t, w.Close())
+			}
+			got := <-done
+			entries, err := os.ReadDir(filepath.Join(store.containerPath, "_tenant_", "team"))
+			require.NoError(t, err)
+			if tc.fail || tc.size != 6 {
+				require.Error(t, got.err)
+				assert.Empty(t, entries)
+				assert.Empty(t, got.id)
+				return
+			}
+			require.NoError(t, got.err)
+			require.Len(t, entries, 1)
+			assert.Equal(t, filepath.Join(store.containerPath, name), got.id)
+			b, err := os.ReadFile(got.id)
+			require.NoError(t, err)
+			assert.Equal(t, "abcdef", string(b))
+		})
+	}
+}
+
+func TestLocalFailedReplacement(t *testing.T) {
+	t.Parallel()
+	store, err := newLocalObjectStore(t.TempDir(), "objects")
+	require.NoError(t, err)
+	id, err := store.put("archive", bytes.NewBufferString("original"), 8)
+	require.NoError(t, err)
+	_, err = store.put("archive", bytes.NewBufferString("truncated"), 42)
+	require.Error(t, err)
+	data, err := os.ReadFile(id)
+	require.NoError(t, err)
+	assert.Equal(t, "original", string(data))
+	entries, err := os.ReadDir(store.containerPath)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1)
+}
+
+func TestLocalStagingIsPrivate(t *testing.T) {
+	t.Parallel()
+	store, err := newLocalObjectStore(t.TempDir(), "objects")
+	require.NoError(t, err)
+	id := filepath.Join(store.containerPath, uploadPrefix+"test")
+	require.NoError(t, os.WriteFile(id, nil, 0600))
+	items, err := store.list(t.Context(), "")
+	require.NoError(t, err)
+	assert.Empty(t, items)
+	_, err = store.open(id)
+	assert.ErrorIs(t, err, ErrNotFound)
+	_, err = store.size(id)
+	assert.ErrorIs(t, err, ErrNotFound)
+	assert.ErrorIs(t, store.remove(t.Context(), id), ErrNotFound)
+	ok, err := store.exists(id)
+	require.NoError(t, err)
+	assert.False(t, ok)
 }

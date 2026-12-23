@@ -1,0 +1,3 @@
+archivelist-skipmissingentry:KeepStable
+archivelist-preserverooterror:SurfaceFailure
+archivelist-reportfailure:ValidResponse
