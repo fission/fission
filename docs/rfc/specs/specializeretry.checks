@@ -1,0 +1,6 @@
+specializeretry-prepare:PreparationRetry
+specializeretry-reader:CompleteBody
+specializeretry-late:InBudget
+specializeretry-connected:SingleLoad
+specializeretry-ambiguous:SingleLoad
+specializeretry-redirect:SingleLoad
