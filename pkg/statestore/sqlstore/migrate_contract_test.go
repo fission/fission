@@ -119,11 +119,13 @@ func TestMigrationsAreAppendOnly(t *testing.T) {
 		"sqlite": {
 			1: "sha256:2e10ff688eb25ac73abba0094027304608f6524d6272f54d19d7d7f63b53e6a0",
 			2: "sha256:6afe6f1cc5f6aac71cc82657e8962d0a2e92a408abbb896e9e939f7a0f5fc43d",
+			3: "sha256:260713f4b2157cfe092dc2648bd506dd011923fba9996207059bab6220dd3b6d",
 		},
 		"postgres": {
 			1: "sha256:4c3072401bd6d5d60aa52941edae910fe82a7ebba8ca2ceee526a78e37cfa840",
 			// Identical to sqlite's: migration 2 uses no dialect-specific types.
 			2: "sha256:6afe6f1cc5f6aac71cc82657e8962d0a2e92a408abbb896e9e939f7a0f5fc43d",
+			3: "sha256:7c3f2e47bf23afa722b2d01dcbbbfae048167a694e298a85039a7ea6a3fc4b54",
 		},
 	}
 

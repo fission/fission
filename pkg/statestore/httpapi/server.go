@@ -25,6 +25,8 @@ func NewHandler(caps statestore.Capabilities) http.Handler {
 	mux.HandleFunc("POST "+PathKVGet, h.kvGet)
 	mux.HandleFunc("POST "+PathKVSet, h.kvSet)
 	mux.HandleFunc("POST "+PathKVDelete, h.kvDelete)
+	mux.HandleFunc("POST "+PathKVMarkForPurge, h.kvMarkForPurge)
+	mux.HandleFunc("POST "+PathKVDeleteMarked, h.kvDeleteMarked)
 	mux.HandleFunc("POST "+PathKVList, h.kvList)
 	mux.HandleFunc("POST "+PathEventAppend, h.eventAppend)
 	mux.HandleFunc("POST "+PathEventRead, h.eventRead)
@@ -414,4 +416,49 @@ func (h *handler) queueStats(w http.ResponseWriter, r *http.Request) {
 		Dead:                  st.Dead,
 		OldestVisibleAgeNanos: st.OldestVisibleAge.Nanoseconds(),
 	})
+}
+
+func (h *handler) purgeKV(w http.ResponseWriter) (statestore.PurgeKV, bool) {
+	kv, ok := h.kv(w)
+	if !ok {
+		return nil, false
+	}
+	p, ok := kv.(statestore.PurgeKV)
+	if !ok {
+		writeErr(w, statestore.ErrCapabilityUnavailable)
+	}
+	return p, ok
+}
+
+func (h *handler) kvMarkForPurge(w http.ResponseWriter, r *http.Request) {
+	req, ok := decode[KVMarkReq](w, r)
+	if !ok {
+		return
+	}
+	p, ok := h.purgeKV(w)
+	if !ok {
+		return
+	}
+	mark, err := p.MarkForPurge(r.Context(), req.Scope)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, KVMarkResp{Mark: &mark})
+}
+
+func (h *handler) kvDeleteMarked(w http.ResponseWriter, r *http.Request) {
+	req, ok := decode[KVDeleteMarkedReq](w, r)
+	if !ok {
+		return
+	}
+	p, ok := h.purgeKV(w)
+	if !ok {
+		return
+	}
+	if err := p.DeleteMarked(r.Context(), req.Scope, req.Mark); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }

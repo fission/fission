@@ -6,6 +6,7 @@ package sqlstore
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 
@@ -343,4 +344,52 @@ func (k *kvStore) List(ctx context.Context, sc statestore.Scope, prefix string, 
 		return statestore.KeyPage{Keys: keys[:page.Limit], Next: keys[page.Limit-1]}, nil
 	}
 	return statestore.KeyPage{Keys: keys}, nil
+}
+
+func (k *kvStore) MarkForPurge(ctx context.Context, sc statestore.Scope) (string, error) {
+	for {
+		now := nowNanos()
+		var existing sql.NullString
+		err := k.s.queryRow(ctx, `SELECT purge_mark FROM state_kv
+			WHERE namespace = ? AND owner = ? AND keyspace = ?
+			AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT 1`,
+			sc.Namespace, sc.Owner, sc.Keyspace, now).Scan(&existing)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if existing.Valid {
+			return existing.String, nil
+		}
+
+		// Another replica can mark the same keys between SELECT and UPDATE.
+		// Test the mark on the target row as well as in the page selection.
+		mark := rand.Text()
+		result, err := k.s.exec(ctx, `UPDATE state_kv SET purge_mark = ?
+			WHERE namespace = ? AND owner = ? AND keyspace = ? AND purge_mark IS NULL AND key IN (
+				SELECT key FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ?
+				AND purge_mark IS NULL AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT ?)`,
+			mark, sc.Namespace, sc.Owner, sc.Keyspace, sc.Namespace, sc.Owner, sc.Keyspace, now, statestore.PurgePageSize)
+		if err != nil {
+			return "", err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return "", err
+		}
+		if n > 0 {
+			return mark, nil
+		}
+		// Losing a race for one page does not prove the keyspace is empty.
+	}
+}
+
+func (k *kvStore) DeleteMarked(ctx context.Context, sc statestore.Scope, mark string) error {
+	if mark == "" {
+		return statestore.ErrVersionConflict
+	}
+	_, err := k.s.exec(ctx, `DELETE FROM state_kv WHERE namespace = ? AND owner = ? AND keyspace = ? AND purge_mark = ?`, sc.Namespace, sc.Owner, sc.Keyspace, mark)
+	return err
 }
