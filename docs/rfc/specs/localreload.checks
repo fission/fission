@@ -1,0 +1,6 @@
+localreload-reuse:Isolated
+localreload-lostCleanup:NoOrphans
+localreload-early:Recoverable
+localreload-keep:ExitOwnership
+localreload-cancel:NoAbandonedCreate
+localreload-bindings:BindingLifetime

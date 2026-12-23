@@ -130,16 +130,36 @@ func runBuilder(ctx context.Context, rt localRuntime, cfg runConfig, dstDeploy s
 		return fmt.Errorf("builder returned no artifact")
 	}
 
-	// The artifact name comes from the builder container's response; validate it
-	// stays under sharedDir (no traversal) before reading it.
-	artifactPath, err := utils.RootJoin(sharedDir, resp.ArtifactFilename)
-	if err != nil {
-		return fmt.Errorf("builder returned an unsafe artifact path %q: %w", resp.ArtifactFilename, err)
-	}
-	if err := copyTree(artifactPath, dstDeploy); err != nil {
+	if err := collectArtifact(sharedDir, resp.ArtifactFilename, dstDeploy); err != nil {
 		return fmt.Errorf("collecting build artifact: %w", err)
 	}
 	return nil
+}
+
+// Resolve the artifact itself through the shared root. A clean name can
+// still refer to a symlink, including in an intermediate directory.
+func collectArtifact(sharedDir, name, dst string) error {
+	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+		return fmt.Errorf("unsafe artifact path %q", name)
+	}
+	shared, err := os.OpenRoot(sharedDir)
+	if err != nil {
+		return err
+	}
+	defer shared.Close()
+	info, err := shared.Stat(name)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		root, err := shared.OpenRoot(name)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return copyDirectory(root, dst)
+	}
+	return copyRootFile(shared, name, dst)
 }
 
 // postBuild POSTs the build request to the builder and decodes its response.
@@ -192,6 +212,10 @@ func copyTree(src, dst string) error {
 		return err
 	}
 	defer root.Close()
+	return copyDirectory(root, dst)
+}
+
+func copyDirectory(root *os.Root, dst string) error {
 	return fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -200,17 +224,24 @@ func copyTree(src, dst string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		in, err := root.Open(p) // os.Root refuses a symlink that escapes src
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		return writeStream(in, target, fi.Mode())
+		return copyRootFile(root, p, target)
 	})
+}
+
+func copyRootFile(root *os.Root, name, dst string) error {
+	info, err := root.Stat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("expected a regular file at %q", name)
+	}
+	in, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	return writeStream(in, dst, info.Mode())
 }
 
 // copyFile copies a single file (the user's own --code; trusted) to dst.
