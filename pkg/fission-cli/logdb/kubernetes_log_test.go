@@ -156,3 +156,14 @@ func TestSelectFunctionPodsVersionFilter(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestLogsImplicitEnvironment(t *testing.T) {
+	t.Parallel()
+	fn := testFunction()
+	fn.Spec.Environment.Namespace = ""
+	client := cmd.Client{KubernetesClient: fake.NewClientset(functionPod("hello", "1"))}
+	pods, err := selectFunctionPods(t.Context(), client, LogFilter{FunctionObject: fn})
+	require.NoError(t, err)
+	require.Len(t, pods, 1)
+	assert.Equal(t, "hello", pods[0].Name)
+}
