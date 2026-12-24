@@ -84,7 +84,7 @@ type Proxy struct {
 func NewProxy(routerInternalURL string, hmacMaster []byte, logger logr.Logger, streamIdleDefault time.Duration) *Proxy {
 	// Pooled transport sized to defaultMaxConcurrent in-flight tool calls, all to
 	// the single router-internal host (see httpx.PooledTransport).
-	var rt http.RoundTripper = otelhttp.NewTransport(httpx.PooledTransport(defaultMaxConcurrent))
+	rt := otelhttp.NewTransport(httpx.PooledTransport(defaultMaxConcurrent))
 	if len(hmacMaster) > 0 {
 		rt = hmacauth.ServiceSigner(hmacMaster, hmacauth.ServiceRouterInternal, rt, time.Now)
 	}

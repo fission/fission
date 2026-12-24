@@ -71,7 +71,7 @@ type (
 // (FISSION_INTERNAL_AUTH_SECRET) backs every internal channel's
 // signing/verification.
 func MakeClient(logger logr.Logger, fetcherUrl string, masterSecret []byte) ClientInterface {
-	var rt http.RoundTripper = otelhttp.NewTransport(fetcherBaseTransport)
+	rt := otelhttp.NewTransport(fetcherBaseTransport)
 	if len(masterSecret) > 0 {
 		rt = hmacauth.ServiceSigner(masterSecret, hmacauth.ServiceFetcher, rt, time.Now)
 	}
@@ -85,7 +85,7 @@ func MakeClient(logger logr.Logger, fetcherUrl string, masterSecret []byte) Clie
 // used to specialize another tenant's pod. An empty master yields an unsigned
 // client (pass-through), matching MakeClient.
 func MakeClientNS(logger logr.Logger, fetcherUrl string, masterSecret []byte, namespace string) ClientInterface {
-	var rt http.RoundTripper = otelhttp.NewTransport(fetcherBaseTransport)
+	rt := otelhttp.NewTransport(fetcherBaseTransport)
 	if len(masterSecret) > 0 {
 		rt = hmacauth.ServiceSignerNS(masterSecret, hmacauth.ServiceFetcher, namespace, rt, time.Now)
 	}

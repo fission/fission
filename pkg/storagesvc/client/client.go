@@ -85,7 +85,7 @@ type (
 // HMACSecretFromCluster() so they read the same Secret the cluster
 // uses.
 func MakeClient(url string, masterSecret []byte) ClientInterface {
-	var rt http.RoundTripper = otelhttp.NewTransport(storagesvcBaseTransport)
+	rt := otelhttp.NewTransport(storagesvcBaseTransport)
 	if len(masterSecret) > 0 {
 		rt = hmacauth.ServiceSigner(masterSecret, hmacauth.ServiceStoragesvc, rt, time.Now)
 	}

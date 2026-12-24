@@ -6,6 +6,8 @@ package otel
 
 import (
 	"context"
+	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -20,8 +22,8 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
-	"google.golang.org/grpc/credentials"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+
 	apiv1 "k8s.io/api/core/v1"
 
 	"github.com/fission/fission/pkg/utils/metrics"
@@ -35,75 +37,93 @@ const (
 	OtelMetricsExporterEnvVar = "OTEL_METRICS_EXPORTER"
 )
 
+// OtelConfig contains validated gRPC URLs. An empty URL disables that exporter.
 type OtelConfig struct {
-	endpoint string
-	insecure bool
-	// logsEnabled opts control-plane logs into the OTLP push (RFC-0016 ph4);
-	// off by default so enabling traces alone does not change log behavior.
-	logsEnabled bool
-	// metricsOTLP opts metrics into the native OTLP push (RFC-0019 ph4),
-	// alongside (never instead of) the always-on Prometheus scrape; off by
-	// default so a current install keeps scrape-only behavior.
-	metricsOTLP bool
+	traces, logs, metrics string
 }
 
-// parseOtelConfig parses the OTEL_* environment variables that configure the
-// exporters. OTEL_METRICS_EXPORTER follows the OpenTelemetry convention
-// (comma-separated exporter names); the exact token "otlp" turns on metric push
-// (a token match, not a substring, so "otlphttp"/"notlp" do not enable it).
-func parseOtelConfig() OtelConfig {
-	config := OtelConfig{
-		endpoint: os.Getenv(OtelEndpointEnvVar)}
-	insecure, err := strconv.ParseBool(os.Getenv(OtelInsecureEnvVar))
-	if err != nil {
-		insecure = true
+func parseOtelConfig() (OtelConfig, error) {
+	var cfg OtelConfig
+	var err error
+	if cfg.traces, err = signalEndpoint("TRACES"); err != nil {
+		return cfg, err
 	}
-	config.insecure = insecure
-	config.logsEnabled, _ = strconv.ParseBool(os.Getenv(OtelLogsEnabledEnvVar))
-	for exporter := range strings.SplitSeq(os.Getenv(OtelMetricsExporterEnvVar), ",") {
-		if strings.TrimSpace(exporter) == "otlp" {
-			config.metricsOTLP = true
+	if enabled, _ := strconv.ParseBool(os.Getenv(OtelLogsEnabledEnvVar)); enabled {
+		if cfg.logs, err = signalEndpoint("LOGS"); err != nil {
+			return cfg, err
 		}
 	}
-	return config
+	for exporter := range strings.SplitSeq(os.Getenv(OtelMetricsExporterEnvVar), ",") {
+		if strings.TrimSpace(exporter) == "otlp" {
+			cfg.metrics, err = signalEndpoint("METRICS")
+			break
+		}
+	}
+	return cfg, err
 }
 
-func getTraceExporter(ctx context.Context, logger logr.Logger, otelConfig OtelConfig) (*otlptrace.Exporter, error) {
-	if otelConfig.endpoint == "" {
-		logger.Info("OTEL_EXPORTER_OTLP_ENDPOINT not set, skipping Opentelemtry tracing")
+// A signal overrides the shared endpoint. A URL explicitly selects transport.
+// Bare authorities retain Fission's plaintext default unless TLS is requested.
+func signalEndpoint(signal string) (string, error) {
+	prefix := "OTEL_EXPORTER_OTLP_" + signal
+	key := prefix + "_ENDPOINT"
+	raw := os.Getenv(key)
+	if raw == "" {
+		key = OtelEndpointEnvVar
+		raw = os.Getenv(key)
+	}
+	if raw == "" {
+		return "", nil
+	}
+	flag := prefix + "_INSECURE"
+	if os.Getenv(flag) == "" {
+		flag = OtelInsecureEnvVar
+	}
+	insecure := true
+	if v := os.Getenv(flag); v != "" {
+		var err error
+		insecure, err = strconv.ParseBool(v)
+		if err != nil {
+			return "", fmt.Errorf("%s must be a boolean", flag)
+		}
+	}
+	if !strings.Contains(raw, "://") {
+		scheme := "https"
+		if insecure {
+			scheme = "http"
+		}
+		raw = scheme + "://" + raw
+	}
+	// Do not include the supplied URL or parser error in diagnostics.
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") ||
+		(u.Path != "" && u.Path != "/") || strings.ContainsAny(raw, "?#") || strings.HasSuffix(u.Host, ":") {
+		return "", fmt.Errorf("invalid gRPC collector address in %s", key)
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return "", fmt.Errorf("invalid port in %s", key)
+		}
+	}
+	if u.Scheme == "http" && !insecure {
+		return "", fmt.Errorf("%s requests plaintext but %s requires TLS", key, flag)
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+func getTraceExporter(ctx context.Context, logger logr.Logger, cfg OtelConfig) (*otlptrace.Exporter, error) {
+	if cfg.traces == "" {
+		logger.Info("No OTLP trace endpoint configured, skipping tracing")
 		return nil, nil
 	}
-
-	grpcOpts := []otlptracegrpc.Option{
-		otlptracegrpc.WithEndpoint(otelConfig.endpoint),
-	}
-	if otelConfig.insecure {
-		grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
-	} else {
-		grpcOpts = append(grpcOpts, otlptracegrpc.WithTLSCredentials(credentials.NewClientTLSFromCert(nil, "")))
-	}
-
-	exporter, err := otlptracegrpc.New(ctx, grpcOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return exporter, nil
+	return otlptracegrpc.New(ctx, otlptracegrpc.WithEndpointURL(cfg.traces))
 }
 
-// getLogExporter builds the OTLP gRPC log exporter (RFC-0016 phase 4), mirroring
-// the trace exporter's endpoint/insecure handling. Returns nil when no endpoint
-// is configured, so log push stays inert by default.
 func getLogExporter(ctx context.Context, cfg OtelConfig) (*otlploggrpc.Exporter, error) {
-	if cfg.endpoint == "" || !cfg.logsEnabled {
+	if cfg.logs == "" {
 		return nil, nil
 	}
-	opts := []otlploggrpc.Option{otlploggrpc.WithEndpoint(cfg.endpoint)}
-	if cfg.insecure {
-		opts = append(opts, otlploggrpc.WithInsecure())
-	} else {
-		opts = append(opts, otlploggrpc.WithTLSCredentials(credentials.NewClientTLSFromCert(nil, "")))
-	}
-	return otlploggrpc.New(ctx, opts...)
+	return otlploggrpc.New(ctx, otlploggrpc.WithEndpointURL(cfg.logs))
 }
 
 // Initializes an OTLP exporter, and configures the corresponding trace and metric providers.
@@ -116,7 +136,10 @@ func InitProvider(ctx context.Context, logger logr.Logger, serviceName string) (
 	if err != nil {
 		return nil, err
 	}
-	cfg := parseOtelConfig()
+	cfg, err := parseOtelConfig()
+	if err != nil {
+		return nil, err
+	}
 	traceExporter, err := getTraceExporter(ctx, logger, cfg)
 	if err != nil {
 		return nil, err
@@ -143,8 +166,9 @@ func InitProvider(ctx context.Context, logger logr.Logger, serviceName string) (
 	tracerProvider := sdktrace.NewTracerProvider(tpOpts...)
 
 	if traceExporter != nil {
-		tracerProvider.RegisterSpanProcessor(sdktrace.NewBatchSpanProcessor(traceExporter))
-		tracerProvider.RegisterSpanProcessor(newErrorExportProcessor(traceExporter, logger))
+		exporter := querySafeExporter{traceExporter}
+		tracerProvider.RegisterSpanProcessor(sdktrace.NewBatchSpanProcessor(exporter))
+		tracerProvider.RegisterSpanProcessor(newErrorExportProcessor(exporter, logger))
 	}
 
 	otel.SetTracerProvider(tracerProvider)
@@ -172,7 +196,7 @@ func InitProvider(ctx context.Context, logger logr.Logger, serviceName string) (
 	// Enable exemplar storage only when a trace exporter is configured —
 	// exemplars are unreachable without exported traces, and the SDK otherwise
 	// allocates a per-series reservoir that costs router heap at cardinality.
-	meterProvider, err := metrics.NewMeterProvider(res, metrics.Registry, cfg.endpoint != "", metricReader)
+	meterProvider, err := metrics.NewMeterProvider(res, metrics.Registry, traceExporter != nil, metricReader)
 	if err != nil {
 		return nil, err
 	}
@@ -209,11 +233,6 @@ func InitProvider(ctx context.Context, logger logr.Logger, serviceName string) (
 		}
 		if err = meterProvider.Shutdown(ctx); err != nil {
 			logger.Error(err, "error shutting down meter provider")
-		}
-		if traceExporter != nil {
-			if err = traceExporter.Shutdown(ctx); err != nil {
-				logger.Error(err, "error shutting down trace exporter")
-			}
 		}
 		if loggerProvider != nil {
 			if err = loggerProvider.Shutdown(ctx); err != nil {

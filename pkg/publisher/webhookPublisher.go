@@ -120,7 +120,7 @@ func MakeWebhookPublisher(logger logr.Logger, baseURL string) *WebhookPublisher 
 // (storagesvc, fetcher, builder, executor). See
 // docs/internal-auth/00-design.md.
 func newWebhookHTTPClient() *http.Client {
-	var rt http.RoundTripper = otelhttp.NewTransport(webhookBaseTransport)
+	rt := otelhttp.NewTransport(webhookBaseTransport)
 	if master := os.Getenv("FISSION_INTERNAL_AUTH_SECRET"); master != "" {
 		rt = hmacauth.ServiceSigner([]byte(master), hmacauth.ServiceRouterInternal, rt, time.Now)
 	}

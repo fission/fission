@@ -48,7 +48,7 @@ func buildLogger() logr.Logger {
 		// env-var names match pkg/utils/otel's constants (hardcoded to avoid an
 		// import cycle: that package's tests import this one).
 		logsEnabled, _ := strconv.ParseBool(os.Getenv("OTEL_LOGS_ENABLED"))
-		if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" && logsEnabled {
+		if logsEnabled && (os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") != "") {
 			o.ZapOpts = append(o.ZapOpts, zap.WrapCore(func(c zapcore.Core) zapcore.Core {
 				bridge := otelzap.NewCore("fission", otelzap.WithLoggerProvider(otel.GetLoggerProvider()))
 				leveled, err := zapcore.NewIncreaseLevelCore(bridge, zapLevel)
