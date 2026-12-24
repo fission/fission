@@ -384,3 +384,61 @@ func TestVersionGone(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, gone)
 }
+
+func TestAsyncEnqueuePolicyDuringRouteUpdate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                              string
+		pinned, replaced, missing, behind bool
+		status                            int
+	}{
+		{name: "updated policy", status: 202},
+		{name: "pinned snapshot", pinned: true, status: 202},
+		{name: "replacement", replaced: true, status: 503},
+		{name: "deleted", missing: true, status: 503},
+		{name: "older cache", behind: true, status: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			q := routerMemQueue(t)
+			fn := &fv1.Function{Name: "src", Namespace: "ns", UID: "original", Generation: 2}
+			current := fn.DeepCopy()
+			current.Generation++
+			current.Spec.Invocation = &fv1.InvocationConfig{OnSuccess: &fv1.DestinationRef{Function: &fv1.FunctionReference{Type: fv1.FunctionReferenceTypeFunctionName, Name: "dst"}}}
+			if tc.replaced {
+				current.UID = "replacement"
+			}
+			if tc.behind {
+				current.Generation = 1
+			}
+			if tc.pinned {
+				fn.Labels = map[string]string{fv1.FUNCTION_VERSION: "src-v1"}
+			}
+			b := fake.NewClientBuilder().WithScheme(scheme.Scheme)
+			if !tc.missing {
+				b.WithObjects(current)
+			}
+			inv := &asyncInvoker{queue: q, logger: logr.Discard(), reader: b.Build()}
+			w := httptest.NewRecorder()
+			inv.handle(w, httptest.NewRequestWithContext(t.Context(), "POST", "/", nil), fn)
+			require.Equal(t, tc.status, w.Code)
+			items, err := q.Lease(t.Context(), asyncinvoke.DefaultQueue, 1, time.Minute)
+			require.NoError(t, err)
+			if tc.status != 202 {
+				require.Empty(t, items)
+				return
+			}
+			require.Len(t, items, 1)
+			env, err := asyncinvoke.Decode(items[0].Body)
+			require.NoError(t, err)
+			if tc.pinned {
+				assert.Equal(t, "src-v1", env.FunctionVersion)
+				assert.Nil(t, env.OnSuccess)
+				return
+			}
+			require.NotNil(t, env.OnSuccess)
+			assert.Equal(t, "dst", env.OnSuccess.FunctionName)
+			assert.Nil(t, fn.Spec.Invocation)
+		})
+	}
+}

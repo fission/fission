@@ -103,12 +103,38 @@ func referencedAliases(trigger *fv1.HTTPTrigger) []types.NamespacedName {
 func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *fv1.HTTPTrigger) (routetable.ApplyResult, error) {
 	key := types.NamespacedName{Namespace: trigger.Namespace, Name: trigger.Name}
 
+	// A resync LIST or a delayed cascade can still contain the old UID.
+	// Confirm a replacement with the cache, then compare the observed
+	// owner again under the table lock after resolution.
+	observed := ts.routeTable.TriggerOwner(key)
+	if observed != "" && observed != trigger.UID {
+		current := &fv1.HTTPTrigger{}
+		if err := ts.client.Get(ctx, key, current); err != nil {
+			if apierrors.IsNotFound(err) {
+				return routetable.NoChange, nil
+			}
+			return routetable.NoChange, err
+		}
+		if current.UID != trigger.UID {
+			return routetable.NoChange, nil
+		}
+	}
+	changedOwner := func() error {
+		if !ts.routeTable.AdmitsNamespace(key.Namespace) {
+			return nil
+		}
+		return fmt.Errorf("trigger %s changed owner during resolution", key)
+	}
+
 	// Invalid CORS/ingress config: the route must not serve (the one-shot
 	// buildMuxes skips it too), and the user sees why on the trigger's conditions.
 	// Delete-by-name so a previously-unresolved trigger's index entry is
 	// cleared too.
 	if reason, cfgErr := triggerConfigError(trigger); cfgErr != nil {
-		res := ts.routeTable.DeleteTriggerByName(key)
+		res, ok := ts.routeTable.RejectTrigger(key, observed, nil, nil)
+		if !ok {
+			return res, changedOwner()
+		}
 		routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "rejected")))
 		if res == routetable.ShapeChanged {
 			ts.signalMaterialize()
@@ -127,8 +153,10 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 			// would 404 anyway) and say so on the trigger. The unresolved
 			// index keeps the trigger→function edge alive, so the function's
 			// create event re-admits the route immediately via the cascade.
-			res := ts.routeTable.DeleteTriggerByName(key)
-			ts.routeTable.MarkUnresolved(key, referencedFunctions(trigger), referencedAliases(trigger))
+			res, ok := ts.routeTable.RejectTrigger(key, observed, referencedFunctions(trigger), referencedAliases(trigger))
+			if !ok {
+				return res, changedOwner()
+			}
 			routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "rejected")))
 			if res == routetable.ShapeChanged {
 				ts.signalMaterialize()
@@ -145,7 +173,10 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 	}
 	if rr.resolveResultType != resolveResultSingleFunction && rr.resolveResultType != resolveResultMultipleFunctions {
 		ts.logger.Error(nil, "resolve result type not implemented", "type", rr.resolveResultType)
-		res := ts.routeTable.DeleteTriggerByName(key)
+		res, ok := ts.routeTable.RejectTrigger(key, observed, nil, nil)
+		if !ok {
+			return res, changedOwner()
+		}
 		routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "rejected")))
 		if res == routetable.ShapeChanged {
 			ts.signalMaterialize()
@@ -192,9 +223,12 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 		Methods:    shape.methods,
 		Created:    trigger.CreationTimestamp,
 	}
-	res := ts.routeTable.ApplyTrigger(spec, func() http.Handler {
+	res, ok := ts.routeTable.ApplyTriggerIfOwner(spec, observed, func() http.Handler {
 		return ts.buildTriggerHandler(trigger, rr, fnTimeout)
 	})
+	if !ok {
+		return res, changedOwner()
+	}
 	routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", res.String())))
 
 	switch res {
@@ -556,6 +590,16 @@ func (ts *HTTPTriggerSet) deleteVersionIncremental(ctx context.Context, namespac
 	return err
 }
 
+// pruneInactiveRoutes is a resolver-sync hook. Cached objects can outlive
+// membership, so their delete events cannot drive this cleanup.
+func (ts *HTTPTriggerSet) pruneInactiveRoutes() bool {
+	if ts.routeTable.PruneInactive() == routetable.ShapeChanged {
+		ts.updateRoutesGauge()
+		ts.signalMaterialize()
+	}
+	return false
+}
+
 // signalMaterialize requests a debounced mux rebuild on the
 // updateRouterRequestChannel, consumed by materializeLoop.
 func (ts *HTTPTriggerSet) signalMaterialize() {
@@ -835,6 +879,9 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	liveFns := make(map[types.NamespacedName]struct{}, len(functionList.Items))
 	for i := range functionList.Items {
 		fn := &functionList.Items[i]
+		if !ts.routeTable.AdmitsNamespace(fn.Namespace) {
+			continue
+		}
 		key := types.NamespacedName{Namespace: fn.Namespace, Name: fn.Name}
 		liveFns[key] = struct{}{}
 		fnTimeout := singleFnTimeout(fn)
@@ -858,6 +905,9 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	liveAliasKeys := make(map[routetable.InternalKey]struct{}, len(aliasList.Items))
 	for i := range aliasList.Items {
 		alias := &aliasList.Items[i]
+		if !ts.routeTable.AdmitsNamespace(alias.Namespace) {
+			continue
+		}
 		liveAliasKeys[internalKeyForAlias(alias)] = struct{}{}
 		res, err := ts.applyAliasInternalRoute(ctx, alias)
 		if err != nil {
@@ -871,6 +921,9 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	liveVersionKeys := make(map[routetable.InternalKey]struct{}, len(versionList.Items))
 	for i := range versionList.Items {
 		v := &versionList.Items[i]
+		if !ts.routeTable.AdmitsNamespace(v.Namespace) {
+			continue
+		}
 		liveVersionKeys[internalKeyForVersion(v)] = struct{}{}
 		res, err := ts.applyVersionIncremental(ctx, v)
 		if err != nil && !errors.Is(err, errFunctionNotFound) {
@@ -944,6 +997,9 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	liveTriggers := make(map[types.UID]struct{}, len(triggerList.Items))
 	for i := range triggerList.Items {
 		trigger := &triggerList.Items[i]
+		if !ts.routeTable.AdmitsNamespace(trigger.Namespace) {
+			continue
+		}
 		liveTriggers[trigger.UID] = struct{}{}
 		res, err := ts.applyTriggerIncremental(ctx, trigger)
 		if err != nil {

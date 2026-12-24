@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -134,6 +135,7 @@ func TestRoundTripProxiesToResolvedAddress(t *testing.T) {
 func TestRoundTripRetriesDialErrorThenSucceeds(t *testing.T) {
 	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/item%2F42?x=a%2Fb", r.RequestURI)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
@@ -145,7 +147,7 @@ func TestRoundTripRetriesDialErrorThenSucceeds(t *testing.T) {
 
 	resolver := &scriptedResolver{answers: []*url.URL{dead, live}, fromCache: true}
 	rrt := newTestRRT(resolver, &nopTapper{}, 5, 1)
-	req := httptest.NewRequest("GET", "http://router.example/fission-function/fn", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://router.example/fission-function/fn/item%2F42?x=a%2Fb", nil)
 
 	resp, err := rrt.RoundTrip(req)
 	require.NoError(t, err)
@@ -252,7 +254,7 @@ func TestStreamingRetryReleasesAbandonedSlots(t *testing.T) {
 
 	resolver := &releaseTrackingResolver{answers: []*url.URL{dead, live}}
 	rrt := newTestRRT(resolver, &nopTapper{}, 5, 1)
-	rrt.policy = proxyPolicy{streaming: true} // streaming: no per-resolve untap defers
+	rrt.policy = proxyPolicy{streaming: true} // streaming holds the final slot until drain
 
 	req := httptest.NewRequest("GET", "http://router.example/fission-function/fn", nil)
 	resp, err := rrt.RoundTrip(req)
@@ -320,6 +322,8 @@ func TestSettleDispatchMatrix(t *testing.T) {
 		wantUntaps   int64
 		wantRelease  bool
 	}{
+		{"default executor-resolved unTaps", "", false, 1, false},
+		{"default router-admitted releases", "", true, 0, true},
 		{"poolmgr executor-resolved unTaps", fv1.ExecutorTypePoolmgr, false, 1, false},
 		{"poolmgr router-admitted releases", fv1.ExecutorTypePoolmgr, true, 0, true},
 		{"newdeploy VIP is a no-op", fv1.ExecutorTypeNewdeploy, false, 0, false},
@@ -337,19 +341,24 @@ func TestSettleDispatchMatrix(t *testing.T) {
 			if tc.withRelease {
 				release = func() { released.Add(1) }
 			}
-			rrt.settle(release, tap)
-
-			if tc.wantUntaps > 0 {
-				assert.Eventually(t, func() bool { return tapper.untaps.Load() == tc.wantUntaps },
-					time.Second, 10*time.Millisecond)
-				assert.Equal(t, tap.Host, tapper.lastUntap.Load().Host,
-					"UnTap must target the tap URL (Service for LB entries), not the dial URL")
+			// The UnTap goroutine records the count and URL separately.
+			// Wait for both writes before checking either value.
+			synctest.Test(t, func(t *testing.T) {
+				rrt.release, rrt.tapURL = release, tap
+				rrt.settle()
+				synctest.Wait()
+				assert.Equal(t, tc.wantUntaps, tapper.untaps.Load())
+				if tc.wantUntaps > 0 {
+					got := tapper.lastUntap.Load()
+					require.NotNil(t, got)
+					assert.Equal(t, tap.Host, got.Host, "UnTap must target the tap URL")
+				}
+			})
+			if tc.wantRelease {
+				assert.EqualValues(t, 1, released.Load())
 			} else {
-				assert.Never(t, func() bool { return tapper.untaps.Load() > 0 },
-					200*time.Millisecond, 20*time.Millisecond,
-					"no UnTap RPC may fire for this cell")
+				assert.Zero(t, released.Load())
 			}
-			assert.Equal(t, tc.wantRelease, released.Load() == 1)
 		})
 	}
 }
@@ -435,8 +444,15 @@ func TestTransportRecoversFromStaleConnection(t *testing.T) {
 // indicts the connection, not the pod), and must still settle its slot.
 func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 	t.Parallel()
-	srv, _ := connCountingServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var posts atomic.Int64
+	srv, connections := connCountingServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPost {
+			// Abort after the body arrives so the client cannot know whether
+			// the function ran. Closing before the POST races idle eviction.
+			posts.Add(1)
+			panic(http.ErrAbortHandler)
+		}
 		_, _ = w.Write([]byte("ok"))
 	}))
 	u, err := url.Parse(srv.URL)
@@ -454,8 +470,6 @@ func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 	require.NoError(t, err)
 	drain(t, resp)
 
-	// Kill the pooled conn server-side, then POST a non-replayable body.
-	srv.CloseClientConnections()
 	resolver := &releaseTrackingResolver{answers: []*url.URL{u}}
 	rrt := &RetryingRoundTripper{
 		logger: loggerfactory.GetLogger(), resolver: resolver,
@@ -464,12 +478,12 @@ func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 	req := httptest.NewRequest("POST", "http://router.example/fn", strings.NewReader("payload"))
 	req.ContentLength = -1 // unknown length: GetBody unset -> NOT replayable
 	resp2, err := rrt.RoundTrip(req)
-	if err == nil {
-		// The race is real: if the transport happened to dial fresh (pool
-		// already evicted), the POST succeeds — also acceptable behavior.
+	if resp2 != nil {
 		drain(t, resp2)
-		t.Skip("pool was already evicted; non-replayable path not exercised this run")
 	}
+	require.Error(t, err)
+	assert.EqualValues(t, 1, connections.Load(), "POST must reuse the warm connection")
+	assert.EqualValues(t, 1, posts.Load(), "POST must never be replayed")
 	assert.True(t, isStaleConnErr(err) || errors.Is(err, io.ErrUnexpectedEOF),
 		"the surfaced error must be the stale-conn class, got: %v", err)
 	assert.Zero(t, resolver.invalidated.Load(),
@@ -477,6 +491,7 @@ func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 	// The settle defer still fired for the admitted slot.
 	resolver.mu.Lock()
 	defer resolver.mu.Unlock()
+	require.Len(t, resolver.released, 1)
 	for i, c := range resolver.released {
 		assert.EqualValuesf(t, 1, c.Load(), "slot %d must be settled on the relay return", i)
 	}

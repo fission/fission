@@ -240,11 +240,11 @@ type compiledRoute struct {
 
 // matchPath reports whether path matches the route and returns any extracted
 // path variables (nil for static routes).
-func (cr *compiledRoute) matchPath(path string) (bool, map[string]string) {
+func (cr *compiledRoute) matchPath(path string) (bool, pathMatch) {
 	if cr.re != nil {
 		sub := cr.re.FindStringSubmatch(path)
 		if sub == nil {
-			return false, nil
+			return false, pathMatch{}
 		}
 		var vars map[string]string
 		for i, name := range cr.re.SubexpNames() {
@@ -255,12 +255,12 @@ func (cr *compiledRoute) matchPath(path string) (bool, map[string]string) {
 				vars[name] = sub[i]
 			}
 		}
-		return true, vars
+		return true, pathMatch{vars: vars, path: sub[0]}
 	}
 	if cr.route.kind == Prefix {
-		return strings.HasPrefix(path, cr.route.pattern), nil
+		return strings.HasPrefix(path, cr.route.pattern), pathMatch{}
 	}
-	return path == cr.route.pattern, nil
+	return path == cr.route.pattern, pathMatch{}
 }
 
 // dispatcher is the built matcher: it scans routes in registration order and
@@ -352,7 +352,7 @@ func buildExactIndex(routes []*compiledRoute) map[string][]*compiledRoute {
 // match returns the first full match (route + extracted vars). methodNotAllowed
 // is true when a path matched but no route's method did — the caller turns that
 // into a 405 rather than a 404.
-func (d *dispatcher) match(r *http.Request) (matched *compiledRoute, vars map[string]string, methodNotAllowed bool) {
+func (d *dispatcher) match(r *http.Request) (matched *compiledRoute, match pathMatch, methodNotAllowed bool) {
 	path := r.URL.Path
 	if d.encodedPath {
 		path = r.URL.EscapedPath()
@@ -369,9 +369,9 @@ func (d *dispatcher) match(r *http.Request) (matched *compiledRoute, vars map[st
 				methodNotAllowed = true
 				continue
 			}
-			return cr, nil, false // literal exact → no vars
+			return cr, pathMatch{}, false // literal exact → no vars
 		}
-		return nil, nil, methodNotAllowed
+		return nil, pathMatch{}, methodNotAllowed
 	}
 	// Slow path: templates, prefixes, and shadowed exacts, in registration
 	// order, first full match wins.
@@ -392,13 +392,13 @@ func (d *dispatcher) match(r *http.Request) (matched *compiledRoute, vars map[st
 		}
 		return cr, v, false
 	}
-	return nil, nil, methodNotAllowed
+	return nil, pathMatch{}, methodNotAllowed
 }
 
 func (d *dispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	cr, vars, methodNotAllowed := d.match(r)
+	cr, match, methodNotAllowed := d.match(r)
 	if cr != nil {
-		cr.handler.ServeHTTP(w, withVars(r, vars))
+		cr.handler.ServeHTTP(w, withMatch(r, match, cr.route.pattern, d.encodedPath))
 		return
 	}
 	if methodNotAllowed {

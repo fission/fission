@@ -27,12 +27,14 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	ferror "github.com/fission/fission/pkg/error"
 	"github.com/fission/fission/pkg/error/network"
+	eclient "github.com/fission/fission/pkg/executor/client"
 	"github.com/fission/fission/pkg/utils/httpmux"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
 
 type (
 	tsRoundTripperParams struct {
+		releases         *eclient.ReleaseGroup
 		timeout          time.Duration
 		timeoutExponent  int
 		disableKeepAlive bool
@@ -87,6 +89,9 @@ type (
 		isDebugEnv  bool
 		funcTimeout time.Duration
 		policy      proxyPolicy // resolved once in handler; drives streaming behavior
+		// handlerSettles transfers the final slot to the proxy handler, which
+		// knows when the response body or upgraded connection has closed.
+		handlerSettles bool
 		// stickyKey is the RFC-0023 sticky routing key, precomputed ONCE by
 		// functionHandler.handler() (RFC-0025 Task 5) from the route's
 		// stickySource -- before any per-request weighted pick -- and passed
@@ -106,6 +111,8 @@ type (
 
 		closeContextFunc *context.CancelFunc
 		serviceURL       *url.URL
+		executorFunction *fv1.Function
+		admissionID      string
 		// tapURL is the liveness-tap target for serviceURL (differs from it
 		// only for endpoint-LB entries; see ResolvedEntry.TapURL).
 		tapURL       *url.URL
@@ -134,6 +141,13 @@ func (w *fakeCloseReadCloser) RealClose() error {
 	return w.ReadCloser.Close()
 }
 
+func (roundTripper *RetryingRoundTripper) accountingFunction() *fv1.Function {
+	if roundTripper.executorFunction != nil {
+		return roundTripper.executorFunction
+	}
+	return roundTripper.fn
+}
+
 // settle returns the request slot held by one resolution once its request
 // completes: router-admitted entries (poolmgr index admission or newdeploy/
 // container endpoint-LB) return their local slot via release; executor-
@@ -141,13 +155,24 @@ func (w *fakeCloseReadCloser) RealClose() error {
 // the accounting); deploy-backed VIP entries hold no slot. This is the single
 // dispatch point for the two accounting modes — they must never mix (see
 // ResolvedEntry.Release).
-func (roundTripper *RetryingRoundTripper) settle(release func(), tapURL *url.URL) {
-	if release != nil {
-		release()
+func (roundTripper *RetryingRoundTripper) settle() {
+	if roundTripper.release != nil {
+		roundTripper.release()
 		return
 	}
-	if roundTripper.fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypePoolmgr {
-		go roundTripper.tapper.UnTap(context.Background(), roundTripper.fn, tapURL) //nolint:errcheck
+	if fn := roundTripper.accountingFunction(); roundTripper.tapURL != nil && fn.GetExecutorType() == fv1.ExecutorTypePoolmgr {
+		id := roundTripper.admissionID
+		ctx := context.Background()
+		if id != "" {
+			ctx = eclient.WithAdmission(ctx, &id)
+		}
+		// Capture this attempt before the retry loop moves to another pod.
+		tapper, target := roundTripper.tapper, roundTripper.tapURL
+		var releases *eclient.ReleaseGroup
+		if roundTripper.params != nil {
+			releases = roundTripper.params.releases
+		}
+		releases.Go(func() { _ = tapper.UnTap(ctx, fn, target) })
 	}
 }
 
@@ -172,6 +197,7 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 	// across the retry loop, so every re-resolve ranks the same owner AND
 	// agrees with whatever weighted pick already consumed it.
 	stickyKey := roundTripper.stickyKey
+	originalPath, originalRawPath := req.URL.Path, req.URL.RawPath
 
 	// set the timeout for transport context
 	addForwardedHostHeader(req)
@@ -216,7 +242,20 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 
 	logger := otelUtils.LoggerWithTraceID(ctx, roundTripper.logger).WithValues("function", fnMeta.Name, "namespace", fnMeta.Namespace)
 
+	// Standalone classic callers retain their RoundTrip lifetime. The proxy
+	// owns its final resolution even when streaming is disabled.
+	if !roundTripper.handlerSettles && !roundTripper.policy.streaming {
+		defer func() {
+			if roundTripper.serviceURL != nil {
+				roundTripper.settle()
+			}
+		}()
+	}
+
 	for i := 0; i < roundTripper.params.maxRetries; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// set service url of target service of request only when
 		// trying to get new service url from cache/executor.
 		if retryCounter == 0 {
@@ -225,18 +264,10 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 					"function-name":      fnMeta.Name,
 					"function-namespace": fnMeta.Namespace})...)
 			}
-			// get function service url from cache or executor
 			var entry ResolvedEntry
 			entry, err = roundTripper.resolver.Resolve(ctx, roundTripper.fn, stickyKey)
-			// Return any previously-admitted slot this re-resolve abandons. The
-			// per-resolve defers below cover the classic path at exit, but a
-			// streaming request defers its release to the handler, which only
-			// sees the LAST resolution — without this, every abandoned slot
-			// would pin its pod's in-flight counter forever (sync.Once makes
-			// the duplicate call from the classic defers a no-op).
-			if roundTripper.release != nil {
-				roundTripper.release()
-			}
+			roundTripper.executorFunction = entry.executorFunction
+			roundTripper.admissionID = entry.admissionID
 			roundTripper.serviceURL, roundTripper.urlFromCache, roundTripper.release = entry.SvcURL, entry.FromCache, entry.Release
 			roundTripper.tapURL = entry.tapTarget()
 			if err != nil {
@@ -268,15 +299,14 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 					ferror.MakeError(http.StatusInternalServerError, err.Error()))
 			}
 			if roundTripper.serviceURL == nil {
-				// No current resolver returns Release with a nil SvcURL, but if
-				// one ever did, skipping the defer registration below on the
-				// FINAL iteration would leak the slot — return it here (the
-				// sync.Once makes a later duplicate release a no-op).
+				// No dial will follow, so return any local admission now.
 				if roundTripper.release != nil {
 					roundTripper.release()
 				}
 				logger.Info("serviceURL is empty for function, retrying", "executingTimeout", executingTimeout)
-				time.Sleep(jitter(executingTimeout))
+				if err := waitForRetry(ctx, executingTimeout); err != nil {
+					return nil, err
+				}
 				executingTimeout = executingTimeout * time.Duration(roundTripper.params.timeoutExponent)
 				continue
 			}
@@ -286,17 +316,6 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 					"function-namespace": fnMeta.Namespace,
 					"service-entry":      roundTripper.serviceURL.String()})...)
 			}
-			// Streaming functions settle in the handler (after ServeHTTP fully
-			// drains the stream), not here at RoundTrip return (which fires at
-			// headers, while the body is still streaming). One defer per
-			// resolution: an executor-resolved retry chain unTaps each pod the
-			// executor allotted; router-admitted releases are sync.Once-idempotent.
-			if !roundTripper.policy.streaming {
-				defer func(release func(), tapURL *url.URL) {
-					roundTripper.settle(release, tapURL)
-				}(roundTripper.release, roundTripper.tapURL)
-			}
-
 			// rewrite the request to reflect the service url (which comes from
 			// the executor response) and the trigger's prefix specification.
 			// bases is normally already hoisted (functionHandler.handler());
@@ -306,6 +325,9 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 			if bases == nil {
 				bases = functionURLBases(fnMeta)
 			}
+			// A previous dial may already have stripped the trigger or
+			// function prefix. Always rewrite the original route exactly once.
+			req.URL.Path, req.URL.RawPath = originalPath, originalRawPath
 			rewriteFunctionURL(logger, req, roundTripper.trigger, bases, roundTripper.serviceURL)
 		}
 
@@ -450,14 +472,37 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 			retryCounter = 0
 		}
 
+		// A new resolution abandons the previous admission. Return it
+		// before backoff so it cannot block the next request at the cap.
+		// A redial of the same entry still owns its original slot.
+		if retryCounter == 0 {
+			roundTripper.settle()
+			roundTripper.serviceURL = nil
+			roundTripper.tapURL = nil
+			roundTripper.urlFromCache = false
+			roundTripper.release = nil
+			roundTripper.executorFunction = nil
+			roundTripper.admissionID = ""
+		}
 		logger.V(1).Info("Backing off before retrying", "backoff_time", executingTimeout, "error", err.Error())
-		time.Sleep(jitter(executingTimeout))
+		if err := waitForRetry(ctx, executingTimeout); err != nil {
+			return nil, err
+		}
 		executingTimeout = executingTimeout * time.Duration(roundTripper.params.timeoutExponent)
 	}
 
 	e := errors.New("unable to get service url for connection")
 	logger.Error(e, "exceeded max retries for function")
 	return nil, ferror.NewInvocationError(ferror.ComponentExecutor, ferror.ReasonExecutorUnavailable, e)
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(jitter(delay)):
+		return nil
+	}
 }
 
 // jitter adds up to 20% positive random jitter to a backoff duration so that

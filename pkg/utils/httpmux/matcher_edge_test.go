@@ -123,3 +123,13 @@ func TestTemplateWithEncodedPath(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Equal(t, "a%20b", gotVars["name"], "matches EscapedPath; var keeps the raw encoding")
 }
+
+func TestEmptyTemplateMatchRetainsCapture(t *testing.T) {
+	t.Parallel()
+	m := New()
+	m.HandlePrefix("{id:[0-9]*}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, map[string]string{"id": ""}, Vars(r))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	assert.Equal(t, http.StatusNoContent, do(t, m.Handler(), http.MethodGet, "/items").Code)
+}

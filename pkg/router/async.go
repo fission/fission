@@ -31,6 +31,7 @@ import (
 // asyncinvoke package stays a pure library. A nil asyncInvoker (or nil queue)
 // means the feature is off, and an async-mode request then gets 501.
 type asyncInvoker struct {
+	reader client.Reader
 	queue  statestore.Queue
 	logger logr.Logger
 	// eventLog and publishTopic power the RFC-0027 topic admin surface
@@ -50,6 +51,18 @@ func (a *asyncInvoker) handle(w http.ResponseWriter, r *http.Request, fn *fv1.Fu
 	if !a.enabled() {
 		http.Error(w, "async invocation is not enabled on this cluster", http.StatusNotImplemented)
 		return
+	}
+	// A handler can outlive a function update. The queue persists the
+	// destination and retry policy, so a later route resync cannot fix a
+	// stale enqueue. A pinned version already carries its immutable policy.
+	if a.reader != nil && fn.Labels[fv1.FUNCTION_VERSION] == "" {
+		current := &fv1.Function{}
+		err := a.reader.Get(r.Context(), client.ObjectKeyFromObject(fn), current)
+		if err != nil || current.UID != fn.UID || current.Generation < fn.Generation {
+			http.Error(w, "async function policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		fn = current
 	}
 	cfg := funcConfigFromSpec(fn)
 	p := asyncinvoke.Params{
