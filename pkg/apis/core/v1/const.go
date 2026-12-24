@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	MinimumKubernetesVersion = [3]int{1, 32, 0}
+	MinimumKubernetesVersion = [3]int{1, 34, 0}
 )
 
 const (

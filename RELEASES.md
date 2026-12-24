@@ -3,6 +3,14 @@
 This document states how Fission is released, which release lines receive fixes, what gates a release, and how features are deprecated.
 It is the policy users can plan upgrades around; the engineering contract behind it (zero-downtime upgrade guarantees, version-skew and rollback rules) is specified in RFC-0028 and lands incrementally behind the upgrade CI gate.
 
+## Kubernetes compatibility
+
+The next minor release requires Kubernetes 1.34.0 or later.
+Upgrade older clusters before installing the new chart.
+This change does not affect existing Fission patch branches.
+Kubernetes 1.34 has reached [upstream end of life](https://kubernetes.io/releases/1.34/).
+Use an upstream-maintained version for production.
+
 ## Cadence
 
 - A **minor release** (`1.N.0`) ships every quarter.

@@ -12,7 +12,7 @@ Pick the one matching the layer you're touching.
 ## Integration tests (`test/integration/`)
 
 The Go integration suite replaced the previous bash test runner.
-Every PR runs it on Kind across three Kubernetes versions (1.28, 1.32, 1.34) via `.github/workflows/push_pr.yaml`.
+Every PR runs it on Kind across three Kubernetes versions (1.34, 1.36, 1.37) via `.github/workflows/push_pr.yaml`.
 
 ### Running locally
 

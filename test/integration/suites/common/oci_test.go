@@ -108,7 +108,7 @@ func pyHello(body string) map[string]string {
 // image-volume CI legs: there, eligible OCI functions switch to kubelet
 // pulls, and these tests' image references (the registry's ClusterIP
 // Service) only resolve via cluster DNS — which the kubelet doesn't use.
-// Path A correctness is proven on the floor (1.32) leg instead.
+// Path A correctness is proven on the floor (1.34) leg instead.
 func skipOnImageVolumeLeg(t *testing.T) {
 	t.Helper()
 	if os.Getenv("FISSION_TEST_IMAGE_VOLUME") != "" {
