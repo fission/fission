@@ -835,7 +835,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		if qerr != nil {
 			return fmt.Errorf("async invocation: statestore queue capability: %w", qerr)
 		}
-		triggers.asyncInvoker = &asyncInvoker{queue: queue, logger: logger.WithName("async_invoker")}
+		triggers.asyncInvoker = &asyncInvoker{reader: triggers.client, queue: queue, logger: logger.WithName("async_invoker")}
 
 		// Topic destinations publish onto the same store's EventLog (RFC-0027): all
 		// current drivers expose every capability, so an EventLog failure here is a
