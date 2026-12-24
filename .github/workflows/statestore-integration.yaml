@@ -5,12 +5,14 @@ on:
     branches:
       - main
     paths:
+      - 'go.mod'
       - 'pkg/statestore/**'
       - '.github/workflows/statestore-integration.yaml'
   pull_request:
     branches:
       - main
     paths:
+      - 'go.mod'
       - 'pkg/statestore/**'
       - '.github/workflows/statestore-integration.yaml'
 
