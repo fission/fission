@@ -13,7 +13,6 @@ import (
 	"time"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/svcinfo"
 	"github.com/fission/fission/pkg/utils/httpx"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
@@ -38,10 +37,7 @@ func (gp poolSnapshot) loadOnlySpecialize(ctx context.Context, podIP string, fn 
 		return fmt.Errorf("error encoding load request: %w", err)
 	}
 
-	specializeURL := fmt.Sprintf("http://%s:%d/v2/specialize", podIP, svcinfo.PortEnvRuntime)
-	if IsIPv6(podIP) {
-		specializeURL = fmt.Sprintf("http://[%s]:%d/v2/specialize", podIP, svcinfo.PortEnvRuntime)
-	}
+	specializeURL := "http://" + podRuntimeAddress(podIP) + "/v2/specialize"
 	logger.Info("load-only specializing image-volume pod", "function", fn.Name, "url", specializeURL)
 
 	// Unlike the fetcher's loop (which talks to 127.0.0.1), this POST crosses

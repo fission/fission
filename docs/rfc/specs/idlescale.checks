@@ -1,0 +1,3 @@
+idlescale-touch:S1StillIdle
+idlescale-replace:S2SameDeployment
+idlescale-blind:S3NoLostUpdate

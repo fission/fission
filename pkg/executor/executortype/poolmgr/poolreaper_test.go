@@ -20,7 +20,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/util/workqueue"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -69,7 +68,7 @@ func addTestPool(t *testing.T, gpm *GenericPoolManager, envName, imageHash strin
 		fnNamespace:      metav1.NamespaceDefault,
 		deployment:       &appsv1.Deployment{Name: deployName, Namespace: metav1.NamespaceDefault},
 		kubernetesClient: gpm.kubernetesClient,
-		readyPodQueue:    workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "test"}),
+		readyPodQueue:    newReadyPodQueue("test"),
 		ociImageHash:     imageHash,
 		podReadyTimeout:  time.Minute,
 	}

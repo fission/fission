@@ -1,0 +1,4 @@
+warmhandoff-gate:NoLateEntry
+warmhandoff-retired:NoRevival
+warmhandoff-cancel:NoLateWrite
+warmhandoff-join:Drained

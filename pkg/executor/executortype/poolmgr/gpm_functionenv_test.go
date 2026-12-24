@@ -10,11 +10,11 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/cache"
-	"github.com/fission/fission/pkg/crd"
 )
 
 // TestGetFunctionEnvStatusOnlyResourceVersionBump locks the #3596
@@ -34,7 +34,7 @@ func TestGetFunctionEnvStatusOnlyResourceVersionBump(t *testing.T) {
 	gpm := &GenericPoolManager{
 		logger:      logr.Discard(),
 		crClient:    crClient,
-		functionEnv: cache.MakeCache[crd.CacheKeyUG, *fv1.Environment](10*time.Second, 0),
+		functionEnv: cache.MakeCache[client.ObjectKey, *fv1.Environment](10*time.Second, 0),
 	}
 
 	fn := &fv1.Function{

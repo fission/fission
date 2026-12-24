@@ -1,0 +1,4 @@
+poolplacement-tenant:PodFound
+poolplacement-reference:ServicePlaced
+poolplacement-owner:KeepReplacement
+poolplacement-race:KeepReplacement

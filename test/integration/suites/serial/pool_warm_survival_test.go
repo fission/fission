@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -41,7 +42,7 @@ func TestPoolWarmSurvival(t *testing.T) {
 	// Budget must exceed the sum of the phase Eventually budgets (5+3+2+4+4m)
 	// plus warm-up, or a slow-but-passing run degrades into ctx-deadline
 	// errors inside the conditions instead of a clean per-phase timeout.
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -74,6 +75,25 @@ func TestPoolWarmSurvival(t *testing.T) {
 	uidBefore := podsBefore[0].UID
 	instBefore := podsBefore[0].Annotations[fv1.EXECUTOR_INSTANCEID_LABEL]
 	require.NotEmpty(t, instBefore, "a specialized pod carries the claiming executor's instance annotation")
+
+	// A Service left by a version retired during downtime must not be adopted.
+	var liveService *corev1.Service
+	orphanName := "retired-" + ns.ID
+	services := f.KubeClient().CoreV1().Services(ns.Name)
+	if f.ExecutorFunctionServicesEnabled(t, ctx) {
+		liveService = ns.WaitForFunctionService(t, ctx, fnName, time.Minute)
+		orphan := liveService.DeepCopy()
+		orphan.ObjectMeta = metav1.ObjectMeta{Name: orphanName, Namespace: ns.Name, Labels: orphan.Labels, Annotations: map[string]string{fv1.EXECUTOR_INSTANCEID_LABEL: instBefore}}
+		orphan.Labels[fv1.FUNCTION_VERSION] = fnName + "-v1"
+		orphan.Spec.Selector[fv1.FUNCTION_VERSION] = fnName + "-v1"
+		_, err = services.Create(ctx, orphan, metav1.CreateOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			cctx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer stop()
+			_ = services.Delete(cctx, orphanName, metav1.DeleteOptions{})
+		})
+	}
 
 	// ---- Phase 1: executor-side template roll -> the pod SURVIVES ----
 	//
@@ -130,6 +150,16 @@ func TestPoolWarmSurvival(t *testing.T) {
 		assert.NotEqual(c, instBefore, inst,
 			"the surviving pod must be re-stamped by the NEW executor's adopt pass")
 	}, 2*time.Minute, 2*time.Second)
+
+	if liveService != nil {
+		current, err := services.Get(ctx, liveService.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, liveService.UID, current.UID)
+		assert.NotEmpty(t, current.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
+		assert.NotEqual(t, instBefore, current.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
+		_, err = services.Get(ctx, orphanName, metav1.GetOptions{})
+		require.True(t, apierrors.IsNotFound(err), "Service for a missing version survived the executor restart: %v", err)
+	}
 
 	// And it serves.
 	for range 5 {

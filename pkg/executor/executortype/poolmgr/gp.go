@@ -6,8 +6,12 @@ package poolmgr
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,12 +26,10 @@ import (
 	k8sTypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
-	"k8s.io/client-go/util/workqueue"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/pkg/executor/fscache"
 	executorUtil "github.com/fission/fission/pkg/executor/util"
 	fetcherConfig "github.com/fission/fission/pkg/fetcher/config"
@@ -59,7 +61,7 @@ type (
 		// crClient is the executor Manager's cache-backed client; choosePod reads
 		// warm pods from it (replacing the per-pool readyPod informer's lister).
 		crClient              client.Client
-		readyPodQueue         workqueue.TypedDelayingInterface[string]
+		readyPodQueue         *readyPodQueue
 		poolInstanceID        string // small random string to uniquify pod names
 		instanceID            string // poolmgr instance id
 		podSpecPatch          *apiv1.PodSpec
@@ -81,18 +83,6 @@ type (
 		// per-image idle reaper (RFC-0012): stored at creation and on every
 		// GET_POOL. Atomic so the reap pass can read it lock-free.
 		lastActive atomic.Int64
-		// podFSVCMap maps a specialized pod's name to the function it
-		// serves and its address, for the pool CPU-usage collector. Values
-		// are always podFuncSvc.
-		// TODO: move this field into fsCache
-		podFSVCMap sync.Map
-	}
-
-	// podFuncSvc is the podFSVCMap value: which function a specialized pod
-	// serves and where it is reachable.
-	podFuncSvc struct {
-		function crd.CacheKeyUG
-		address  string
 	}
 )
 
@@ -147,10 +137,9 @@ func MakeGenericPool(
 		useSvc:                false,       // defaults off -- svc takes a second or more to become routable, slowing cold start
 		useIstio:              enableIstio, // defaults off -- istio integration requires pod relabeling and it takes a second or more to become routable, slowing cold start
 		crClient:              crClient,
-		readyPodQueue:         workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "readyPodQueue"}),
+		readyPodQueue:         newReadyPodQueue("readyPodQueue"),
 		poolInstanceID:        uniuri.NewLen(8),
 		instanceID:            instanceID,
-		podFSVCMap:            sync.Map{},
 		podSpecPatch:          podSpecPatch,
 		enableOwnerReferences: utils.IsOwnerReferencesEnabled(),
 		lock:                  sync.Mutex{},
@@ -199,7 +188,7 @@ func (gp *GenericPool) setup(ctx context.Context) error {
 	return nil
 }
 
-func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
+func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserved bool) (*fscache.FuncSvc, error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, gp.logger).WithValues("function", fn.Name, "namespace", fn.Namespace,
 		"env", fn.Spec.Environment.Name, "envNamespace", fn.Spec.Environment.Namespace)
 
@@ -230,8 +219,8 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 		// and make sure that there is only one pod behind the service
 
 		sel := map[string]string{
-			"functionName": fn.Name,
-			"functionUid":  string(fn.UID),
+			fv1.FUNCTION_NAME: fn.Name,
+			fv1.FUNCTION_UID:  string(fn.UID),
 		}
 		podList, err := gp.kubernetesClient.CoreV1().Pods(gp.fnNamespace).List(ctx, metav1.ListOptions{
 			LabelSelector: labels.Set(sel).AsSelector().String(),
@@ -240,10 +229,13 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 			return nil, err
 		}
 
-		// Remove old versions function pods
-		for _, pod := range podList.Items {
-			// Delete pod no matter what status it is
-			gp.kubernetesClient.CoreV1().Pods(gp.fnNamespace).Delete(ctx, pod.ObjectMeta.Name, metav1.DeleteOptions{}) // nolint errcheck
+		// If the target changed, a new claim must start with a fresh
+		// list. Continuing would leave two pods behind the Istio Service.
+		for i := range podList.Items {
+			pod := &podList.Items[i]
+			if err := gp.deletePoolPod(ctx, pod.Name, pod.UID); err != nil {
+				return nil, fmt.Errorf("retire Istio target %s: %w", pod.Name, err)
+			}
 		}
 	}
 
@@ -270,9 +262,16 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 	// against an in-flight source-archive build manifests as
 	// "no such host" DNS errors. Decoupling that name from RV is
 	// follow-up work.
+	revision, revisionErr := configRevision(ctx, gp.crClient, fn.Namespace, &fn.Spec)
+	if revisionErr != nil {
+		// A failed cache read must not prevent a direct fetch. Mark the pod
+		// unverifiable so a subsequent executor cannot adopt it.
+		revision = "unknown"
+		logger.Error(revisionErr, "cannot record configuration revision", "pod", pod.Name)
+	}
 	err = gp.specializePod(ctx, pod, fn)
 	if err != nil {
-		go gp.scheduleDeletePod(context.Background(), pod.Name)
+		gp.scheduleDeletePod(ctx, pod.Name, pod.UID)
 		return nil, err
 	}
 	logger.Info("specialized pod", "pod", pod.Name, "podNamespace", pod.Namespace, "podIP", pod.Status.PodIP)
@@ -286,11 +285,11 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 
 		svc, err := gp.createSvc(ctx, svcName, funcLabels)
 		if err != nil {
-			go gp.scheduleDeletePod(context.Background(), pod.Name)
+			gp.scheduleDeletePod(ctx, pod.Name, pod.UID)
 			return nil, err
 		}
 		if svc.Name != svcName {
-			go gp.scheduleDeletePod(context.Background(), pod.Name)
+			gp.scheduleDeletePod(ctx, pod.Name, pod.UID)
 			return nil, fmt.Errorf("sanity check failed for svc %s", svc.Name)
 		}
 
@@ -301,14 +300,14 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 		svc := utils.GetFunctionIstioServiceName(fn.Name, fn.Namespace)
 		svcHost = fmt.Sprintf("%v.%v:%d", svc, gp.fnNamespace, svcinfo.PortEnvRuntime)
 	} else {
-		svcHost = fmt.Sprintf("%v:%d", pod.Status.PodIP, svcinfo.PortEnvRuntime)
+		svcHost = podRuntimeAddress(pod.Status.PodIP)
 	}
 
 	otelUtils.SpanTrackEvent(ctx, "addFunctionLabel", otelUtils.GetAttributesForPod(pod)...)
 
 	// kubeObjRefs is built from the pre-patch pod: the svc-host/served patch below
-	// runs asynchronously, and IsValid matches the cached pod by name + PodIP, not
-	// by the ResourceVersion captured here.
+	// runs asynchronously. IsValid checks the stable pod UID because the
+	// patch changes the resource version.
 	kubeObjRefs := []apiv1.ObjectReference{
 		{
 			Kind:            "pod",
@@ -336,8 +335,11 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 	}
 
 	gp.fsCache.PodToFsvc.Store(pod.GetObjectMeta().GetName(), fsvc)
-	gp.podFSVCMap.Store(pod.Name, podFuncSvc{function: crd.CacheKeyUGFromMeta(fsvc.Function), address: fsvc.Address})
-	gp.fsCache.AddFunc(ctx, *fsvc, fn.GetRequestPerPod(), fn.GetRetainPods())
+	if reserved {
+		gp.fsCache.AddFunc(ctx, *fsvc, fn.GetRequestPerPod(), fn.GetRetainPods())
+	} else {
+		gp.fsCache.AddUnreservedFunc(ctx, *fsvc, fn.GetRequestPerPod(), fn.GetRetainPods())
+	}
 
 	logger.Info("added function service",
 		"pod", pod.Name,
@@ -352,28 +354,14 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 	// synchronously they added ~20-50ms to every first cold start of a (function,
 	// generation). runDetached runs each past the (about-to-be-cancelled) RPC ctx
 	// on a deadline-bounded context, with a panic guard.
-	podName, podNS, fnRV := pod.Name, pod.Namespace, fn.ResourceVersion
+	ref, fnRV := kubeObjRefs[0], fn.ResourceVersion
+	exclusive := gp.environment.Spec.AllowedFunctionsPerContainer != fv1.AllowedFunctionsPerContainerInfinite
 
-	// (1) Patch the pod's svc-host + function-RV annotations (so a restarted
-	// executor can adopt it) and the served label (RFC-0002: admits the pod into
-	// its function Service's EndpointSlices for subsequent warm requests). The
-	// cold-start request itself uses the RPC-returned address, not the slice, so
-	// deferring this off the response path doesn't affect the cold start. This
-	// goroutine is the SOLE writer of the served label, and a restarted executor
-	// adopts the pod from these annotations — so a dropped patch would keep the
-	// pod off its slice (warm requests falling back to the executor RPC) for the
-	// pod's life. Retry transient errors on the bounded backoff; give up only when
-	// the pod is gone (NotFound). A restart inside the now-short write window still
-	// self-heals — the next request just pays a fresh cold start.
-	gp.runDetached(ctx, "patch svc-host/served label on pod "+podName, func(dctx context.Context) {
-		patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s":"%s","%s":"%s"},"labels":{"%s":"%s"}}}`,
-			fv1.ANNOTATION_SVC_HOST, svcHost, fv1.FUNCTION_RESOURCE_VERSION, fnRV, fv1.SERVED_LABEL, fv1.SERVED_VALUE)
-		err := retry.OnError(retry.DefaultBackoff, func(err error) bool { return !k8s_err.IsNotFound(err) }, func() error {
-			_, perr := gp.kubernetesClient.CoreV1().Pods(podNS).Patch(dctx, podName, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
-			return perr
-		})
-		if err != nil {
-			logger.Error(err, "error patching svc-host to pod after retries", "pod", podName, "ns", podNS)
+	// (1) Publish the address for adoption and admit the specialized pod
+	// into EndpointSlices. The first request uses the RPC response directly.
+	gp.runDetached(ctx, "patch svc-host/served label on pod "+ref.Name, func(dctx context.Context) {
+		if err := gp.publishPod(dctx, ref, svcHost, fnRV, revision, exclusive); err != nil {
+			gp.logger.Error(err, "error publishing pod", "pod", ref.Name, "ns", ref.Namespace)
 		}
 	})
 
@@ -383,9 +371,56 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 	// detached read off the shared object (symmetric with the scalars captured above).
 	fnReady := fn.DeepCopy()
 	gp.runDetached(ctx, "set function ready", func(dctx context.Context) {
-		executorUtil.SetFunctionReady(dctx, gp.logger, gp.fissionClient, fnReady, fv1.FunctionReasonReady, "function is serving via specialized pod "+podName)
+		executorUtil.SetFunctionReady(dctx, gp.logger, gp.fissionClient, fnReady, fv1.FunctionReasonReady, "function is serving via specialized pod "+ref.Name)
 	})
 	return fsvc, nil
+}
+
+// podRuntimeAddress uses the same host:port format as the router's
+// EndpointSlice index, including brackets around IPv6 literals.
+func podRuntimeAddress(ip string) string {
+	return net.JoinHostPort(ip, strconv.Itoa(svcinfo.PortEnvRuntime))
+}
+
+// publishPod guards every attempt with the claimed UID. Exclusive pods
+// must still have the pending annotation. The API checks and removes it
+// atomically, so even a retry after a lost response cannot reverse a drain.
+// Unrelated updates (including kubelet status) leave these checks intact.
+func (gp *GenericPool) publishPod(ctx context.Context, ref apiv1.ObjectReference, svcHost, fnRV, revision string, exclusive bool) error {
+	var patch []byte
+	var err error
+	kind := k8sTypes.JSONPatchType
+	if exclusive {
+		pending := "/metadata/annotations/" + strings.ReplaceAll(fv1.SERVE_PENDING_ANNOTATION, "/", "~1")
+		served := "/metadata/labels/" + strings.ReplaceAll(fv1.SERVED_LABEL, "/", "~1")
+		patch, err = json.Marshal([]map[string]string{
+			{"op": "test", "path": "/metadata/uid", "value": string(ref.UID)},
+			{"op": "test", "path": pending, "value": "true"},
+			{"op": "remove", "path": pending},
+			{"op": "add", "path": "/metadata/annotations/" + fv1.ANNOTATION_SVC_HOST, "value": svcHost},
+			{"op": "add", "path": "/metadata/annotations/" + fv1.FUNCTION_RESOURCE_VERSION, "value": fnRV},
+			{"op": "add", "path": "/metadata/annotations/" + strings.ReplaceAll(configRevisionAnnotation, "/", "~1"), "value": revision},
+			{"op": "add", "path": served, "value": fv1.SERVED_VALUE},
+		})
+	} else {
+		// Shared pods skip the exclusive claim and idle drain. Their
+		// annotation map can be absent, so merge instead of adding keys.
+		kind = k8sTypes.StrategicMergePatchType
+		patch, err = json.Marshal(map[string]any{"metadata": map[string]any{
+			"uid":         ref.UID,
+			"annotations": map[string]string{fv1.ANNOTATION_SVC_HOST: svcHost, fv1.FUNCTION_RESOURCE_VERSION: fnRV},
+			"labels":      map[string]string{fv1.SERVED_LABEL: fv1.SERVED_VALUE},
+		}})
+	}
+	if err != nil {
+		return err
+	}
+	return retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return !k8s_err.IsNotFound(err) && !k8s_err.IsInvalid(err)
+	}, func() error {
+		_, err := gp.kubernetesClient.CoreV1().Pods(ref.Namespace).Patch(ctx, ref.Name, kind, patch, metav1.PatchOptions{})
+		return err
+	})
 }
 
 // detachedWriteTimeout bounds a best-effort post-specialization write started by

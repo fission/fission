@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	"k8s.io/client-go/util/workqueue"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
@@ -109,7 +108,7 @@ func TestPoolDeploymentReplacement(t *testing.T) {
 func TestPoolDeploymentDeletePrecondition(t *testing.T) {
 	t.Parallel()
 	gp, kc := deploymentFixture(t)
-	gp.readyPodQueue = workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "test-delete"})
+	gp.readyPodQueue = newReadyPodQueue("test-delete")
 	require.NoError(t, gp.destroy(t.Context()))
 	actions := kc.Actions()
 	require.Len(t, actions, 1)

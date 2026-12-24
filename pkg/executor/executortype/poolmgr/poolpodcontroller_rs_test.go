@@ -241,7 +241,7 @@ func TestProcessRSDiscriminator(t *testing.T) {
 			// selector with managed=false. Its presence is what makes
 			// processRS reach the discriminator at all.
 			specialized := &corev1.Pod{
-				Name: "specialized-1", Namespace: ns,
+				Name: "specialized-1", Namespace: ns, UID: "retired-pod",
 				Labels: func() map[string]string {
 					l := templateLabels("", nil) // pod labels need no hash for selection
 					l["managed"] = "false"
@@ -349,7 +349,9 @@ func TestProcessRSDiscriminator(t *testing.T) {
 			if c.priorRoll && c.wantEnqueued == 1 && ppc.spCleanupPodQueue.Len() == 1 {
 				key, _ := ppc.spCleanupPodQueue.Get()
 				ppc.spCleanupPodQueue.Done(key)
-				assert.Equal(t, ns+"/"+specialized.Name, key)
+				assert.Equal(t, ns, key.Namespace)
+				assert.Equal(t, specialized.Name, key.Name)
+				assert.Equal(t, specialized.UID, key.UID)
 			}
 		})
 	}

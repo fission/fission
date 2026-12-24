@@ -76,3 +76,37 @@ func TestTenantWorkloadBindingAdmissionPolicy(t *testing.T) {
 		_ = f.KubeClient().RbacV1().RoleBindings(ns).Delete(cleanupCtx, goodRouter, metav1.DeleteOptions{})
 	})
 }
+
+// TestTenantWatchBindingPolicy checks the watcher exception in both directions.
+// A server dry run exercises admission without persisting any grant.
+func TestTenantWatchBindingPolicy(t *testing.T) {
+	t.Parallel()
+	f := framework.Connect(t)
+	if !f.DynamicNamespacesEnabled(t, t.Context()) {
+		t.Skip("requires dynamic tenancy")
+	}
+	for _, tc := range []struct {
+		name, role, sa, namespace string
+		allowed                   bool
+	}{
+		{"release watcher", fv1.KubeWatcherTenantClusterRole, fv1.FissionKubeWatcherSA, f.FissionNamespace(), true},
+		{"different namespace", fv1.KubeWatcherTenantClusterRole, fv1.FissionKubeWatcherSA, "other-" + framework.RandomID(), false},
+		{"other service account", fv1.KubeWatcherTenantClusterRole, fv1.FissionRouterSA, f.FissionNamespace(), false},
+		{"other role", fv1.FetcherTenantWorkloadClusterRole, fv1.FissionKubeWatcherSA, f.FissionNamespace(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			binding := &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "watch-policy-" + framework.RandomID(), Namespace: "default"},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: tc.role},
+				Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: tc.sa, Namespace: tc.namespace}},
+			}
+			_, err := f.KubeClient().RbacV1().RoleBindings(binding.Namespace).Create(t.Context(), binding, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+			if tc.allowed {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "may only bind")
+		})
+	}
+}
