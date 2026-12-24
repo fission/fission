@@ -260,9 +260,9 @@ func TestDeletionTimestampPredicate(t *testing.T) {
 	deleting := &fv1.Function{Name: "fn", DeletionTimestamp: &now}
 
 	assert.True(t, deletionTimestampPredicate.Update(event.UpdateEvent{ObjectNew: deleting}),
-		"must pass updates where the object is being deleted (Generation unchanged, so GenerationChangedPredicate drops them)")
+		"must pass updates where the object is being deleted (Generation unchanged, so GenerationOrUIDChanged drops them)")
 	assert.False(t, deletionTimestampPredicate.Update(event.UpdateEvent{ObjectNew: live}),
-		"must not pass a normal update on its own — GenerationChangedPredicate handles those")
+		"must not pass a normal update on its own — GenerationOrUIDChanged handles those")
 }
 
 func TestFunctionCleanupRetry(t *testing.T) {

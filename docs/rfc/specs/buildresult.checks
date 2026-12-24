@@ -1,0 +1,6 @@
+buildresult-input:CurrentBuild
+buildresult-generation:CurrentBuild
+buildresult-attempt:CurrentBuild
+buildresult-owner:CurrentBuild
+buildresult-failed:ChangedInputRetried
+buildresult-conflict:CurrentBuild

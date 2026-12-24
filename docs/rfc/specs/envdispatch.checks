@@ -1,0 +1,4 @@
+envdispatch-error:ConfirmedDelete
+envdispatch-miss:NoLostImage
+envdispatch-replace:NoOrphan
+envdispatch-failure:LastSuccess

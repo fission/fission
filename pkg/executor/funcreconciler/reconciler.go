@@ -264,10 +264,9 @@ func collectBackends(executorTypes map[fv1.ExecutorType]executortype.ExecutorTyp
 // (reliable cross-namespace teardown); when false, any existing cleanup finalizer
 // is drained instead.
 //
-// It uses Or(GenerationOrUIDChanged, deletionTimestampPredicate) rather than
-// the bare GenerationOrUIDChanged Register applies: status-only writes are
-// still filtered, but a delete (DeletionTimestamp set, Generation unchanged) must
-// reach the reconciler so a finalizer-held Function is torn down and released.
+// Watch spec changes, replacements and deletion requests. A deletion request
+// leaves the generation unchanged but must reach the reconciler to release
+// the finalizer. Ignore status-only updates to live Functions.
 func RegisterReconciler(mgr ctrl.Manager, logger logr.Logger, executorTypes map[fv1.ExecutorType]executortype.ExecutorType, finalizerEnabled bool) error {
 	backends := collectBackends(executorTypes)
 	if len(backends) == 0 {

@@ -1,0 +1,7 @@
+watchreplace-run:ObserveCreation
+watchreplace-build:ObserveCreation
+watchreplace-publish:ObserveCreation
+watchreplace-version:ObserveCreation
+watchreplace-finalizer:ObserveDeletion
+watchreplace-tenant:Scoped
+watchreplace-all:Quiet

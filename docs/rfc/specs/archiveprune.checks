@@ -1,0 +1,4 @@
+archiveprune-checkcancel:Stop
+archiveprune-readafterscan:KeepReferenced
+archiveprune-respectage:KeepRecent
+archiveprune-serialdelete:NoPanic

@@ -1,0 +1,5 @@
+pkgrollback-intent:Recoverable
+pkgrollback-resume:Converged
+pkgrollback-checkstart:Current
+pkgrollback-checkfinish:Current
+pkgrollback-stabletarget:Stable

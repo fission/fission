@@ -1,0 +1,5 @@
+funcdispatch-miss:LivePreserved
+funcdispatch-retry:RetryPossible
+funcdispatch-switch:ReleasedClean
+funcdispatch-uid:ReplacementProtected
+funcdispatch-drain:DrainSafe

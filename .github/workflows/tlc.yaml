@@ -10,6 +10,9 @@ on:
       - 'cmd/builder/main.go'
       - 'cmd/fetcher/main.go'
       - 'charts/fission-all/templates/_certs.tpl'
+      - 'charts/fission-all/templates/executor/**'
+      - 'charts/fission-all/templates/router/**'
+      - 'charts/fission-all/templates/_helpers.tpl'
       - 'charts/fission-all/templates/webhook-server/**'
       - 'charts/fission-all/values.yaml'
       - 'pkg/apis/core/v1/**'
@@ -55,6 +58,9 @@ on:
       - 'cmd/builder/main.go'
       - 'cmd/fetcher/main.go'
       - 'charts/fission-all/templates/_certs.tpl'
+      - 'charts/fission-all/templates/executor/**'
+      - 'charts/fission-all/templates/router/**'
+      - 'charts/fission-all/templates/_helpers.tpl'
       - 'charts/fission-all/templates/webhook-server/**'
       - 'charts/fission-all/values.yaml'
       - 'pkg/apis/core/v1/**'
@@ -101,6 +107,7 @@ env:
 jobs:
   tlc:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'skip-ci') }}
     steps:
       - name: Harden Runner

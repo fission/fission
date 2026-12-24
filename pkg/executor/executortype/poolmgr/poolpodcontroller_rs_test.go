@@ -99,6 +99,7 @@ func TestProcessRSDiscriminator(t *testing.T) {
 	type tc struct {
 		name string
 		// rs shape
+		priorRoll  bool
 		plainPool  bool
 		replicas   int32
 		ownerless  bool
@@ -113,7 +114,29 @@ func TestProcessRSDiscriminator(t *testing.T) {
 		wantEnqueued int
 		wantErr      bool
 	}
+	rolledBack := liveDep(false)
+	rolledBack.Spec.Template.Labels = map[string]string{fv1.ENVIRONMENT_RUNTIME_HASH: staleHash}
 	cases := []tc{
+		{
+			name:      "delayed scale down after rollback keeps pods on the restored runtime",
+			priorRoll: true, plainPool: true, ownerUID: depUID, tmplLabels: templateLabels(staleHash, nil),
+			dep: rolledBack, cachedEnv: liveEnv(),
+		},
+		{
+			name:      "runtime change after executor roll reaps the surviving older template",
+			priorRoll: true, plainPool: true, ownerUID: depUID, tmplLabels: templateLabels(staleHash, nil),
+			dep: liveDepHashed(), cachedEnv: liveEnv(), wantEnqueued: 1,
+		},
+		{
+			name:      "another executor roll keeps the surviving older template",
+			priorRoll: true, plainPool: true, ownerUID: depUID, tmplLabels: templateLabels(liveHash, nil),
+			dep: liveDepHashed(), cachedEnv: liveEnv(),
+		},
+		{
+			name:      "deleted deployment cannot reap another template with the same runtime",
+			priorRoll: true, plainPool: true, ownerUID: depUID, tmplLabels: templateLabels(liveHash, nil),
+			cachedEnv: liveEnv(),
+		},
 		{
 			name:     "nonzero replicas is a no-op",
 			replicas: 1, ownerUID: depUID, tmplLabels: templateLabels(liveHash, nil),
@@ -218,7 +241,7 @@ func TestProcessRSDiscriminator(t *testing.T) {
 			// selector with managed=false. Its presence is what makes
 			// processRS reach the discriminator at all.
 			specialized := &corev1.Pod{
-				Name: "specialized-1", Namespace: ns,
+				Name: "specialized-1", Namespace: ns, UID: "retired-pod",
 				Labels: func() map[string]string {
 					l := templateLabels("", nil) // pod labels need no hash for selection
 					l["managed"] = "false"
@@ -263,6 +286,23 @@ func TestProcessRSDiscriminator(t *testing.T) {
 			require.NoError(t, clientgoscheme.AddToScheme(s))
 			require.NoError(t, fv1.AddToScheme(s))
 			crObjs := []crclient.Object{specialized}
+			if c.priorRoll {
+				// The retiring RS has no specialized pods of its own.
+				rs.Spec.Selector.MatchLabels[fv1.ENVIRONMENT_UID] = envUID
+				specialized.Labels["pod-template-hash"] = "first"
+				specialized.Labels[fv1.ENVIRONMENT_RUNTIME_HASH] = c.tmplLabels[fv1.ENVIRONMENT_RUNTIME_HASH]
+				current := specialized.DeepCopy()
+				current.Name = "current"
+				current.Labels["pod-template-hash"] = "third"
+				current.Labels[fv1.ENVIRONMENT_RUNTIME_HASH] = liveHash
+				legacy := specialized.DeepCopy()
+				legacy.Name = "legacy"
+				delete(legacy.Labels, fv1.ENVIRONMENT_RUNTIME_HASH)
+				otherEnv := specialized.DeepCopy()
+				otherEnv.Name = "other-env"
+				otherEnv.Labels[fv1.ENVIRONMENT_UID] = "other"
+				crObjs = append(crObjs, current, legacy, otherEnv)
+			}
 			if c.plainPool {
 				rs.Spec.Selector.MatchExpressions = []metav1.LabelSelectorRequirement{{
 					Key: fv1.POOL_OCI_IMAGE_HASH, Operator: metav1.LabelSelectorOpDoesNotExist,
@@ -306,6 +346,13 @@ func TestProcessRSDiscriminator(t *testing.T) {
 			}
 			assert.Equal(t, c.wantEnqueued, ppc.spCleanupPodQueue.Len(),
 				"cleanup queue length after processRS")
+			if c.priorRoll && c.wantEnqueued == 1 && ppc.spCleanupPodQueue.Len() == 1 {
+				key, _ := ppc.spCleanupPodQueue.Get()
+				ppc.spCleanupPodQueue.Done(key)
+				assert.Equal(t, ns, key.Namespace)
+				assert.Equal(t, specialized.Name, key.Name)
+				assert.Equal(t, specialized.UID, key.UID)
+			}
 		})
 	}
 }

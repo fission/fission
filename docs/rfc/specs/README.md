@@ -1,168 +1,172 @@
 # RFC protocol specs (TLA+)
 
 These models check concurrent protocols in the router, executor, admission webhook, state store and workflow engine.
-The specs are the design source of truth for these protocols: change the protocol → change the spec → TLC must pass before implementation follows.
+Update the model when you change a protocol.
+Run TLC before you implement the change.
+Each model links to its source and to the list of expected failures.
+For each entry in that list, the text before the colon names the configuration without its `.cfg` extension.
+The text after the colon names the expected violation.
 
 | Spec | Models | For |
 |------|--------|-----|
-| `webhookcert.tla` | Webhook certificate reuse and independent reloads | RFC-0028 Helm upgrades |
-| `queue.tla` | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
-| `workflowfold.tla` | CAS-append event-log fold: racing reconcilers, crash/replan, retries, cancel, terminal stability | RFC-0021 `EventLog`, RFC-0022 engine |
-| `workflowbranch.tla` | Parallel-region protocol: concurrent branches over one CAS log, join discipline (unique, all-branches-ok), fail-fast, nothing-after-join | RFC-0022 phase 3 Parallel/Map |
-| `workflowbackoff.tla` | Task reentry after Catch and retry timing | RFC-0022 workflow engine |
-| `workflowresponse.tla` | Shutdown and timeout during HTTP response reads | RFC-0022 workflow engine |
-| `workflowdelivery.tla` | Function delivery identity across replay and retry | RFC-0022 workflow engine |
-| `workflowadvance.tla` | Choice and Catch cycles during replay | RFC-0022 workflow engine |
-| `workflowpublish.tla` | Immediate workflow completion and large final results | RFC-0022 workflow engine |
-| `workflowdeadline.tla` | Run deadline checks during quiet waits and status retries | RFC-0022 workflow engine |
-| `workflowdispatch.tla` | Dispatch after cancellation and missing history during replay or retry | RFC-0022 workflow engine |
-| `workflowstart.tla` | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
-| `workflowwait.tla` | Wait revisits before acknowledgment and replay after upgrade | RFC-0022 workflow engine |
-| `workflowtimer.tla` | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
-| `workflowspill.tla` | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
-| `workflowlate.tla` | Concurrent output and checkpoint writes during cleanup | RFC-0022 workflow engine |
-| `workflowretention.tla` | Retention ties, stale listings and late finalizer cleanup | RFC-0022 workflow engine |
-| `workflowregion.tla` | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
-| `kafkaready.tla` | Kafka partition offsets at startup | MQ trigger |
-| `mqshutdown.tla` | MQ consumer startup and shutdown during leadership loss | MQ trigger |
-| `kedarepair.tla` | Missing KEDA resources and tenant removal | MQ trigger |
-| `kedachild.tla` | KEDA resource ownership during trigger replacement and cleanup | MQ trigger |
-| `mqconsumer.tla` | Consumer identity across retries and trigger replacement | MQ trigger |
-| `mqstatus.tla` | Subscription status during provider handoff | MQ trigger |
-| `cursoridentity.tla` | Topic cursor ownership during an upgrade | MQ trigger |
-| `cursorretry.tla` | Topic cursor recovery after the last delivery | MQ trigger |
-| `eventlogsub.tla` | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
-| `purgeprogress.tla` | Concurrent cleanup of the last key after a worker stops | RFC-0023 State service |
-| `purgemark.tla` | State cleanup racing with writes and a second worker | RFC-0023 State service |
-| `stateindex.tla` | State API readiness and initial Function index | RFC-0023 State service |
-| `statecleanup.tla` | State ownership checks before each purge page and finalizer release | RFC-0023 State service |
-| `watchreplace.tla` | Replacement events during an informer relist | Controller, builder, workflow and versioning watches |
-| `quota.tla` | Keyspace quota under concurrent writers: check-then-act vs atomic reserve+commit against a `MaxKeys` budget | RFC-0023 `statesvc` scoped KV quota (invariant S3) |
-| `aliasgc.tla` | Retention-GC vs alias-create race: two-phase sweep, delete-time alias re-check | RFC-0025 versions/aliases GC (invariants V2/V3) |
-| `endpointadmission.tla` | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
-| `endpointreplay.tla` | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
-| `poolhandoff.tla` | Slot assignment and cancellation during specialization | RFC-0002 executor |
-| `poollifecycle.tla` | Pool size zero, runtime updates and delayed requests | Pool manager |
-| `funcdispatch.tla` | Function deletion, backend transitions and finalizer retries | Executor |
-| `envdispatch.tla` | Environment cache misses, update retries and name reuse | Executor |
-| `imageadoption.tla` | Idle image Deployments after executor restart | RFC-0012 pool manager |
-| `poolownership.tla` | Warm pod selection and idle OCI pool cleanup | Pool manager |
-| `poolclaim.tla` | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
-| `readyqueue.tla` | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
-| `kafkaack.tla` | Kafka offset marking after output publication | Classic Kafka trigger |
-| `watchlife.tla` | Kubernetes watch cancellation and reconnect | KubernetesWatchTrigger |
-| `cronowner.tla` | Timer registration and queued delivery | Tenant removal, replacement and shutdown |
-| `publisher.tla` | Webhook publisher worker handoff | Timer and Kubernetes watch triggers |
-| `tenantreplay.tla` | Staged resources after transient list errors | Dynamic tenancy |
-| `tenantrefresh.tla` | Tenant cache reads and membership publication | Dynamic tenancy |
-| `routetenant.tla` | Tenant removal during route publication and mux rebuild | RFC-0013 |
-| `bundle.tla` | Startup failure, worker cancellation and job completion | Fission bundle |
-| `tooltenant.tla` | MCP tool withdrawal on tenant removal | RFC-0011 |
-| `pooldefault.tla` | Default executor selection | Executor |
-| `snapshotrefs.tla` | Configuration references unique to a snapshot | Executor |
-| `deployrefresh.tla` | Configuration rollout target and concurrent edits | Container and newdeploy executors |
-| `deploymarker.tla` | Configuration rollouts with equal numeric sums | Container and newdeploy executors |
-| `configwatch.tla` | Secret and ConfigMap changes during leader election | Executor |
-| `configadopt.tla` | Offline configuration changes during pool adoption | Executor |
-| `refreshretry.tla` | Partial failures during a configuration refresh | Executor |
-| `streamstart.tla` | Cold start deadlines for streaming requests | Router |
-| `poolrotate.tla` | Configuration refresh across environments | Executor |
-| `poolreplay.tla` | Repeated Function events after pod adoption | Pool manager |
-| `kvfast.tla` | PostgreSQL writes without a TTL | Statestore |
-| `kvrow.tla` | Key expiry during PostgreSQL row and insert conflicts | Statestore |
-| `kvwait.tla` | Key expiry while waiting for a SQL connection | Statestore |
-| `queuewait.tla` | Queue visibility during SQL connection waits | Statestore |
-| `queuededup.tla` | Concurrent enqueue with one queue and key | Statestore |
-| `dlqlookup.tla` | Dead-letter lookup during a store upgrade | Router |
-| `dlqredrive.tla` | Batched dead-letter redrive and confirmed counts | CLI |
-| `asyncattempts.tla` | Function attempt limits across worker loss and redrive | Router |
-| `asynclease.tla` | Async delivery budget after a delayed lease reply | Router |
-| `asyncscope.tla` | Async deduplication across resolved targets | Router |
-| `asyncpin.tla` | Async delivery during a version route miss | Router |
-| `archivelist.tla` | Archive listing during concurrent deletion | Storage service |
-| `archiveput.tla` | Atomic local archive publication | Storage service and package CLI |
-| `uploadretry.tla` | Upload retries and checksum identity | Fetcher and package CLI |
-| `specfiles.tla` | Archive selection and cleanup | CLI spec apply |
-| `specpaths.tla` | Portable archive declarations | CLI package create and spec apply |
-| `zippublish.tla` | ZIP source selection and replacement | Fetcher and CLI |
-| `archivereuse.tla` | Shared object selection | CLI spec apply |
-| `archivedownload.tla` | Download integrity and competing writers | Storage service and client |
-| `archiveprune.tla` | Archive cleanup during shutdown and Package creation | Storage service |
-| `prunescope.tla` | Archive references across tenant namespaces | Storage service |
-| `archiveref.tla` | Source and deployment archive references | Storage service |
-| `s3scan.tla` | S3 archive selection and incomplete listings | Storage service |
-| `coldowner.tla` | Function identity after pool specialization | Executor |
-| `buildlog.tla` | Build log retention across builder and manager releases | Builder, builder manager |
-| `wsevent.tla` | WebSocket holds across pod replacement and idle scans | Executor |
-| `specializeretry.tla` | Executor and fetcher retries during runtime startup | Fetcher |
-| `fetchrecovery.tla` | Recovery of interrupted fetches after container restart | Fetcher |
-| `fetchstage.tla` | Overlapping archive downloads and publication | Fetcher |
-| `buildfiles.tla` | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
-| `buildpipe.tla` | Builder output, cancellation and process exit | Builder |
-| `pluginorder.tla` | Plugin discovery and alias precedence | CLI |
-| `localwatch.tla` | Source notifications during startup and bursts | CLI, RFC-0018 |
-| `localreload.tla` | Local reload staging, rollback and cleanup | CLI, RFC-0018 |
-| `localbuilder.tla` | Local wrapper approval and image tag changes | CLI |
-| `pkgcommand.tla` | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
-| `prebuilt.tla` | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
-| `envroll.tla` | Partial image rollouts, retries and rollback | Newdeploy |
-| `envscope.tla` | Environment references and runtime image changes | Builder manager, newdeploy and CLI |
-| `pkgscope.tla` | Package references with an omitted namespace | Builder manager, versioning, executors and CLI |
-| `pkgrollback.tla` | Interrupted deployment and rollback | Builder manager, RFC-0029 |
-| `buildresult.tla` | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
-| `aliasresult.tla` | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
-| `canarystep.tla` | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
-| `addressowner.tla` | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
-| `toolstatus.tla` | MCP status retries after ownership changes | RFC-0011 |
-| `toolname.tla` | MCP tool name conflicts and owner withdrawal | RFC-0011 |
-| `triggerowner.tla` | HTTPTrigger replacement and stale reconciliation | RFC-0013 |
-| `aliasrefresh.tla` | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
-| `aliasdrift.tla` | Environment changes during alias resolution | RFC-0025 |
-| `aliasowner.tla` | Alias resolution across Function replacement | RFC-0025 |
-| `toolqueue.tla` | MCP Function and alias event ordering | RFC-0025 |
-| `toolalias.tla` | MCP tool withdrawal and alias fallback | RFC-0025 |
-| `routeowner.tla` | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
-| `claimcleanup.tla` | Failed specialization and Istio target cleanup | Pool manager |
-| `podaddress.tla` | Pod ownership at adoption and address validation on a cache hit | Pool manager |
-| `podpublish.tla` | Post-specialization writes during drain and pod replacement | RFC-0002 |
-| `idledrain.tla` | Idle pod identity during drain and deletion | RFC-0002 |
-| `executorsweep.tla` | Startup cleanup after a concurrent update or replacement | Executor reaper |
-| `serviceadoption.tla` | Headless Service ownership after executor downtime | RFC-0002 and RFC-0025 |
-| `versionservice.tla` | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
-| `servicepublish.tla` | Background Service publication during updates and deletion | RFC-0002 pool manager |
-| `poolplacement.tla` | Tenant pod cleanup and Service ownership during deletion | Pool manager |
-| `adoptpass.tla` | Executor adoption, orphan cleanup and startup cancellation | Executor |
-| `routefamily.tla` | Executor readiness after Service address family changes | Executor |
-| `routecheck.tla` | Dual-stack executor probe timeouts and recovery | Executor |
-| `executorha.tla` | Executor rollout readiness and leader endpoint ownership | Executor |
-| `warmhandoff.tla` | Provisioner shutdown and timer callbacks during an executor handoff | RFC-0026 |
-| `warmup.tla` | Provisioner workers across disable and re-enable | RFC-0026 |
-| `cpuscope.tla` | Pool CPU measurements after pod replacement | Pool manager |
-| `podcleanup.tla` | Delayed deletion of specialized pods | Pool manager |
-| `poolselector.tla` | Immutable selectors for plain and per-image pools | Pool manager |
-| `pooldeployment.tla` | Pool Deployment updates, adoption and deletion | Pool manager |
-| `poolenv.tla` | Consistent environment reads during specialization and deployment updates | Pool manager |
-| `pooladopt.tla` | Restart adoption, pool ownership and concurrent specialization | Pool manager |
-| `poolreap.tla` | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
-| `deploymentcache.tla` | Address sharing and deletion of deployment cache entries | Newdeploy and container executors |
-| `deployhit.tla` | Cached Service and Deployment identity | Container and newdeploy executors |
-| `createrace.tla` | Concurrent creation of Services, Deployments and autoscalers | Container and newdeploy executors |
-| `createrollback.tla` | Rollback after failed specialization | Container and newdeploy executors |
-| `objectteardown.tla` | Deletion of a function or version | Container and newdeploy executors |
-| `scalestart.tla` | Cold starts and concurrent scaling | Container and newdeploy executors |
-| `idlescale.tla` | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
-| `slicehandoff.tla` | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
-| `poolwait.tla` | Queue admission and completion of the last pending specialization | RFC-0002 executor |
-| `routerexit.tla` | Terminal router Pod evidence and concurrent admission reuse | Pool manager |
-| `routerdrain.tla` | Listener drain, pending slot releases and manager deadline | Router |
-| `tapbatch.tla` | Batched router liveness updates during an executor stall | Executor client |
-| `slotconfirm.tla` | Lost address replies and confirmation timeouts | Executor and router |
-| `poolrelease.tla` | Pool admission IDs, UnTap replay and address reuse | Executor and router |
-| `routerprefix.tla` | Matched trigger prefixes and subtree separators | Router |
-| `routerescape.tla` | Escaped path boundaries across retries | Router |
-| `routerretry.tla` | Router retry, stream drain and UnTap ownership | Router |
-| `addressdelivery.tla` | Local pool slot release and router handoff | Pool manager |
-| `leaderreserve.tla` | Reservation ownership and rejection during leadership changes | Pool manager |
+| [`webhookcert.tla`](webhookcert.tla) · [checks](webhookcert.checks) | Webhook certificate reuse and independent reloads | RFC-0028 Helm upgrades |
+| [`queue.tla`](queue.tla) · [checks](queue.checks) | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
+| [`workflowfold.tla`](workflowfold.tla) · [checks](workflowfold.checks) | CAS-append event-log fold: racing reconcilers, crash/replan, retries, cancel, terminal stability | RFC-0021 `EventLog`, RFC-0022 engine |
+| [`workflowbranch.tla`](workflowbranch.tla) · [checks](workflowbranch.checks) | Parallel-region protocol: concurrent branches over one CAS log, join discipline (unique, all-branches-ok), fail-fast, nothing-after-join | RFC-0022 phase 3 Parallel/Map |
+| [`workflowbackoff.tla`](workflowbackoff.tla) · [checks](workflowbackoff.checks) | Task reentry after Catch and retry timing | RFC-0022 workflow engine |
+| [`workflowresponse.tla`](workflowresponse.tla) · [checks](workflowresponse.checks) | Shutdown and timeout during HTTP response reads | RFC-0022 workflow engine |
+| [`workflowdelivery.tla`](workflowdelivery.tla) · [checks](workflowdelivery.checks) | Function delivery identity across replay and retry | RFC-0022 workflow engine |
+| [`workflowadvance.tla`](workflowadvance.tla) · [checks](workflowadvance.checks) | Choice and Catch cycles during replay | RFC-0022 workflow engine |
+| [`workflowpublish.tla`](workflowpublish.tla) · [checks](workflowpublish.checks) | Immediate workflow completion and large final results | RFC-0022 workflow engine |
+| [`workflowdeadline.tla`](workflowdeadline.tla) · [checks](workflowdeadline.checks) | Run deadline checks during quiet waits and status retries | RFC-0022 workflow engine |
+| [`workflowdispatch.tla`](workflowdispatch.tla) · [checks](workflowdispatch.checks) | Dispatch after cancellation and missing history during replay or retry | RFC-0022 workflow engine |
+| [`workflowstart.tla`](workflowstart.tla) · [checks](workflowstart.checks) | Start, missing Workflow and deletion races | RFC-0022 workflow engine |
+| [`workflowwait.tla`](workflowwait.tla) · [checks](workflowwait.checks) | Wait revisits before acknowledgment and replay after upgrade | RFC-0022 workflow engine |
+| [`workflowtimer.tla`](workflowtimer.tla) · [checks](workflowtimer.checks) | Timer delivery across cancellation, cleanup and lease expiry | RFC-0022 workflow engine |
+| [`workflowspill.tla`](workflowspill.tla) · [checks](workflowspill.checks) | Replay of large outputs after duplicate completions | RFC-0022 workflow engine |
+| [`workflowlate.tla`](workflowlate.tla) · [checks](workflowlate.checks) | Concurrent output and checkpoint writes during cleanup | RFC-0022 workflow engine |
+| [`workflowretention.tla`](workflowretention.tla) · [checks](workflowretention.checks) | Retention ties, stale listings and late finalizer cleanup | RFC-0022 workflow engine |
+| [`workflowregion.tla`](workflowregion.tla) · [checks](workflowregion.checks) | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
+| [`kafkaready.tla`](kafkaready.tla) · [checks](kafkaready.checks) | Kafka partition offsets at startup | MQ trigger |
+| [`mqshutdown.tla`](mqshutdown.tla) · [checks](mqshutdown.checks) | MQ consumer startup and shutdown during leadership loss | MQ trigger |
+| [`kedarepair.tla`](kedarepair.tla) · [checks](kedarepair.checks) | Missing KEDA resources and tenant removal | MQ trigger |
+| [`kedachild.tla`](kedachild.tla) · [checks](kedachild.checks) | KEDA resource ownership during trigger replacement and cleanup | MQ trigger |
+| [`mqconsumer.tla`](mqconsumer.tla) · [checks](mqconsumer.checks) | Consumer identity across retries and trigger replacement | MQ trigger |
+| [`mqstatus.tla`](mqstatus.tla) · [checks](mqstatus.checks) | Subscription status during provider handoff | MQ trigger |
+| [`cursoridentity.tla`](cursoridentity.tla) · [checks](cursoridentity.checks) | Topic cursor ownership during an upgrade | MQ trigger |
+| [`cursorretry.tla`](cursorretry.tla) · [checks](cursorretry.checks) | Topic cursor recovery after the last delivery | MQ trigger |
+| [`eventlogsub.tla`](eventlogsub.tla) · [checks](eventlogsub.checks) | Topic subscription: AppendAny publishers, overlapping consumers with a version-CAS KV cursor, poison→ErrorTopic, min-cursor retention | RFC-0027 statestore MQ provider |
+| [`purgeprogress.tla`](purgeprogress.tla) · [checks](purgeprogress.checks) | Concurrent cleanup of the last key after a worker stops | RFC-0023 State service |
+| [`purgemark.tla`](purgemark.tla) · [checks](purgemark.checks) | State cleanup racing with writes and a second worker | RFC-0023 State service |
+| [`stateindex.tla`](stateindex.tla) · [checks](stateindex.checks) | State API readiness and initial Function index | RFC-0023 State service |
+| [`statecleanup.tla`](statecleanup.tla) · [checks](statecleanup.checks) | State ownership checks before each purge page and finalizer release | RFC-0023 State service |
+| [`watchreplace.tla`](watchreplace.tla) · [checks](watchreplace.checks) | Replacement events during an informer relist | Controller, builder, workflow and versioning watches |
+| [`quota.tla`](quota.tla) · [checks](quota.checks) | Keyspace quota under concurrent writers: check-then-act vs atomic reserve+commit against a `MaxKeys` budget | RFC-0023 `statesvc` scoped KV quota (invariant S3) |
+| [`aliasgc.tla`](aliasgc.tla) · [checks](aliasgc.checks) | Retention-GC vs alias-create race: two-phase sweep, delete-time alias re-check | RFC-0025 versions/aliases GC (invariants V2/V3) |
+| [`endpointadmission.tla`](endpointadmission.tla) · [checks](endpointadmission.checks) | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
+| [`endpointreplay.tla`](endpointreplay.tla) · [checks](endpointreplay.checks) | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
+| [`poolhandoff.tla`](poolhandoff.tla) · [checks](poolhandoff.checks) | Slot assignment and cancellation during specialization | RFC-0002 executor |
+| [`poollifecycle.tla`](poollifecycle.tla) · [checks](poollifecycle.checks) | Pool size zero, runtime updates and delayed requests | Pool manager |
+| [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
+| [`envdispatch.tla`](envdispatch.tla) · [checks](envdispatch.checks) | Environment cache misses, update retries and name reuse | Executor |
+| [`imageadoption.tla`](imageadoption.tla) · [checks](imageadoption.checks) | Idle image Deployments after executor restart | RFC-0012 pool manager |
+| [`poolownership.tla`](poolownership.tla) · [checks](poolownership.checks) | Warm pod selection and idle OCI pool cleanup | Pool manager |
+| [`poolclaim.tla`](poolclaim.tla) · [checks](poolclaim.checks) | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
+| [`readyqueue.tla`](readyqueue.tla) · [checks](readyqueue.checks) | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| [`kafkaack.tla`](kafkaack.tla) · [checks](kafkaack.checks) | Kafka offset marking after output publication | Classic Kafka trigger |
+| [`watchlife.tla`](watchlife.tla) · [checks](watchlife.checks) | Kubernetes watch cancellation and reconnect | KubernetesWatchTrigger |
+| [`cronowner.tla`](cronowner.tla) · [checks](cronowner.checks) | Timer registration and queued delivery | Tenant removal, replacement and shutdown |
+| [`publisher.tla`](publisher.tla) · [checks](publisher.checks) | Webhook publisher worker handoff | Timer and Kubernetes watch triggers |
+| [`tenantreplay.tla`](tenantreplay.tla) · [checks](tenantreplay.checks) | Staged resources after transient list errors | Dynamic tenancy |
+| [`tenantrefresh.tla`](tenantrefresh.tla) · [checks](tenantrefresh.checks) | Tenant cache reads and membership publication | Dynamic tenancy |
+| [`routetenant.tla`](routetenant.tla) · [checks](routetenant.checks) | Tenant removal during route publication and mux rebuild | RFC-0013 |
+| [`bundle.tla`](bundle.tla) · [checks](bundle.checks) | Startup failure, worker cancellation and job completion | Fission bundle |
+| [`tooltenant.tla`](tooltenant.tla) · [checks](tooltenant.checks) | MCP tool withdrawal on tenant removal | RFC-0011 |
+| [`pooldefault.tla`](pooldefault.tla) · [checks](pooldefault.checks) | Default executor selection | Executor |
+| [`snapshotrefs.tla`](snapshotrefs.tla) · [checks](snapshotrefs.checks) | Configuration references unique to a snapshot | Executor |
+| [`deployrefresh.tla`](deployrefresh.tla) · [checks](deployrefresh.checks) | Configuration rollout target and concurrent edits | Container and newdeploy executors |
+| [`deploymarker.tla`](deploymarker.tla) · [checks](deploymarker.checks) | Configuration rollouts with equal numeric sums | Container and newdeploy executors |
+| [`configwatch.tla`](configwatch.tla) · [checks](configwatch.checks) | Secret and ConfigMap changes during leader election | Executor |
+| [`configadopt.tla`](configadopt.tla) · [checks](configadopt.checks) | Offline configuration changes during pool adoption | Executor |
+| [`refreshretry.tla`](refreshretry.tla) · [checks](refreshretry.checks) | Partial failures during a configuration refresh | Executor |
+| [`streamstart.tla`](streamstart.tla) · [checks](streamstart.checks) | Cold start deadlines for streaming requests | Router |
+| [`poolrotate.tla`](poolrotate.tla) · [checks](poolrotate.checks) | Configuration refresh across environments | Executor |
+| [`poolreplay.tla`](poolreplay.tla) · [checks](poolreplay.checks) | Repeated Function events after pod adoption | Pool manager |
+| [`kvfast.tla`](kvfast.tla) · [checks](kvfast.checks) | PostgreSQL writes without a TTL | Statestore |
+| [`kvrow.tla`](kvrow.tla) · [checks](kvrow.checks) | Key expiry during PostgreSQL row and insert conflicts | Statestore |
+| [`kvwait.tla`](kvwait.tla) · [checks](kvwait.checks) | Key expiry while waiting for a SQL connection | Statestore |
+| [`queuewait.tla`](queuewait.tla) · [checks](queuewait.checks) | Queue visibility during SQL connection waits | Statestore |
+| [`queuededup.tla`](queuededup.tla) · [checks](queuededup.checks) | Concurrent enqueue with one queue and key | Statestore |
+| [`dlqlookup.tla`](dlqlookup.tla) · [checks](dlqlookup.checks) | Dead-letter lookup during a store upgrade | Router |
+| [`dlqredrive.tla`](dlqredrive.tla) · [checks](dlqredrive.checks) | Batched dead-letter redrive and confirmed counts | CLI |
+| [`asyncattempts.tla`](asyncattempts.tla) · [checks](asyncattempts.checks) | Function attempt limits across worker loss and redrive | Router |
+| [`asynclease.tla`](asynclease.tla) · [checks](asynclease.checks) | Async delivery budget after a delayed lease reply | Router |
+| [`asyncscope.tla`](asyncscope.tla) · [checks](asyncscope.checks) | Async deduplication across resolved targets | Router |
+| [`asyncpin.tla`](asyncpin.tla) · [checks](asyncpin.checks) | Async delivery during a version route miss | Router |
+| [`archivelist.tla`](archivelist.tla) · [checks](archivelist.checks) | Archive listing during concurrent deletion | Storage service |
+| [`archiveput.tla`](archiveput.tla) · [checks](archiveput.checks) | Atomic local archive publication | Storage service and package CLI |
+| [`uploadretry.tla`](uploadretry.tla) · [checks](uploadretry.checks) | Upload retries and checksum identity | Fetcher and package CLI |
+| [`specfiles.tla`](specfiles.tla) · [checks](specfiles.checks) | Archive selection and cleanup | CLI spec apply |
+| [`specpaths.tla`](specpaths.tla) · [checks](specpaths.checks) | Portable archive declarations | CLI package create and spec apply |
+| [`zippublish.tla`](zippublish.tla) · [checks](zippublish.checks) | ZIP source selection and replacement | Fetcher and CLI |
+| [`archivereuse.tla`](archivereuse.tla) · [checks](archivereuse.checks) | Shared object selection | CLI spec apply |
+| [`archivedownload.tla`](archivedownload.tla) · [checks](archivedownload.checks) | Download integrity and competing writers | Storage service and client |
+| [`archiveprune.tla`](archiveprune.tla) · [checks](archiveprune.checks) | Archive cleanup during shutdown and Package creation | Storage service |
+| [`prunescope.tla`](prunescope.tla) · [checks](prunescope.checks) | Archive references across tenant namespaces | Storage service |
+| [`archiveref.tla`](archiveref.tla) · [checks](archiveref.checks) | Source and deployment archive references | Storage service |
+| [`s3scan.tla`](s3scan.tla) · [checks](s3scan.checks) | S3 archive selection and incomplete listings | Storage service |
+| [`coldowner.tla`](coldowner.tla) · [checks](coldowner.checks) | Function identity after pool specialization | Executor |
+| [`buildlog.tla`](buildlog.tla) · [checks](buildlog.checks) | Build log retention across builder and manager releases | Builder, builder manager |
+| [`wsevent.tla`](wsevent.tla) · [checks](wsevent.checks) | WebSocket holds across pod replacement and idle scans | Executor |
+| [`specializeretry.tla`](specializeretry.tla) · [checks](specializeretry.checks) | Executor and fetcher retries during runtime startup | Fetcher |
+| [`fetchrecovery.tla`](fetchrecovery.tla) · [checks](fetchrecovery.checks) | Recovery of interrupted fetches after container restart | Fetcher |
+| [`fetchstage.tla`](fetchstage.tla) · [checks](fetchstage.checks) | Overlapping archive downloads and publication | Fetcher |
+| [`buildfiles.tla`](buildfiles.tla) · [checks](buildfiles.checks) | Source staging and cleanup across concurrent build attempts | Builder, builder manager |
+| [`buildpipe.tla`](buildpipe.tla) · [checks](buildpipe.checks) | Builder output, cancellation and process exit | Builder |
+| [`pluginorder.tla`](pluginorder.tla) · [checks](pluginorder.checks) | Plugin discovery and alias precedence | CLI |
+| [`localwatch.tla`](localwatch.tla) · [checks](localwatch.checks) | Source notifications during startup and bursts | CLI, RFC-0018 |
+| [`localreload.tla`](localreload.tla) · [checks](localreload.checks) | Local reload staging, rollback and cleanup | CLI, RFC-0018 |
+| [`localbuilder.tla`](localbuilder.tla) · [checks](localbuilder.checks) | Local wrapper approval and image tag changes | CLI |
+| [`pkgcommand.tla`](pkgcommand.tla) · [checks](pkgcommand.checks) | CLI package updates, rebuilds and function references | CLI, RFC-0029 |
+| [`prebuilt.tla`](prebuilt.tla) · [checks](prebuilt.checks) | Recovery from a failed build with a prebuilt deployment | CLI and builder manager |
+| [`envroll.tla`](envroll.tla) · [checks](envroll.checks) | Partial image rollouts, retries and rollback | Newdeploy |
+| [`envscope.tla`](envscope.tla) · [checks](envscope.checks) | Environment references and runtime image changes | Builder manager, newdeploy and CLI |
+| [`pkgscope.tla`](pkgscope.tla) · [checks](pkgscope.checks) | Package references with an omitted namespace | Builder manager, versioning, executors and CLI |
+| [`pkgrollback.tla`](pkgrollback.tla) · [checks](pkgrollback.checks) | Interrupted deployment and rollback | Builder manager, RFC-0029 |
+| [`buildresult.tla`](buildresult.tla) · [checks](buildresult.checks) | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
+| [`aliasresult.tla`](aliasresult.tla) · [checks](aliasresult.checks) | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
+| [`canarystep.tla`](canarystep.tla) · [checks](canarystep.checks) | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
+| [`addressowner.tla`](addressowner.tla) · [checks](addressowner.checks) | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
+| [`toolstatus.tla`](toolstatus.tla) · [checks](toolstatus.checks) | MCP status retries after ownership changes | RFC-0011 |
+| [`toolname.tla`](toolname.tla) · [checks](toolname.checks) | MCP tool name conflicts and owner withdrawal | RFC-0011 |
+| [`triggerowner.tla`](triggerowner.tla) · [checks](triggerowner.checks) | HTTPTrigger replacement and stale reconciliation | RFC-0013 |
+| [`aliasrefresh.tla`](aliasrefresh.tla) · [checks](aliasrefresh.checks) | Sticky keys and replacement alias weights on both listeners | RFC-0013 and RFC-0025 |
+| [`aliasdrift.tla`](aliasdrift.tla) · [checks](aliasdrift.checks) | Environment changes during alias resolution | RFC-0025 |
+| [`aliasowner.tla`](aliasowner.tla) · [checks](aliasowner.checks) | Alias resolution across Function replacement | RFC-0025 |
+| [`toolqueue.tla`](toolqueue.tla) · [checks](toolqueue.checks) | MCP Function and alias event ordering | RFC-0025 |
+| [`toolalias.tla`](toolalias.tla) · [checks](toolalias.checks) | MCP tool withdrawal and alias fallback | RFC-0025 |
+| [`routeowner.tla`](routeowner.tla) · [checks](routeowner.checks) | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
+| [`claimcleanup.tla`](claimcleanup.tla) · [checks](claimcleanup.checks) | Failed specialization and Istio target cleanup | Pool manager |
+| [`podaddress.tla`](podaddress.tla) · [checks](podaddress.checks) | Pod ownership at adoption and address validation on a cache hit | Pool manager |
+| [`podpublish.tla`](podpublish.tla) · [checks](podpublish.checks) | Post-specialization writes during drain and pod replacement | RFC-0002 |
+| [`idledrain.tla`](idledrain.tla) · [checks](idledrain.checks) | Idle pod identity during drain and deletion | RFC-0002 |
+| [`executorsweep.tla`](executorsweep.tla) · [checks](executorsweep.checks) | Startup cleanup after a concurrent update or replacement | Executor reaper |
+| [`serviceadoption.tla`](serviceadoption.tla) · [checks](serviceadoption.checks) | Headless Service ownership after executor downtime | RFC-0002 and RFC-0025 |
+| [`versionservice.tla`](versionservice.tla) · [checks](versionservice.checks) | FunctionVersion retirement and headless Service cleanup | RFC-0025 pool manager |
+| [`servicepublish.tla`](servicepublish.tla) · [checks](servicepublish.checks) | Background Service publication during updates and deletion | RFC-0002 pool manager |
+| [`poolplacement.tla`](poolplacement.tla) · [checks](poolplacement.checks) | Tenant pod cleanup and Service ownership during deletion | Pool manager |
+| [`adoptpass.tla`](adoptpass.tla) · [checks](adoptpass.checks) | Executor adoption, orphan cleanup and startup cancellation | Executor |
+| [`routefamily.tla`](routefamily.tla) · [checks](routefamily.checks) | Executor readiness after Service address family changes | Executor |
+| [`routecheck.tla`](routecheck.tla) · [checks](routecheck.checks) | Dual-stack executor probe timeouts and recovery | Executor |
+| [`executorha.tla`](executorha.tla) · [checks](executorha.checks) | Executor rollout readiness and leader endpoint ownership | Executor |
+| [`warmhandoff.tla`](warmhandoff.tla) · [checks](warmhandoff.checks) | Provisioner shutdown and timer callbacks during an executor handoff | RFC-0026 |
+| [`warmup.tla`](warmup.tla) · [checks](warmup.checks) | Provisioner workers across disable and re-enable | RFC-0026 |
+| [`cpuscope.tla`](cpuscope.tla) · [checks](cpuscope.checks) | Pool CPU measurements after pod replacement | Pool manager |
+| [`podcleanup.tla`](podcleanup.tla) · [checks](podcleanup.checks) | Delayed deletion of specialized pods | Pool manager |
+| [`poolselector.tla`](poolselector.tla) · [checks](poolselector.checks) | Immutable selectors for plain and per-image pools | Pool manager |
+| [`pooldeployment.tla`](pooldeployment.tla) · [checks](pooldeployment.checks) | Pool Deployment updates, adoption and deletion | Pool manager |
+| [`poolenv.tla`](poolenv.tla) · [checks](poolenv.checks) | Consistent environment reads during specialization and deployment updates | Pool manager |
+| [`pooladopt.tla`](pooladopt.tla) · [checks](pooladopt.checks) | Restart adoption, pool ownership and concurrent specialization | Pool manager |
+| [`poolreap.tla`](poolreap.tla) · [checks](poolreap.checks) | Idle scan, concurrent traffic and address reuse | RFC-0002 executor |
+| [`deploymentcache.tla`](deploymentcache.tla) · [checks](deploymentcache.checks) | Address sharing and deletion of deployment cache entries | Newdeploy and container executors |
+| [`deployhit.tla`](deployhit.tla) · [checks](deployhit.checks) | Cached Service and Deployment identity | Container and newdeploy executors |
+| [`createrace.tla`](createrace.tla) · [checks](createrace.checks) | Concurrent creation of Services, Deployments and autoscalers | Container and newdeploy executors |
+| [`createrollback.tla`](createrollback.tla) · [checks](createrollback.checks) | Rollback after failed specialization | Container and newdeploy executors |
+| [`objectteardown.tla`](objectteardown.tla) · [checks](objectteardown.checks) | Deletion of a function or version | Container and newdeploy executors |
+| [`scalestart.tla`](scalestart.tla) · [checks](scalestart.checks) | Cold starts and concurrent scaling | Container and newdeploy executors |
+| [`idlescale.tla`](idlescale.tla) · [checks](idlescale.checks) | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
+| [`slicehandoff.tla`](slicehandoff.tla) · [checks](slicehandoff.checks) | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
+| [`poolwait.tla`](poolwait.tla) · [checks](poolwait.checks) | Queue admission and completion of the last pending specialization | RFC-0002 executor |
+| [`routerexit.tla`](routerexit.tla) · [checks](routerexit.checks) | Terminal router Pod evidence and concurrent admission reuse | Pool manager |
+| [`routerdrain.tla`](routerdrain.tla) · [checks](routerdrain.checks) | Listener drain, pending slot releases and manager deadline | Router |
+| [`tapbatch.tla`](tapbatch.tla) · [checks](tapbatch.checks) | Batched router liveness updates during an executor stall | Executor client |
+| [`slotconfirm.tla`](slotconfirm.tla) · [checks](slotconfirm.checks) | Lost address replies and confirmation timeouts | Executor and router |
+| [`poolrelease.tla`](poolrelease.tla) · [checks](poolrelease.checks) | Pool admission IDs, UnTap replay and address reuse | Executor and router |
+| [`routerprefix.tla`](routerprefix.tla) · [checks](routerprefix.checks) | Matched trigger prefixes and subtree separators | Router |
+| [`routerescape.tla`](routerescape.tla) · [checks](routerescape.checks) | Escaped path boundaries across retries | Router |
+| [`routerretry.tla`](routerretry.tla) · [checks](routerretry.checks) | Router retry, stream drain and UnTap ownership | Router |
+| [`addressdelivery.tla`](addressdelivery.tla) · [checks](addressdelivery.checks) | Local pool slot release and router handoff | Pool manager |
+| [`leaderreserve.tla`](leaderreserve.tla) · [checks](leaderreserve.checks) | Reservation ownership and rejection during leadership changes | Pool manager |
 
 ## Webhook certificate upgrades
 
@@ -1649,6 +1653,14 @@ The model permits one transient failure and checks the result when the worker fi
 It excludes permanent outages, lost queue entries on restart and delays in finalization.
 See `TestPoolPodControllerPodCleanup` and `TestCleanupRetiresQueuedService` for the corresponding worker tests.
 
+## Pool Environment snapshots
+
+`poolenv` checks that a specialization uses one Environment revision from pod selection through cache publication.
+An update can publish a new revision for the next request.
+Building a pod template must leave the shared Environment annotations intact.
+The model covers one update and one specialization.
+It assumes callers do not mutate a published Environment.
+
 ## Pool Deployment changes
 
 The `poolselector` model checks one Environment with a plain pool and two possible image hashes.
@@ -1885,8 +1897,11 @@ java -jar tla2tools.jar -deadlock -config eventlogsub.cfg eventlogsub.tla
 For offline checks, run `./hack/run-tlc.sh --jar /path/to/tla2tools.jar`.
 The script checks the local copy against the same SHA-256 digest as the download.
 For each `.tla` file it runs the `.cfg` file with the same base name.
-Register each negative configuration with its expected invariant in `hack/run-tlc.sh`.
-The runner reads that list before starting TLC and uses a separate state directory for each configuration.
+For each model with negative controls, add a matching `.checks` file.
+Each line names a configuration without its extension and the invariant that must fail.
+For example, `endpointadmission.checks` contains `endpointadmission-reset:A1PodLimit`.
+Keep the model name before the first hyphen.
+The runner reads the control files before starting TLC and uses a separate state directory for each configuration.
 The script fails if a configuration has no result in the new trace directory.
 You can combine `--jar` with `--specular` and `--trace-dir`.
 
@@ -2422,4 +2437,5 @@ are **expected to fail** — each documents why a guard exists:
 
 ## CI
 
+Specular is optional and runs locally.
 The `tlc` job checks all guarded configurations and requires each negative control to fail on its named invariant.

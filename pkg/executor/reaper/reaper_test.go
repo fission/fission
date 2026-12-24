@@ -220,3 +220,32 @@ func TestCleanupOrphanedConcurrentChange(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanupDeploymentsContinuesAfterConflict(t *testing.T) {
+	t.Parallel()
+	first := &appsv1.Deployment{ObjectMeta: metaWithAnnotation("a-pool", "old")}
+	second := &appsv1.Deployment{ObjectMeta: metaWithAnnotation("b-pool", "old")}
+	first.UID, first.ResourceVersion = "first", "11"
+	second.UID, second.ResourceVersion = "second", "22"
+	client := fake.NewClientset(first, second)
+	var calls []string
+	client.PrependReactor("delete", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		action, ok := a.(k8stesting.DeleteAction)
+		require.True(t, ok)
+		calls = append(calls, action.GetName())
+		opts := action.GetDeleteOptions()
+		assert.Equal(t, delOpt.PropagationPolicy, opts.PropagationPolicy)
+		if action.GetName() == first.Name {
+			assert.Equal(t, &metav1.Preconditions{UID: &first.UID, ResourceVersion: &first.ResourceVersion}, opts.Preconditions)
+			return true, nil, k8serrors.NewConflict(a.GetResource().GroupResource(), first.Name, assert.AnError)
+		}
+		assert.Equal(t, &metav1.Preconditions{UID: &second.UID, ResourceVersion: &second.ResourceVersion}, opts.Preconditions)
+		return false, nil, nil
+	})
+	require.NoError(t, CleanupDeployments(t.Context(), logr.Discard(), client, "cur", metav1.ListOptions{}))
+	assert.Equal(t, []string{first.Name, second.Name}, calls)
+	remaining, err := client.AppsV1().Deployments(reaperNS).List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, remaining.Items, 1)
+	assert.Equal(t, first.UID, remaining.Items[0].UID)
+}

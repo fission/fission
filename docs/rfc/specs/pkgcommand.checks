@@ -1,0 +1,5 @@
+pkgcommand-owner:CurrentTarget
+pkgcommand-generation:CurrentTarget
+pkgcommand-failed:CurrentTarget
+pkgcommand-ref:CurrentTarget
+pkgcommand-conflict:CurrentTarget

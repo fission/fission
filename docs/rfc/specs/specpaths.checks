@@ -1,0 +1,4 @@
+specpaths-checkparent:Boundary
+specpaths-relative:Portable
+specpaths-reuse:Unique
+specpaths-literalroot:Correct

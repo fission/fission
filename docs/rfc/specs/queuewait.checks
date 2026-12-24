@@ -1,0 +1,5 @@
+queuewait-lookup:Visible
+queuewait-enqueue:FullWindow
+queuewait-lease:FullWindow
+queuewait-nack:FullWindow
+queuewait-row:FullWindow

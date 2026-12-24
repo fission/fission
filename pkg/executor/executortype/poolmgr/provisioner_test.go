@@ -1733,7 +1733,9 @@ func TestProvisionerCleanupRetry(t *testing.T) {
 			failOnce := true
 			kube := k8sfake.NewClientset(a, b)
 			kube.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-				if failOnce && action.(k8stesting.PatchAction).GetName() == "a" {
+				patch, ok := action.(k8stesting.PatchAction)
+				require.True(t, ok)
+				if failOnce && patch.GetName() == "a" {
 					failOnce = false
 					return true, nil, failure
 				}

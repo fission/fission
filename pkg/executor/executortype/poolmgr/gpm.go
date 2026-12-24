@@ -1326,16 +1326,21 @@ func (gpm *GenericPoolManager) NoActiveConnectionEventChecker(ctx context.Contex
 }
 
 func (gpm *GenericPoolManager) watchWebsocketEvents(ctx context.Context, kubeClient kubernetes.Interface, reason string) error {
-	apply := func(obj any) {
-		if event, ok := obj.(*apiv1.Event); ok && event.Reason == reason {
+	apply := func(event *apiv1.Event) {
+		if event.Reason == reason {
 			gpm.fsCache.ApplyWebsocketEvent(event)
 		}
 	}
 	var wg wait.Group
 	for _, informer := range utils.GetInformerEventChecker(kubeClient, reason) {
-		_, err := informer.AddEventHandler(k8sCache.ResourceEventHandlerFuncs{
+		indexed, ok := informer.(k8sCache.SharedIndexInformer)
+		if !ok {
+			return fmt.Errorf("expected an indexed informer for %s, got %T", reason, informer)
+		}
+		events := k8sCache.NewTypedSharedIndexInformer[*apiv1.Event](indexed)
+		_, err := events.AddTypedEventHandler(k8sCache.TypedResourceEventHandlerFuncs[*apiv1.Event]{
 			AddFunc:    apply,
-			UpdateFunc: func(_, obj any) { apply(obj) },
+			UpdateFunc: func(_, event *apiv1.Event) { apply(event) },
 		})
 		if err != nil {
 			return err

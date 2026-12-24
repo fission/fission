@@ -163,12 +163,12 @@ func TestAdmissionRoundTrip(t *testing.T) {
 				t.Parallel()
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == "/v2/unTapService" {
-						var body map[string]any
+						var body map[string]json.RawMessage
 						assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 						if want == "" {
 							assert.NotContains(t, body, "AdmissionID")
 						} else {
-							assert.Equal(t, want, body["AdmissionID"])
+							assert.JSONEq(t, `"`+want+`"`, string(body["AdmissionID"]))
 						}
 						return
 					}

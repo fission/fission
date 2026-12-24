@@ -1,0 +1,2 @@
+workflowresponse-stop:W22ShutdownReplay
+workflowresponse-deadline:W23CatchTimeout

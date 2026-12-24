@@ -1,0 +1,4 @@
+podaddress-stamp:StampObserved
+podaddress-uid:RouteObserved
+podaddress-host:ExactAddress
+podaddress-port:ExactAddress

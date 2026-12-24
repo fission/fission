@@ -20,10 +20,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/router/asyncinvoke"
@@ -364,11 +367,9 @@ func scrapeCounterSum(t *testing.T, ctx context.Context, f *framework.Framework,
 // zero-drift gate: fission_router_route_resync_drift_total must not move
 // for a routine alias repoint -- a nonzero delta means the router's
 // incremental route table (RFC-0013) missed a watch event and had to
-// self-heal via the periodic resync, which should never happen in healthy
-// operation regardless of what else is running concurrently in the suite.
+// self-heal via the periodic resync. The counter covers every route, so run
+// this test before parallel cases can change unrelated routes.
 func TestAliasInvokeAndRepoint(t *testing.T) {
-	t.Parallel()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
@@ -506,9 +507,8 @@ func TestAliasWeightedTrafficSplit(t *testing.T) {
 // wall-clock (a handful of seconds), specifically so the reaper can never
 // race the assertion either way.
 func TestAliasRollbackWarmth(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	// As in TestAliasInvokeAndRepoint, isolate the router-wide drift counter.
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -562,16 +562,30 @@ func TestAliasRollbackWarmth(t *testing.T) {
 
 	// --- subtest 7: internal-route repoint after rollback ---
 	t.Run("internal_route_reflects_rollback", func(t *testing.T) {
-		internalPath := "/fission-function/" + af.FnName + ":" + af.AliasName
+		internalPath := utils.UrlForFunctionRef(af.FnName, af.ns.Name, af.AliasName)
 		start := time.Now()
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			status, body, err := f.Router(t).Get(ctx, internalPath)
-			if !assert.NoError(c, err) {
-				return
+		router := f.Router(t)
+		attempts := 0
+		err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(pollCtx context.Context) (bool, error) {
+			// One stalled port-forward must not consume the entire rollback window.
+			attempts++
+			attemptCtx, cancel := context.WithTimeout(pollCtx, 2*time.Second)
+			defer cancel()
+			var connected, written, responded atomic.Bool
+			trace := &httptrace.ClientTrace{
+				GotConn:              func(httptrace.GotConnInfo) { connected.Store(true) },
+				WroteRequest:         func(info httptrace.WroteRequestInfo) { written.Store(info.Err == nil) },
+				GotFirstResponseByte: func() { responded.Store(true) },
 			}
-			assert.Equal(c, http.StatusOK, status)
-			assert.Contains(c, body, "rollback-marker-v1")
-		}, 10*time.Second, 50*time.Millisecond)
+			status, body, err := router.Get(httptrace.WithClientTrace(attemptCtx, trace), internalPath)
+			if err == nil && status == http.StatusOK && strings.Contains(body, "rollback-marker-v1") {
+				return true, nil
+			}
+			t.Logf("rollback GET %q attempt=%d connected=%t written=%t responseStarted=%t status=%d body=%.200q error=%v",
+				internalPath, attempts, connected.Load(), written.Load(), responded.Load(), status, body, err)
+			return false, nil
+		})
+		require.NoErrorf(t, err, "rollback GET %q failed after %d attempts", internalPath, attempts)
 		t.Logf("internal :%s route reflected the rollback within %s of the check starting (the `fn rollback --wait` above already blocked for CRD-level resolution)", af.AliasName, time.Since(start))
 	})
 }

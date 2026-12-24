@@ -110,6 +110,13 @@ func TestVersionedSpecialize(t *testing.T) {
 
 	live := ns.GetFunction(t, ctx, fnName)
 
+	// Pin v1 before the first release. Waiting for both Services and pods
+	// can take longer than the idle timeout, after which the reaper removes
+	// the served label and the pod cannot pass the readiness check.
+	out := ns.CLICaptureStdout(t, ctx, "alias", "create",
+		"--name", aliasName, "--function", fnName, "--version", v1Name)
+	require.Contains(t, out, aliasName)
+
 	// --- direct-specialize both versions via the executor ---
 	// versioning.VersionedFunction projects live onto each snapshot the way
 	// phase-3 router resolution will: same Function identity (name, UID),
@@ -188,7 +195,21 @@ func TestVersionedSpecialize(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return utils.ReadyAndRunningPodsFilter(pods), nil
+		ready := utils.ReadyAndRunningPodsFilter(pods)
+		if requireServed && len(ready) == 0 {
+			all, err := f.KubeClient().CoreV1().Pods(ns.Name).List(ctx, metav1.ListOptions{
+				LabelSelector: labels.Set{fv1.FUNCTION_UID: string(live.UID)}.AsSelector().String(),
+			})
+			if err == nil {
+				for i := range all.Items {
+					pod := &all.Items[i]
+					t.Logf("waiting for generation %d, pod %s generation=%s served=%s phase=%s ready=%t terminating=%t",
+						gen, pod.Name, pod.Labels[fv1.FUNCTION_GENERATION], pod.Labels[fv1.SERVED_LABEL],
+						pod.Status.Phase, utils.IsReadyPod(pod), pod.DeletionTimestamp != nil)
+				}
+			}
+		}
+		return ready, nil
 	}
 
 	// assertVersionPodEventually polls until at least one served pod for
@@ -206,11 +227,6 @@ func TestVersionedSpecialize(t *testing.T) {
 	}
 	assertVersionPodEventually(v1.Spec.FunctionGeneration, v1Name)
 	assertVersionPodEventually(v2.Spec.FunctionGeneration, v2Name)
-
-	// --- warm-retention leg: alias v1, starve it of traffic, assert it survives ---
-	out := ns.CLICaptureStdout(t, ctx, "alias", "create",
-		"--name", aliasName, "--function", fnName, "--version", v1Name)
-	assert.Contains(t, out, aliasName)
 
 	// touchV2 refreshes v2's pool-cache Atime via /v2/tapServices -- the
 	// router's real RFC-0002 keep-alive path for a pod it is holding through

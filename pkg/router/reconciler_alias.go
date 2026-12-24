@@ -6,6 +6,8 @@ package router
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -13,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/versioning"
 )
 
 // functionAliasReconciler and functionVersionReconciler are the RFC-0025
@@ -71,9 +74,9 @@ func (r *functionAliasReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // functionVersionReconciler reconciles one FunctionVersion into the route
 // table's materialized `:<version>` internal route.
 type functionVersionReconciler struct {
-	logger logr.Logger
-	client client.Client
-	ts     *HTTPTriggerSet
+	apiReader client.Reader
+	client    client.Client
+	ts        *HTTPTriggerSet
 }
 
 func (r *functionVersionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -91,5 +94,20 @@ func (r *functionVersionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	_, err := r.ts.applyVersionIncremental(ctx, v)
-	return ctrl.Result{}, err
+	if !errors.Is(err, errFunctionNotFound) {
+		return ctrl.Result{}, err
+	}
+
+	// The version watch can overtake the Function watch. A Function event
+	// refreshes aliases but does not replay immutable versions. Check the
+	// owner directly only on a miss, and never publish from this read.
+	owner := &fv1.Function{}
+	key := client.ObjectKey{Namespace: v.Namespace, Name: v.Spec.FunctionName}
+	if err := r.apiReader.Get(ctx, key, owner); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if owner.DeletionTimestamp != nil || !versioning.OwnedBy(v, owner) {
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{RequeueAfter: 250 * time.Millisecond}, nil
 }

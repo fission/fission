@@ -1,0 +1,4 @@
+poolreap-cleanup:R2SamePod
+poolreap-busy:R1NoBusyEviction
+poolreap-reuse:R2SamePod
+poolreap-split:R3IdleAtEviction

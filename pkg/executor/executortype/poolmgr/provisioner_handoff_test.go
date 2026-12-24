@@ -103,7 +103,8 @@ func TestProvisionerInvalidatesFiredTimer(t *testing.T) {
 				})
 				block := make(chan struct{})
 				var started atomic.Bool
-				client := p.fissionClient.(*fClient.Clientset)
+				client, isFake := p.fissionClient.(*fClient.Clientset)
+				require.True(t, isFake)
 				client.PrependReactor("get", "functions", func(k8stesting.Action) (bool, runtime.Object, error) {
 					started.Store(true)
 					<-block
@@ -166,7 +167,8 @@ func TestProvisionerJoinsFiredCallback(t *testing.T) {
 		p.config.ReconcileInterval = 24 * time.Hour
 		block := make(chan struct{})
 		var intercept, reading atomic.Bool
-		client := p.fissionClient.(*fClient.Clientset)
+		client, isFake := p.fissionClient.(*fClient.Clientset)
+		require.True(t, isFake)
 		client.PrependReactor("get", "functions", func(k8stesting.Action) (bool, runtime.Object, error) {
 			if !intercept.Load() {
 				return false, nil, nil

@@ -574,16 +574,6 @@ func runQueue(t *testing.T, newCaps Factory) {
 		require.Empty(t, l)
 	})
 
-	t.Run("DedupCollapse", func(t *testing.T) {
-		q := queueOrSkip(t, newCaps)
-		ctx := t.Context()
-		id1, err := q.Enqueue(ctx, "cq", statestore.Message{Body: []byte("m")}, statestore.EnqueueOptions{DedupKey: "d"})
-		require.NoError(t, err)
-		id2, err := q.Enqueue(ctx, "cq", statestore.Message{Body: []byte("m")}, statestore.EnqueueOptions{DedupKey: "d"})
-		require.NoError(t, err)
-		require.Equal(t, id1, id2)
-	})
-
 	t.Run("ConcurrentDedup", func(t *testing.T) {
 		q := queueOrSkip(t, newCaps)
 		ctx := t.Context()
@@ -623,6 +613,16 @@ func runQueue(t *testing.T, newCaps Factory) {
 		next, err := q.Enqueue(ctx, name, statestore.Message{}, opts)
 		require.NoError(t, err)
 		assert.NotEqual(t, ids[0], next)
+	})
+
+	t.Run("DedupCollapse", func(t *testing.T) {
+		q := queueOrSkip(t, newCaps)
+		ctx := t.Context()
+		id1, err := q.Enqueue(ctx, "cq", statestore.Message{Body: []byte("m")}, statestore.EnqueueOptions{DedupKey: "d"})
+		require.NoError(t, err)
+		id2, err := q.Enqueue(ctx, "cq", statestore.Message{Body: []byte("m")}, statestore.EnqueueOptions{DedupKey: "d"})
+		require.NoError(t, err)
+		require.Equal(t, id1, id2)
 	})
 
 	t.Run("DeadLetterByID", func(t *testing.T) {

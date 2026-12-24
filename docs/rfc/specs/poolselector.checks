@@ -1,0 +1,4 @@
+poolselector-mutable:Immutable
+poolselector-overlap:Isolated
+poolselector-legacy:Immutable
+poolselector-hash:Routing

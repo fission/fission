@@ -795,3 +795,12 @@ func TestPackageReplacementTrigger(t *testing.T) {
 		assert.True(t, buildTriggerPredicate().Update(event.UpdateEvent{ObjectOld: old, ObjectNew: next}), "replacement status %q", status)
 	}
 }
+
+func TestSourceFilename(t *testing.T) {
+	t.Parallel()
+	longName := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+	name := sourceFilename(longName)
+	assert.LessOrEqual(t, len(name)+len("-abcdef"), 255)
+	assert.LessOrEqual(t, len(name)+len(".tmp"), 255)
+	assert.NotEqual(t, name, sourceFilename(longName))
+}

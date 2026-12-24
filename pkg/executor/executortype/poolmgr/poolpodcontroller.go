@@ -87,7 +87,7 @@ func IsPodActive(p *v1.Pod) bool {
 // pods must SURVIVE: they are already specialized, their runtime is current,
 // and deleting them is precisely the warm-pod kill that made every upgrade
 // drop ~4% of poolmgr requests (mechanism B in the RFC-0028 gate work).
-// The ENVIRONMENT_GENERATION template label is what tells the two apart.
+// The ENVIRONMENT_RUNTIME_HASH template label is what tells the two apart.
 //
 // Errors propagate (-> controller-runtime backoff requeue): a transient API
 // failure while deciding must retry, not silently drop a legitimate cleanup.
@@ -97,14 +97,19 @@ func (p *PoolPodController) processRS(ctx context.Context, rs *apps.ReplicaSet) 
 	}
 	logger := p.logger.WithValues("rs", rs.Name, "namespace", rs.Namespace)
 	logger.V(1).Info("replica set has zero replica count")
-	// List all specialized pods born from this template (the RS selector
-	// includes pod-template-hash; managed=false overrides to specialized).
-	// Keep match expressions such as the plain pool's image exclusion.
+	// An executor roll can leave specialized pods on an earlier ReplicaSet
+	// that is already at zero and will never scale down again. Include those
+	// candidates within the same pool, retaining image match expressions.
 	selector := rs.Spec.Selector.DeepCopy()
 	if selector == nil || selector.MatchLabels["managed"] != "true" {
 		return nil
 	}
 	selector.MatchLabels["managed"] = "false"
+	template := selector.MatchLabels[apps.DefaultDeploymentUniqueLabelKey]
+	birthHash := rs.Spec.Template.Labels[fv1.ENVIRONMENT_RUNTIME_HASH]
+	if template != "" && birthHash != "" && selector.MatchLabels[fv1.ENVIRONMENT_UID] != "" {
+		delete(selector.MatchLabels, apps.DefaultDeploymentUniqueLabelKey)
+	}
 	specialized, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		logger.Error(err, "Failed to parse label selector")
@@ -117,18 +122,23 @@ func (p *PoolPodController) processRS(ctx context.Context, rs *apps.ReplicaSet) 
 	if len(podList.Items) == 0 {
 		return nil
 	}
-	clean, err := p.shouldCleanupForRS(ctx, rs, logger)
+	scope, err := p.cleanupScopeForRS(ctx, rs)
 	if err != nil {
 		return err
 	}
-	if !clean {
+	if scope == keepPods {
 		logger.Info("pool RS rolled without an environment change; keeping specialized pods",
 			"numPods", len(podList.Items))
 		return nil
 	}
-	logger.Info("specialized pods identified for cleanup with RS", "numPods", len(podList.Items))
 	for i := range podList.Items {
 		pod := &podList.Items[i]
+		// Teardown is specific to this ReplicaSet. A runtime change also
+		// retires earlier templates born with that same obsolete runtime.
+		if template != "" && pod.Labels[apps.DefaultDeploymentUniqueLabelKey] != template &&
+			(scope != retireRuntime || pod.Labels[fv1.ENVIRONMENT_RUNTIME_HASH] != birthHash) {
+			continue
+		}
 		if !IsPodActive(pod) {
 			continue
 		}
@@ -137,12 +147,18 @@ func (p *PoolPodController) processRS(ctx context.Context, rs *apps.ReplicaSet) 
 	return nil
 }
 
-// shouldCleanupForRS decides teardown-or-env-change (clean) vs
-// executor-side-roll (keep) for a zero-replica pool RS.
-func (p *PoolPodController) shouldCleanupForRS(ctx context.Context, rs *apps.ReplicaSet, logger logr.Logger) (bool, error) {
+type rsCleanupScope int
+
+const (
+	keepPods rsCleanupScope = iota
+	retireReplicaSet
+	retireRuntime
+)
+
+func (p *PoolPodController) cleanupScopeForRS(ctx context.Context, rs *apps.ReplicaSet) (rsCleanupScope, error) {
 	ownerRef := metav1.GetControllerOf(rs)
 	if ownerRef == nil || !strings.EqualFold(ownerRef.Kind, "Deployment") {
-		return true, nil // orphan RS: legacy behavior
+		return retireReplicaSet, nil // orphan RS: legacy behavior
 	}
 	// Direct client, deliberately: the executor Manager cache's Deployment
 	// watch is label-bounded to newdeploy/container, so a cache Get of a
@@ -150,20 +166,20 @@ func (p *PoolPodController) shouldCleanupForRS(ctx context.Context, rs *apps.Rep
 	// would read as "teardown" and delete pods that must survive.
 	dep, err := p.kubernetesClient.AppsV1().Deployments(rs.Namespace).Get(ctx, ownerRef.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return true, nil // owner gone: pool destroyed
+		return retireReplicaSet, nil // owner gone: pool destroyed
 	}
 	if err != nil {
-		return false, fmt.Errorf("get pool Deployment %s/%s: %w", rs.Namespace, ownerRef.Name, err)
+		return keepPods, fmt.Errorf("get pool Deployment %s/%s: %w", rs.Namespace, ownerRef.Name, err)
 	}
 	if dep.DeletionTimestamp != nil || dep.UID != ownerRef.UID {
-		return true, nil // owner deleting, or a new Deployment reused the name
+		return retireReplicaSet, nil // owner deleting, or a new Deployment reused the name
 	}
 
 	// The owner is a live pool mid-roll. Recycle iff the ENVIRONMENT moved.
 	tmpl := rs.Spec.Template.Labels
 	envName, envNS := tmpl[fv1.ENVIRONMENT_NAME], tmpl[fv1.ENVIRONMENT_NAMESPACE]
 	if envName == "" || envNS == "" {
-		return true, nil // unrecognized template shape: legacy behavior
+		return retireReplicaSet, nil // unrecognized template shape: legacy behavior
 	}
 	env := &fv1.Environment{}
 	err = p.gpm.crClient.Get(ctx, client.ObjectKey{Namespace: envNS, Name: envName}, env)
@@ -174,19 +190,19 @@ func (p *PoolPodController) shouldCleanupForRS(ctx context.Context, rs *apps.Rep
 		// NotFound for an object that exists).
 		if _, aerr := p.gpm.fissionClient.CoreV1().Environments(envNS).Get(ctx, envName, metav1.GetOptions{}); aerr != nil {
 			if apierrors.IsNotFound(aerr) {
-				return true, nil // env genuinely gone: teardown
+				return retireReplicaSet, nil // env genuinely gone: teardown
 			}
-			return false, fmt.Errorf("verify environment %s/%s uncached: %w", envNS, envName, aerr)
+			return keepPods, fmt.Errorf("verify environment %s/%s uncached: %w", envNS, envName, aerr)
 		}
 		// Requeue via error, deliberately: the RS reconciler is registered
 		// with GenerationChangedPredicate, so a settled zero-replica RS emits
 		// no further events and returning (false, nil) here would FORGET the
 		// decision — stale-runtime pods would keep serving until the executor
 		// next restarts. The error path is the only re-visit mechanism.
-		return false, fmt.Errorf("environment %s/%s NotFound in cache but live in API server (stale cache); requeueing the decision", envNS, envName)
+		return keepPods, fmt.Errorf("environment %s/%s NotFound in cache but live in API server (stale cache); requeueing the decision", envNS, envName)
 	}
 	if err != nil {
-		return false, fmt.Errorf("get environment %s/%s: %w", envNS, envName, err)
+		return keepPods, fmt.Errorf("get environment %s/%s: %w", envNS, envName, err)
 	}
 	if _, hasHash := tmpl[fv1.ENVIRONMENT_RUNTIME_HASH]; !hasHash {
 		// Pre-label RS (born under a release without the hash label): KEEP,
@@ -208,13 +224,22 @@ func (p *PoolPodController) shouldCleanupForRS(ctx context.Context, rs *apps.Rep
 		// (RELEASES.md): a pre-label pod whose environment changed while the
 		// executor was down is recycled by the idle reaper or the next
 		// function update rather than here.
-		return false, nil
+		return keepPods, nil
 	}
 	// Recycle iff the template's birth runtime is no longer the live one: a
 	// same-name recreate, or an env change that touched the template inputs.
 	// Shared with the adopt pass (envLabelsMatchLiveEnv) so the two paths
 	// cannot disagree about which pods deserve to live.
-	return !envLabelsMatchLiveEnv(tmpl, env), nil
+	if envLabelsMatchLiveEnv(tmpl, env) {
+		return keepPods, nil
+	}
+	// A delayed event can arrive after a rollback. Never extend cleanup
+	// to sibling templates while the Deployment still uses this runtime.
+	current := dep.Spec.Template.Labels[fv1.ENVIRONMENT_RUNTIME_HASH]
+	if current == "" || current == tmpl[fv1.ENVIRONMENT_RUNTIME_HASH] {
+		return retireReplicaSet, nil
+	}
+	return retireRuntime, nil
 }
 
 // cleanupSpecializedPodsForEnv enqueues an environment's specialized pods for

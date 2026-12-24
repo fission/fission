@@ -1,0 +1,6 @@
+kvwait-update:LiveCAS
+kvwait-delete:LiveCAS
+kvwait-create:CreateExpired
+kvwait-list:ListLive
+kvwait-overwrite:Restart
+kvwait-ttl:FullTTL

@@ -6,6 +6,7 @@ package client
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -117,5 +118,35 @@ func TestUploadReaderSizeChanged(t *testing.T) {
 	for _, size := range []int64{2, 4} {
 		_, err := MakeClient(server.URL, nil).UploadReader(t.Context(), "file", strings.NewReader("abc"), size, nil)
 		require.ErrorContains(t, err, "archive size changed")
+	}
+}
+
+func TestUploadWithChecksum(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		response string
+	}{
+		{"valid ID", `{"id":"file-1"}`},
+		{"missing ID", `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, tc.response)
+			}))
+			t.Cleanup(server.Close)
+			c := MakeClient(server.URL, nil)
+			id, sum, err := UploadWithChecksum(t.Context(), c, "archive", strings.NewReader("abc"), 3)
+			if tc.response == "{}" {
+				require.ErrorContains(t, err, "missing archive ID")
+				assert.Empty(t, id)
+				assert.Zero(t, sum)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "file-1", id)
+			assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte("abc"))), sum.Sum)
+		})
 	}
 }

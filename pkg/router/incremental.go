@@ -546,12 +546,9 @@ func (ts *HTTPTriggerSet) deleteAliasIncremental(ctx context.Context, key types.
 	return errors.Join(err, cascadeErr)
 }
 
-// applyVersionIncremental upserts (or, if the live function is gone, drops)
-// the materialized `:<version>` internal route for one FunctionVersion. No
-// trigger cascade: a trigger pinned directly to a Version resolves through
-// the live-function index (see referencedFunctions), so a FunctionVersion
-// create event is picked up by the periodic resync — `:<version>` routes
-// exist for direct/rollback-warm invocation, not to gate trigger admission.
+// applyVersionIncremental updates the internal version route. Report a missing
+// dependency after removing the stale route so the event reconciler can
+// distinguish informer lag from an orphaned version.
 func (ts *HTTPTriggerSet) applyVersionIncremental(ctx context.Context, v *fv1.FunctionVersion) (routetable.ApplyResult, error) {
 	key := internalKeyForVersion(v)
 	fn, err := ts.resolver.resolveVersion(ctx, v.Namespace, v.Spec.FunctionName, v.Name)
@@ -563,7 +560,7 @@ func (ts *HTTPTriggerSet) applyVersionIncremental(ctx context.Context, v *fv1.Fu
 				ts.signalMaterialize()
 			}
 			ts.updateRoutesGauge()
-			return res, nil
+			return res, err
 		}
 		return routetable.NoChange, err
 	}
@@ -867,6 +864,15 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	}
 
 	drift := 0
+	// The counter covers every route. Keep a bounded sample so operators
+	// can identify which objects changed during a resync.
+	var examples []string
+	recordDrift := func(kind string, key types.NamespacedName) {
+		drift++
+		if !initial && len(examples) < 3 {
+			examples = append(examples, kind+" "+key.String())
+		}
+	}
 	var errs error
 
 	// Functions first so trigger resolution sees fresh internal routes.
@@ -885,7 +891,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 			return ts.buildInternalFunctionHandler(fn, fnTimeout)
 		})
 		if res != routetable.NoChange {
-			drift++
+			recordDrift("function", key)
 			if res == routetable.ShapeChanged {
 				ts.signalMaterialize()
 			}
@@ -909,7 +915,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 			continue
 		}
 		if res != routetable.NoChange {
-			drift++
+			recordDrift("alias", types.NamespacedName{Namespace: alias.Namespace, Name: alias.Name})
 		}
 	}
 	liveVersionKeys := make(map[routetable.InternalKey]struct{}, len(versionList.Items))
@@ -920,12 +926,12 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 		}
 		liveVersionKeys[internalKeyForVersion(v)] = struct{}{}
 		res, err := ts.applyVersionIncremental(ctx, v)
-		if err != nil {
+		if err != nil && !errors.Is(err, errFunctionNotFound) {
 			errs = errors.Join(errs, err)
 			continue
 		}
 		if res != routetable.NoChange {
-			drift++
+			recordDrift("version", types.NamespacedName{Namespace: v.Namespace, Name: v.Name})
 		}
 	}
 
@@ -942,7 +948,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 				continue
 			}
 			if ts.routeTable.DeleteFunction(key) == routetable.ShapeChanged {
-				drift++
+				recordDrift("removed function", key.NamespacedName)
 				ts.signalMaterialize()
 			}
 			continue
@@ -983,7 +989,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 			continue
 		}
 		if ts.routeTable.DeleteFunction(key) == routetable.ShapeChanged {
-			drift++
+			recordDrift("removed alias or version", types.NamespacedName{Namespace: key.Namespace, Name: key.Suffix})
 			ts.signalMaterialize()
 		}
 	}
@@ -1001,7 +1007,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 			continue
 		}
 		if res != routetable.NoChange {
-			drift++
+			recordDrift("trigger", types.NamespacedName{Namespace: trigger.Namespace, Name: trigger.Name})
 		}
 	}
 	for uid, key := range ts.routeTable.PublicTriggers() {
@@ -1023,7 +1029,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 			continue
 		}
 		if ts.routeTable.DeleteTrigger(uid) == routetable.ShapeChanged {
-			drift++
+			recordDrift("removed trigger", key)
 			ts.signalMaterialize()
 		}
 	}
@@ -1031,7 +1037,7 @@ func (ts *HTTPTriggerSet) resync(ctx context.Context, initial bool) (int, error)
 	ts.updateRoutesGauge()
 	if !initial && drift > 0 {
 		resyncDrift.Add(ctx, int64(drift))
-		ts.logger.Info("route table resync corrected drift (a watch event was missed)", "corrections", drift)
+		ts.logger.Info("route table resync corrected drift (a watch event was missed)", "corrections", drift, "examples", examples)
 	}
 	return drift, errs
 }
