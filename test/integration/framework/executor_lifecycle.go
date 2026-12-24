@@ -86,9 +86,9 @@ func (f *Framework) RequireExecutorCan(t *testing.T, ctx context.Context, verb, 
 // container and rolls the pod. The patch mutates the pod template (and bumps a
 // restartedAt annotation), so it always triggers a rollout — even when the
 // value is unchanged. It returns the Deployment generation produced by the
-// patch (pass it to WaitForExecutorRollout) and a best-effort restore func that
+// patch (pass it to WaitForExecutorRollout) and a restore func that
 // reverts both the variable and the Deployment strategy to what they were
-// before the patch.
+// before the patch. It waits for the restored Deployment to become available.
 //
 // This is how a serial test exercises startup-only executor behaviour such as
 // ADOPT_EXISTING_RESOURCES: flip the env var, wait for the new pod, assert.
@@ -112,23 +112,21 @@ func (f *Framework) SetExecutorEnv(t *testing.T, ctx context.Context, key, value
 	oldStrategy, err := json.Marshal(dep.Spec.Strategy)
 	require.NoErrorf(t, err, "SetExecutorEnv: marshal original strategy")
 
-	updated, err := f.patchExecutorEnv(ctx, key, value, recreateStrategy)
+	updated, err := f.patchExecutorEnv(ctx, key, &value, recreateStrategy)
 	require.NoErrorf(t, err, "SetExecutorEnv: set %s=%q on executor Deployment", key, value)
 
 	restore = func() {
-		// Don't wait for this rollout: nothing runs after the serial suite that
-		// depends on the executor being back at its default config — this is
-		// only courtesy cleanup so the shared cluster isn't left mutated.
-		rctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		// The next serial test may immediately dial the executor. Wait for
+		// this generation even when the original test context has expired.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Minute)
 		defer cancel()
-		restoreVal := oldValue
-		if !hadOld {
-			restoreVal = "false"
+		var original *string
+		if hadOld {
+			original = &oldValue
 		}
-		// Restore the original strategy too, not just the env var.
-		if _, err := f.patchExecutorEnv(rctx, key, restoreVal, string(oldStrategy)); err != nil {
-			t.Logf("SetExecutorEnv: restore %s=%q failed: %v", key, restoreVal, err)
-		}
+		restored, err := f.patchExecutorEnv(rctx, key, original, string(oldStrategy))
+		require.NoErrorf(t, err, "restore executor variable %s", key)
+		f.WaitForExecutorRollout(t, rctx, restored.Generation, 3*time.Minute)
 	}
 	return updated.Generation, restore
 }
@@ -137,12 +135,18 @@ func (f *Framework) SetExecutorEnv(t *testing.T, ctx context.Context, key, value
 // env list's merge key) into the executor container, sets the Deployment
 // strategy to strategyJSON, and bumps the restartedAt annotation to force a
 // rollout. Other env entries and containers are left untouched.
-func (f *Framework) patchExecutorEnv(ctx context.Context, key, value, strategyJSON string) (*appsv1.Deployment, error) {
+func (f *Framework) patchExecutorEnv(ctx context.Context, key string, value *string, strategyJSON string) (*appsv1.Deployment, error) {
+	// A missing variable must be removed. The literal "false" is invalid
+	// for variables such as FETCHER_MINMEM.
+	entry := fmt.Sprintf(`{"name":%q,"$patch":"delete"}`, key)
+	if value != nil {
+		entry = fmt.Sprintf(`{"name":%q,"value":%q}`, key, *value)
+	}
 	patch := fmt.Sprintf(
-		`{"spec":{"strategy":%s,"template":{"metadata":{"annotations":{%q:%q}},"spec":{"containers":[{"name":%q,"env":[{"name":%q,"value":%q}]}]}}}}`,
+		`{"spec":{"strategy":%s,"template":{"metadata":{"annotations":{%q:%q}},"spec":{"containers":[{"name":%q,"env":[%s]}]}}}}`,
 		strategyJSON,
 		restartedAtAnnotation, strconv.FormatInt(time.Now().UnixNano(), 10),
-		executorContainerName, key, value,
+		executorContainerName, entry,
 	)
 	return f.kubeClient.AppsV1().Deployments(f.FissionNamespace()).Patch(
 		ctx, executorDeploymentName, k8stypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
