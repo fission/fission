@@ -12,7 +12,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	fakeFission "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
@@ -52,8 +54,9 @@ func TestAdoptFunctionsFiltersByExecutorType(t *testing.T) {
 		return nil
 	}
 
-	AdoptFunctions(ctx, logr.Discard(), client, fv1.ExecutorTypeNewdeploy, create)
+	err := AdoptFunctions(ctx, logr.Discard(), client, fv1.ExecutorTypeNewdeploy, create)
 
+	require.NoError(t, err)
 	require.Equal(t, map[string]bool{"nd1": true, "nd2": true}, created,
 		"AdoptFunctions must call create only for functions of the requested executor type")
 }
@@ -88,8 +91,16 @@ func TestAdoptFunctionsToleratesCreateErrors(t *testing.T) {
 		return nil
 	}
 
-	AdoptFunctions(ctx, logr.Discard(), client, fv1.ExecutorTypeNewdeploy, create)
+	err := AdoptFunctions(ctx, logr.Discard(), client, fv1.ExecutorTypeNewdeploy, create)
 
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, map[string]bool{"a": true, "b": true, "c": true}, attempted,
 		"a single create failure must not stop the other functions from being adopted")
+}
+
+func TestAdoptFunctionsReportsListFailure(t *testing.T) {
+	client := fakeFission.NewSimpleClientset()
+	client.PrependReactor("list", "functions", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, context.DeadlineExceeded })
+	err := AdoptFunctions(t.Context(), logr.Discard(), client, fv1.ExecutorTypeContainer, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

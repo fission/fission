@@ -65,8 +65,9 @@ type ExecutorType interface {
 	// RefreshFuncPods refreshes function pods if the secrets/configmaps pods reference to get updated.
 	RefreshFuncPods(context.Context, logr.Logger, fv1.Function) error
 
-	// AdoptOrphanResources adopts existing resources created by the deleted executor.
-	AdoptExistingResources(context.Context)
+	// AdoptExistingResources returns an error when the pass is incomplete.
+	// Old instance IDs cannot identify orphans after a partial adoption.
+	AdoptExistingResources(context.Context) error
 
 	// CleanupOldExecutorObjects cleans up resources created by old executor instances
 	CleanupOldExecutorObjects(context.Context)

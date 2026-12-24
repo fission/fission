@@ -6,6 +6,7 @@ package newdeploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -16,8 +17,10 @@ import (
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	fetcherConfig "github.com/fission/fission/pkg/fetcher/config"
@@ -203,4 +206,82 @@ func BuildConfigMap(ctx context.Context, kubernetesClient *fake.Clientset, names
 	}
 	_, err := kubernetesClient.CoreV1().ConfigMaps(namespace).Create(ctx, &testConfigMap, metav1.CreateOptions{})
 	return err
+}
+
+func TestImageUpdateImplicitEnvironment(t *testing.T) {
+	t.Parallel()
+	fn := &fv1.Function{Name: "hello", Namespace: "team"}
+	fn.Spec.Environment.Name = "go"
+	fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypeNewdeploy
+	fc := fClient.NewClientset(fn)
+	deploy := &NewDeploy{logger: loggerfactory.GetLogger(), fissionClient: fc}
+	got, err := deploy.getEnvFunctions(t.Context(), &metav1.ObjectMeta{Name: "go", Namespace: "team"})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, fn.Name, got[0].Name)
+}
+
+func TestEnvironmentListFailure(t *testing.T) {
+	t.Parallel()
+	fc := fClient.NewClientset()
+	listErr := errors.New("list unavailable")
+	fc.PrependReactor("list", "functions", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, listErr
+	})
+	deploy := &NewDeploy{logger: loggerfactory.GetLogger(), fissionClient: fc}
+	env := &fv1.Environment{Name: "go", Namespace: "team"}
+	env.Spec.Runtime.Image = "registry/go:v2"
+	old := env.DeepCopy()
+	old.Spec.Runtime.Image = "registry/go:v1"
+	_, err := deploy.ReconcileEnvironment(t.Context(), old, env)
+	require.ErrorIs(t, err, listErr)
+}
+
+func TestEnvironmentRepoint(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		edit func(*fv1.Function)
+	}{
+		{"repoint", func(f *fv1.Function) { f.Spec.Environment.Name = "python" }},
+		{"replace", func(f *fv1.Function) { f.UID = "new" }},
+		{"delete", func(f *fv1.Function) { now := metav1.Now(); f.DeletionTimestamp = &now }},
+		{"switch executor", func(f *fv1.Function) { f.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypePoolmgr }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := &fv1.Function{Name: "hello", Namespace: "team", UID: "old"}
+			fn.Spec.Environment = fv1.EnvironmentReference{Name: "go", Namespace: "team"}
+			fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypeNewdeploy
+			fc := fClient.NewClientset(fn)
+			read := false
+			fc.PrependReactor("get", "functions", func(ktesting.Action) (bool, runtime.Object, error) {
+				read = true
+				live := fn.DeepCopy()
+				tc.edit(live)
+				return true, live, nil
+			})
+			deploy := &NewDeploy{logger: loggerfactory.GetLogger(), fissionClient: fc}
+			require.NoError(t, deploy.updateEnvFunctions(t.Context(), &fv1.Environment{Name: "go", Namespace: "team"}))
+			require.True(t, read)
+		})
+	}
+}
+
+func TestLookupImplicitEnvironment(t *testing.T) {
+	t.Parallel()
+	env := &fv1.Environment{Name: "go", Namespace: "team", UID: "local"}
+	other := &fv1.Environment{Name: "go", Namespace: "default", UID: "other"}
+	fc := fClient.NewClientset(env, other)
+	deploy := &NewDeploy{fissionClient: fc}
+	fn := &fv1.Function{Namespace: "team"}
+	fn.Spec.Environment.Name = "go"
+	got, err := deploy.functionEnvironment(t.Context(), fn)
+	require.NoError(t, err)
+	require.Equal(t, env.UID, got.UID)
+	require.Empty(t, fn.Spec.Environment.Namespace)
+	fn.Spec.Environment.Namespace = "default"
+	_, err = deploy.functionEnvironment(t.Context(), fn)
+	require.ErrorContains(t, err, "cross-namespace")
+	require.Len(t, fc.Actions(), 1)
 }

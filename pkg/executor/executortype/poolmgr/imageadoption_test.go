@@ -6,7 +6,6 @@ package poolmgr
 
 import (
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -44,7 +43,7 @@ func TestImageDeploymentAdoption(t *testing.T) {
 			kube := fake.NewSimpleClientset(d)
 			gpm.kubernetesClient = kube
 			deps := kube.AppsV1().Deployments(env.Namespace)
-			var wg sync.WaitGroup
+			var wg adoptionPass
 			gpm.adoptPerImagePoolDeployments(ctx, &wg)
 			wg.Wait()
 			require.Len(t, gpm.requestChannel, 1)

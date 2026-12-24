@@ -54,6 +54,26 @@ func TestContainerIsValid(t *testing.T) {
 		assert.True(t, c.IsValid(t.Context(), fsvcWith(svcRef, deplRef)))
 	})
 
+	t.Run("rejects replacements with the same name", func(t *testing.T) {
+		t.Parallel()
+		service := svcObj("default", "fn-svc")
+		deployment := deplObj("default", "fn-dep", 1)
+		service.UID = "svc"
+		deployment.UID = "dep"
+		entry := fsvcWith(svcRef, deplRef)
+		entry.KubernetesObjects[0].UID = service.UID
+		entry.KubernetesObjects[1].UID = deployment.UID
+		mgr := newContainer(service, deployment)
+		assert.True(t, mgr.IsValid(t.Context(), entry))
+		for i := range entry.KubernetesObjects {
+			ref := &entry.KubernetesObjects[i]
+			old := ref.UID
+			ref.UID = "previous"
+			assert.False(t, mgr.IsValid(t.Context(), entry), ref.Kind)
+			ref.UID = old
+		}
+	})
+
 	t.Run("invalid when the deployment has no available replicas", func(t *testing.T) {
 		c := newContainer(svcObj("default", "fn-svc"), deplObj("default", "fn-dep", 0))
 		assert.False(t, c.IsValid(t.Context(), fsvcWith(svcRef, deplRef)))

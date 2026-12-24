@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -26,6 +26,7 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	executorUtil "github.com/fission/fission/pkg/executor/util"
+	fakefission "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 	"github.com/fission/fission/pkg/utils"
 )
 
@@ -368,7 +369,7 @@ func TestFnSvcEnsureKey(t *testing.T) {
 	v2 := fnForService("hello", 1)
 	v2.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v2"}
 
-	assert.Equal(t, fnSvcKey{uid: "uid-1234", version: ""}, fnSvcEnsureKey(unversioned), "unversioned key stays UID-equivalent")
+	assert.Equal(t, fnSvcKey{uid: "uid-1234", namespace: "default", version: ""}, fnSvcEnsureKey(unversioned), "unversioned key has no version")
 	assert.NotEqual(t, fnSvcEnsureKey(unversioned), fnSvcEnsureKey(v1))
 	assert.NotEqual(t, fnSvcEnsureKey(v1), fnSvcEnsureKey(v2), "different versions of the same function get different keys")
 	assert.Equal(t, fnSvcEnsureKey(v1), fnSvcEnsureKey(v1), "the key is deterministic")
@@ -379,27 +380,33 @@ func TestFnSvcEnsureKey(t *testing.T) {
 // ensure.
 func TestMaybeEnsureFunctionServiceDebouncePerVersion(t *testing.T) {
 	t.Parallel()
-	gpm, kubeClient := gpmForServiceTest(t)
-	gpm.functionServicesEnabled = true
+	synctest.Test(t, func(t *testing.T) {
+		gpm, kubeClient := gpmForServiceTest(t)
+		gpm.functionServicesEnabled = true
 
-	fnV1 := fnForService("hello", 3)
-	fnV1.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v1"}
-	fnV2 := fnForService("hello", 3)
-	fnV2.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v2"}
+		fnV1 := fnForService("hello", 3)
+		fnV1.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v1"}
+		fnV2 := fnForService("hello", 3)
+		fnV2.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v2"}
 
-	// v1's ensure is already inside its 30s debounce window.
-	gpm.fnSvcEnsured.Store(fnSvcEnsureKey(fnV1), time.Now())
+		live := fnForService("hello", 4)
+		gpm.fissionClient = fakefission.NewClientset(live, &fv1.FunctionVersion{
+			Name: "hello-v2", Namespace: live.Namespace,
+			Spec: fv1.FunctionVersionSpec{
+				FunctionName: live.Name, FunctionUID: live.UID, FunctionGeneration: fnV2.Generation,
+			},
+		})
 
-	gpm.maybeEnsureFunctionService(fnV2)
+		// v1's ensure is already inside its 30s debounce window.
+		require.NotNil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(fnV1), fnV1.Generation))
 
-	require.Eventually(t, func() bool {
+		gpm.maybeEnsureFunctionService(fnV2)
+
+		synctest.Wait()
 		_, err := kubeClient.CoreV1().Services("default").Get(t.Context(), functionServiceName(fnV2), metav1.GetOptions{})
-		return err == nil
-	}, 2*time.Second, 10*time.Millisecond, "v2's Service must be ensured despite v1's debounce window")
-
-	// v1 itself must still be debounced (not re-ensured) inside its window.
-	_, err := kubeClient.CoreV1().Services("default").Get(t.Context(), functionServiceName(fnV1), metav1.GetOptions{})
-	assert.True(t, kerrors.IsNotFound(err), "v1 must remain debounced inside its window")
+		require.NoError(t, err, "v2 must be published during v1's debounce window")
+		assert.Nil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(fnV1), fnV1.Generation))
+	})
 }
 
 // TestDeleteFnSvcEnsuredForUID pins the companion sweep: markFuncDeleted only
@@ -417,9 +424,9 @@ func TestDeleteFnSvcEnsuredForUID(t *testing.T) {
 	other := fnForService("other", 1)
 	other.UID = "uid-other"
 
-	gpm.fnSvcEnsured.Store(fnSvcEnsureKey(fnV1), time.Now())
-	gpm.fnSvcEnsured.Store(fnSvcEnsureKey(fnV2), time.Now())
-	gpm.fnSvcEnsured.Store(fnSvcEnsureKey(other), time.Now())
+	require.NotNil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(fnV1), fnV1.Generation))
+	require.NotNil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(fnV2), fnV2.Generation))
+	require.NotNil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(other), other.Generation))
 
 	gpm.deleteFnSvcEnsuredForUID(fnV1.UID)
 
@@ -455,4 +462,142 @@ func TestSpecializedPodLabels(t *testing.T) {
 	}
 	versioned := gp.snapshot().specializedPodLabels(versionedMeta)
 	assert.Equal(t, "fn-v2", versioned[fv1.FUNCTION_VERSION], "version label from metadata must carry onto the specialized pod")
+}
+
+func TestCleanupFunctionVersion(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"retired", "same name reused", "delete retry"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			gpm, kube := gpmForServiceTest(t)
+			// Two resource namespaces share the default Function's workload namespace.
+			gpm.nsResolver = &utils.NamespaceResolver{FunctionNamespace: "workloads"}
+			gpm.fissionClient = fakefission.NewClientset()
+			live := fnForService("hello", 3)
+			v1 := fnForService("hello", 1)
+			v1.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v1"}
+			v2 := fnForService("hello", 2)
+			v2.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v2"}
+			tenant := v1.DeepCopy()
+			tenant.Namespace, tenant.UID = "workloads", "another"
+			for _, fn := range []*fv1.Function{live, v1, v2, tenant} {
+				require.NoError(t, gpm.ensureFunctionService(ctx, fn))
+				require.NotNil(t, gpm.claimServiceAttempt(fnSvcEnsureKey(fn), fn.Generation))
+			}
+			services := kube.CoreV1().Services("workloads")
+			foreign := &apiv1.Service{
+				Name: "other", Namespace: "workloads",
+				Labels: map[string]string{fv1.FUNCTION_NAMESPACE: "default", fv1.FUNCTION_VERSION: "hello-v1", fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypePoolmgr)},
+			}
+			_, err := services.Create(ctx, foreign, metav1.CreateOptions{})
+			require.NoError(t, err)
+			cleanup := func() error { return gpm.CleanupFunctionVersion(ctx, v1.Namespace, "hello-v1") }
+			switch scenario {
+			case "same name reused":
+				gpm.fissionClient = fakefission.NewClientset(&fv1.FunctionVersion{Name: "hello-v1", Namespace: v1.Namespace, UID: "new"})
+			case "delete retry":
+				first := true
+				kube.PrependReactor("delete", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if first {
+						first = false
+						return true, nil, assert.AnError
+					}
+					return false, nil, nil
+				})
+				require.ErrorIs(t, cleanup(), assert.AnError)
+			}
+			require.NoError(t, cleanup())
+			require.NoError(t, cleanup())
+			for _, fn := range []*fv1.Function{live, v1, v2, tenant} {
+				_, err := services.Get(ctx, functionServiceName(fn), metav1.GetOptions{})
+				_, cached := gpm.fnSvcEnsured.Load(fnSvcEnsureKey(fn))
+				if fn == v1 && scenario != "same name reused" {
+					assert.True(t, kerrors.IsNotFound(err))
+					assert.False(t, cached)
+				} else {
+					assert.NoError(t, err)
+					assert.True(t, cached)
+				}
+			}
+			_, err = services.Get(ctx, foreign.Name, metav1.GetOptions{})
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestAdoptFunctionServices(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		failedList string
+		want       string
+	}{
+		{name: "older pinned generation", want: "new"},
+		{name: "retired version", want: "absent"},
+		{name: "recreated function", want: "absent"},
+		{name: "different version generation", want: "absent"},
+		{name: "unknown function", failedList: "functions", want: "old"},
+		{name: "unknown version", failedList: "functionversions", want: "old"},
+		{name: "stamp conflict", want: "old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			gpm, kube := gpmForServiceTest(t)
+			gpm.nsResolver = &utils.NamespaceResolver{FunctionNamespace: "work"}
+			gpm.nsResolver.SetTenants(map[string]string{"default": "default"})
+			gpm.instanceID = "old"
+			fn := fnForService("hello", 1)
+			fn.Labels = map[string]string{fv1.FUNCTION_VERSION: "hello-v1"}
+			require.NoError(t, gpm.ensureFunctionService(ctx, fn))
+			services := kube.CoreV1().Services("work")
+			svc, err := services.Get(ctx, functionServiceName(fn), metav1.GetOptions{})
+			require.NoError(t, err)
+			svc.UID = "listed"
+			svc.ResourceVersion = "42"
+			_, err = services.Update(ctx, svc, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			live := fnForService("hello", 3)
+			v := &fv1.FunctionVersion{Name: "hello-v1", Namespace: fn.Namespace, Spec: fv1.FunctionVersionSpec{
+				FunctionName: fn.Name, FunctionUID: fn.UID, FunctionGeneration: 1,
+			}}
+			switch tc.name {
+			case "recreated function":
+				live.UID = "replacement"
+			case "retired version":
+				v.Name = "hello-v2"
+			case "different version generation":
+				v.Spec.FunctionGeneration = 2
+			case "stamp conflict":
+				kube.PrependReactor("update", "services", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					// SAFETY: the typed services client sends an update action carrying a *apiv1.Service.
+					obj := a.(k8stesting.UpdateAction).GetObject().(*apiv1.Service)
+					assert.Equal(t, svc.UID, obj.UID)
+					assert.Equal(t, svc.ResourceVersion, obj.ResourceVersion)
+					return true, nil, kerrors.NewConflict(apiv1.Resource("services"), svc.Name, assert.AnError)
+				})
+			}
+			core := fakefission.NewClientset(live, v)
+			if tc.failedList != "" {
+				core.PrependReactor("list", tc.failedList, func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, assert.AnError
+				})
+			}
+			gpm.fissionClient = core
+			gpm.instanceID = "new"
+			var wg sync.WaitGroup
+			gpm.adoptFunctionServices(ctx, &wg)
+			wg.Wait()
+			gpm.CleanupOldExecutorObjects(ctx)
+			got, err := services.Get(ctx, svc.Name, metav1.GetOptions{})
+			if tc.want == "absent" {
+				require.True(t, kerrors.IsNotFound(err))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL])
+			assert.Equal(t, svc.Spec.Selector, got.Spec.Selector)
+		})
+	}
 }

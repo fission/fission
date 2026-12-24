@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -161,7 +162,7 @@ func TestGetFuncSvcFromCacheVersionPinned(t *testing.T) {
 func seedFunctionObjects(t *testing.T, kubeClient kubernetes.Interface, ns, name string, lbls map[string]string) {
 	t.Helper()
 	ctx := t.Context()
-	meta := metav1.ObjectMeta{Name: name, Namespace: ns, Labels: lbls}
+	meta := metav1.ObjectMeta{Name: name, Namespace: ns, Labels: lbls, UID: "seed", ResourceVersion: "1"}
 	_, err := kubeClient.AppsV1().Deployments(ns).Create(ctx, &appsv1.Deployment{ObjectMeta: meta}, metav1.CreateOptions{})
 	require.NoError(t, err)
 	_, err = kubeClient.CoreV1().Services(ns).Create(ctx, &apiv1.Service{ObjectMeta: meta}, metav1.CreateOptions{})
@@ -313,4 +314,51 @@ func TestNewDeployCleanupFunctionVersionCacheOnly(t *testing.T) {
 
 	require.NoError(t, deploy.CleanupFunctionVersion(t.Context(), "default", "hello-v1"))
 	assert.Empty(t, deploy.fsCache.ListByFunctionVersion("default", "hello-v1"))
+}
+
+func TestTeardownChecksEachKind(t *testing.T) {
+	t.Parallel()
+	for _, version := range []bool{false, true} {
+		t.Run(map[bool]string{false: "function", true: "version"}[version], func(t *testing.T) {
+			t.Parallel()
+			mgr := newTestNewDeploy(t)
+			fn := fnForObjName("hello", "default")
+			mgr.fsCache = fscache.MakeFunctionServiceCache(mgr.logger)
+			mgr.nsResolver = utils.DefaultNSResolver()
+			name := mgr.getObjName(fn)
+			selected := map[string]string{fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypeNewdeploy), fv1.FUNCTION_UID: string(fn.UID), fv1.FUNCTION_NAMESPACE: fn.Namespace, fv1.FUNCTION_VERSION: "hello-v1"}
+			svc := &apiv1.Service{Name: name, Namespace: "default", Labels: selected, UID: "svc", ResourceVersion: "7"}
+			dep := &appsv1.Deployment{Name: name, Namespace: "default", UID: "different-deployment", ResourceVersion: "2", Labels: map[string]string{fv1.FUNCTION_UID: "other"}}
+			hpa := &autoscalingv2.HorizontalPodAutoscaler{Name: name, Namespace: "default", UID: "different-hpa", ResourceVersion: "3"}
+			client := fake.NewClientset(svc, dep, hpa)
+			mgr.kubernetesClient = client
+			mgr.hpaops = hpautils.NewHpaOperations(mgr.logger, client, "test")
+			ctx := t.Context()
+			if version {
+				require.NoError(t, mgr.CleanupFunctionVersion(ctx, fn.Namespace, "hello-v1"))
+			} else {
+				require.NoError(t, mgr.fnDelete(ctx, fn))
+			}
+			_, err := client.CoreV1().Services("default").Get(ctx, name, metav1.GetOptions{})
+			assert.True(t, apierrors.IsNotFound(err))
+			_, err = client.AppsV1().Deployments("default").Get(ctx, name, metav1.GetOptions{})
+			assert.NoError(t, err, "unrelated Deployment must survive")
+			_, err = client.AutoscalingV2().HorizontalPodAutoscalers("default").Get(ctx, name, metav1.GetOptions{})
+			assert.NoError(t, err, "unrelated autoscaler must survive")
+		})
+	}
+}
+
+func TestTeardownIdentityLabels(t *testing.T) {
+	t.Parallel()
+	fn := fnForObjName("hello", "default")
+	fn.Labels = map[string]string{fv1.FUNCTION_UID: "wrong", fv1.EXECUTOR_TYPE: "other", fv1.FUNCTION_NAMESPACE: "other", fv1.ENVIRONMENT_UID: "old", "team": "function"}
+	env := metav1.ObjectMeta{Name: "runtime", Namespace: "default", UID: "env", Labels: map[string]string{fv1.FUNCTION_VERSION: "old-v1", fv1.FUNCTION_NAME: "wrong", fv1.ENVIRONMENT_NAMESPACE: "wrong", fv1.ENVIRONMENT_NAME: "wrong", "team": "environment", "zone": "west"}}
+	got := newTestNewDeploy(t).getDeployLabels(fn.ObjectMeta, env)
+	assert.Equal(t, map[string]string{
+		fv1.FUNCTION_UID: string(fn.UID), fv1.FUNCTION_NAME: fn.Name, fv1.FUNCTION_NAMESPACE: fn.Namespace,
+		fv1.EXECUTOR_TYPE: string(fv1.ExecutorTypeNewdeploy), fv1.ENVIRONMENT_UID: "env", fv1.ENVIRONMENT_NAMESPACE: env.Namespace, fv1.ENVIRONMENT_NAME: env.Name, "team": "function", "zone": "west",
+	}, got)
+	assert.Equal(t, "old-v1", env.Labels[fv1.FUNCTION_VERSION])
+	assert.Equal(t, "wrong", fn.Labels[fv1.FUNCTION_UID])
 }
