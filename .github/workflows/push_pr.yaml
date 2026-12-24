@@ -44,6 +44,7 @@ concurrency:
 jobs:
   # Job to run change detection
   integration-test:
+    name: integration-test (${{ matrix.kindversion }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'skip-ci') }}
     strategy:
@@ -188,6 +189,9 @@ jobs:
             static) PROFILE=kind-ci ;;
             *) exit 1 ;;
           esac
+          if [ "${{ matrix.imageVolume }}" != "true" ]; then
+            PROFILE="$PROFILE,oci-fetcher"
+          fi
           SKAFFOLD_PROFILE="$PROFILE" make skaffold-deploy
 
       # The 6-way-parallel integration suite resolves short in-cluster names
@@ -229,9 +233,18 @@ jobs:
         timeout-minutes: 5
         run: |
           kubectl -n fission set env deploy/router ROUTER_ENDPOINTSLICE_CACHE_MODE=off
-          kubectl -n fission set env deploy/executor ENABLE_FUNCTION_SERVICES=false ENABLE_OCI_IMAGE_VOLUME-
+          kubectl -n fission set env deploy/executor ENABLE_FUNCTION_SERVICES=false
           kubectl -n fission rollout status deploy/router --timeout=3m
           kubectl -n fission rollout status deploy/executor --timeout=3m
+
+      - name: Verify executor OCI delivery mode
+        run: |
+          mode=$(kubectl -n fission get deploy/executor -o jsonpath='{.spec.template.spec.containers[?(@.name=="executor")].env[?(@.name=="ENABLE_OCI_IMAGE_VOLUME")].value}')
+          expected="${{ matrix.imageVolume || false }}"
+          if [ "${mode:-false}" != "$expected" ]; then
+            echo "::error::Expected image volumes=$expected, got ${mode:-false}"
+            exit 1
+          fi
 
       # Enable the OCI package producer (RFC-0012) on the image-volume leg:
       # builds push to the in-cluster test registry via cluster DNS and the

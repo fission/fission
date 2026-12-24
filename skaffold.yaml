@@ -198,12 +198,6 @@ profiles:
       - op: add
         path: /manifests/helm/releases/0/setValues/executor.livenessTimeoutSeconds
         value: 4
-      # Opt into image-volume delivery (RFC-0001 Path B) on every leg: the
-      # executor's server-version gate keeps it inert below 1.33, and the
-      # Path B integration test additionally gates on FISSION_TEST_IMAGE_VOLUME.
-      - op: replace
-        path: /manifests/helm/releases/0/setValues/executor.enableOCIImageVolume
-        value: true
       # The RFC-0002 EndpointSlice data plane is on by chart default (phase 4);
       # one workflow leg pins the router back to mode=off post-deploy so the
       # legacy RPC path stays covered.
@@ -224,6 +218,13 @@ profiles:
       - op: add
         path: /manifests/helm/releases/0/setValues/executor.provisionedConcurrency.reconcileInterval
         value: "10s"
+  # Exercise fetcher downloads even on clusters that support image volumes.
+  - name: oci-fetcher
+    patches:
+      - op: replace
+        path: /manifests/helm/releases/0/setValues/executor.enableOCIImageVolume
+        value: false
+
   # dynamic-tenancy turns on multi-namespace tenancy (the dynamic, restart-free
   # onboarding model). Composed onto kind-ci as `-p kind-ci,dynamic-tenancy` on
   # the non-legacy CI legs, so the whole suite runs against a dynamic-mode
