@@ -41,6 +41,7 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/crd"
+	apply "github.com/fission/fission/pkg/generated/applyconfiguration/core/v1"
 	"github.com/fission/fission/pkg/generated/clientset/versioned"
 )
 
@@ -606,4 +607,51 @@ func TestCELToolConfigAlias(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+}
+
+// The Go client serializes an empty namespace as "". A merge patch removes
+// the key entirely, as in a manifest with only an environment name.
+func TestEnvironmentNamespaceOmission(t *testing.T) {
+	t.Parallel()
+	fc := client(t).CoreV1()
+	ref := fv1.EnvironmentReference{Name: "node"}
+	remove := []byte(`{"spec":{"environment":{"namespace":null}}}`)
+	t.Run("function", func(t *testing.T) {
+		t.Parallel()
+		fn := &fv1.Function{Name: "fn-env-local", Namespace: ns}
+		fn.Spec.Environment = ref
+		fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypePoolmgr
+		_, err := fc.Functions(ns).Create(t.Context(), fn, metav1.CreateOptions{})
+		require.NoError(t, err)
+		got, err := fc.Functions(ns).Patch(t.Context(), fn.Name, apitypes.MergePatchType, remove, metav1.PatchOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, ref, got.Spec.Environment)
+	})
+	t.Run("package", func(t *testing.T) {
+		t.Parallel()
+		pkg := &fv1.Package{Name: "pkg-env-local", Namespace: ns}
+		pkg.Spec.Environment = ref
+		_, err := fc.Packages(ns).Create(t.Context(), pkg, metav1.CreateOptions{})
+		require.NoError(t, err)
+		got, err := fc.Packages(ns).Patch(t.Context(), pkg.Name, apitypes.MergePatchType, remove, metav1.PatchOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, ref, got.Spec.Environment)
+	})
+	t.Run("version snapshot", func(t *testing.T) {
+		t.Parallel()
+		// Snapshots are immutable. Omit the namespace on the initial apply.
+		snapshot := apply.FunctionSpec().
+			WithEnvironment(apply.EnvironmentReference().WithName(ref.Name)).
+			WithPackage(apply.FunctionPackageRef().WithPackageRef(apply.PackageRef().WithName("pkg"))).
+			WithInvokeStrategy(apply.InvokeStrategy().WithExecutionStrategy(
+				apply.ExecutionStrategy().WithExecutorType(fv1.ExecutorTypePoolmgr)))
+		spec := apply.FunctionVersionSpec().
+			WithFunctionName("fn").WithFunctionUID("fn-uid").WithFunctionGeneration(1).
+			WithSequence(1).WithSnapshot(snapshot).WithPublishedAt(metav1.Now()).
+			WithPackageDigest("sha256:" + strings.Repeat("a", 64))
+		version := apply.FunctionVersion("fv-env-local", ns).WithSpec(spec)
+		got, err := fc.FunctionVersions(ns).Apply(t.Context(), version, metav1.ApplyOptions{FieldManager: "envscope-test"})
+		require.NoError(t, err)
+		assert.Equal(t, ref, got.Spec.Snapshot.Environment)
+	})
 }

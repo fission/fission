@@ -12,6 +12,7 @@ package v1
 // EnvironmentReference is a reference to an environment. It is used by both
 // FunctionSpec.Environment and PackageSpec.Environment.
 type EnvironmentReferenceApplyConfiguration struct {
+	// Namespace defaults to the namespace of the referring function or package.
 	Namespace *string `json:"namespace,omitempty"`
 	// Name of the referenced environment. Optional + omitempty: an unset
 	// reference is omitted and its Pattern skipped (a container function has

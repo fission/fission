@@ -18,12 +18,9 @@ import (
 // Usage: builder <shared volume path>
 func main() {
 
-	mgr := &errgroup.Group{}
-	defer func() { _ = mgr.Wait() }()
-
 	logger := loggerfactory.GetLogger()
 
-	ctx := signals.SetupSignalHandler()
+	mgr, ctx := errgroup.WithContext(signals.SetupSignalHandler())
 	profile.ProfileIfEnabled(ctx, logger, mgr)
 
 	shareVolume := os.Args[1]
@@ -38,4 +35,8 @@ func main() {
 		}
 	}
 	app.Run(ctx, logger, mgr, shareVolume)
+	if err := mgr.Wait(); err != nil {
+		logger.Error(err, "builder worker failed")
+		os.Exit(1)
+	}
 }
