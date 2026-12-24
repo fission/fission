@@ -1498,11 +1498,15 @@ serviceAccounts:
 ##
 openTelemetry:
   ## Use this flag to set the collector endpoint for OpenTelemetry.
-  ## The variable is endpoint of the collector in the format shown below.
+  ## Use host:port or an HTTP(S) URL without credentials, path or query.
+  ## HTTPS always uses TLS. HTTP requires otlpInsecure=true.
+  ## OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT overrides this per signal.
+  ## Logs and metrics still require their respective opt-ins.
   ## otlpCollectorEndpoint: "otel-collector.observability.svc:4317"
   ##
   otlpCollectorEndpoint: ""
-  ## Set this flag to false if you are using secure endpoint for the collector.
+  ## Set false to require TLS for bare host:port endpoints.
+  ## OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_INSECURE overrides this per signal.
   ##
   otlpInsecure: true
   ## RFC-0016 phase 4: also push control-plane logs (carrying trace_id) to the
