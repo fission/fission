@@ -121,7 +121,7 @@ func newFramework() (*Framework, error) {
 	if err != nil {
 		return nil, err
 	}
-	reg, err := newRegistry(restConfig)
+	reg, err := newRegistry(restConfig, kubeClient)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +184,7 @@ func newSignedClient(secret []byte, reg *portless.Registry, svc hmacauth.Service
 // one retried dial, not a severed tunnel); setting the env override points
 // the route at a fixed address instead, for runs against a non-default
 // install or a hand-managed forward.
-func newRegistry(restConfig *rest.Config) (*portless.Registry, error) {
+func newRegistry(restConfig *rest.Config, kubeClient kubernetes.Interface) (*portless.Registry, error) {
 	namespace := os.Getenv("FISSION_NAMESPACE")
 	if namespace == "" {
 		namespace = "fission"
@@ -215,8 +215,10 @@ func newRegistry(restConfig *rest.Config) (*portless.Registry, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", r.envVar, err)
 			}
+		} else if r.name == ExecutorName {
+			b = executorForward{cfg: restConfig, client: kubeClient, namespace: namespace}
 		} else {
-			// No explicit target port: all three Services are single-port,
+			// No explicit target port: these Services are single-port,
 			// so the resolver uses the Service's own target port.
 			b, err = portlessk8s.PortForward(restConfig, portlessk8s.Service(namespace, r.service))
 			if err != nil {
