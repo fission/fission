@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	dario.cat/mergo v1.0.2
-	github.com/IBM/sarama v1.61.1
+	github.com/IBM/sarama v1.62.0
 	github.com/anishathalye/porcupine v1.3.1
 	github.com/bep/debounce v1.2.1
 	github.com/coder/websocket v1.8.15

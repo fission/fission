@@ -216,7 +216,7 @@ func (ch *MqtConsumerGroupHandler) kafkaMsgHandler(ctx context.Context, msg *sar
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errorHandler(ch.logger, ch.trigger, ch.producer, ch.fnUrl, err, ch.errorHeaders(msg))
+		return errorHandler(ctx, ch.logger, ch.trigger, ch.producer, ch.fnUrl, err, ch.errorHeaders(msg))
 	}
 	value := string(msg.Value)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ch.fnUrl, strings.NewReader(value))
@@ -276,11 +276,11 @@ func (ch *MqtConsumerGroupHandler) kafkaMsgHandler(ctx context.Context, msg *sar
 		if ch.trigger.Spec.ResponseTopic == "" {
 			return nil
 		}
-		return ch.publishResponse(resp.Header, body)
+		return ch.publishResponse(ctx, resp.Header, body)
 	}
 }
 
-func (ch *MqtConsumerGroupHandler) publishResponse(headers http.Header, body []byte) error {
+func (ch *MqtConsumerGroupHandler) publishResponse(ctx context.Context, headers http.Header, body []byte) error {
 	// Generate Kafka record headers
 	var kafkaRecordHeaders []sarama.RecordHeader
 	if ch.version.IsAtLeast(sarama.V0_11_0_0) {
@@ -295,7 +295,7 @@ func (ch *MqtConsumerGroupHandler) publishResponse(headers http.Header, body []b
 			"current_version", ch.version)
 	}
 
-	_, _, err := ch.producer.SendMessage(&sarama.ProducerMessage{
+	err := sendMessage(ctx, ch.producer, &sarama.ProducerMessage{
 		Topic:   ch.trigger.Spec.ResponseTopic,
 		Value:   sarama.StringEncoder(body),
 		Headers: kafkaRecordHeaders,
@@ -306,9 +306,9 @@ func (ch *MqtConsumerGroupHandler) publishResponse(headers http.Header, body []b
 	return nil
 }
 
-func errorHandler(logger logr.Logger, trigger *fv1.MessageQueueTrigger, producer sarama.SyncProducer, funcUrl string, err error, errorTopicHeaders []sarama.RecordHeader) error {
+func errorHandler(ctx context.Context, logger logr.Logger, trigger *fv1.MessageQueueTrigger, producer sarama.SyncProducer, funcUrl string, err error, errorTopicHeaders []sarama.RecordHeader) error {
 	if len(trigger.Spec.ErrorTopic) > 0 {
-		_, _, e := producer.SendMessage(&sarama.ProducerMessage{
+		e := sendMessage(ctx, producer, &sarama.ProducerMessage{
 			Topic:   trigger.Spec.ErrorTopic,
 			Value:   sarama.StringEncoder(err.Error()),
 			Headers: errorTopicHeaders,

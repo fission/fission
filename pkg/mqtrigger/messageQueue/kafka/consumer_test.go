@@ -154,7 +154,7 @@ func TestErrorHandler(t *testing.T) {
 		defer func() { require.NoError(t, producer.Close()) }()
 
 		tr := nameRefTrigger()
-		require.NoError(t, errorHandler(logr.Discard(), tr, producer, tr.Spec.ResponseTopic, assert.AnError, nil))
+		require.NoError(t, errorHandler(t.Context(), logr.Discard(), tr, producer, tr.Spec.ResponseTopic, assert.AnError, nil))
 	})
 
 	t.Run("no-ops when no error topic is configured", func(t *testing.T) {
@@ -163,6 +163,6 @@ func TestErrorHandler(t *testing.T) {
 
 		tr := nameRefTrigger()
 		tr.Spec.ErrorTopic = ""
-		require.NoError(t, errorHandler(logr.Discard(), tr, producer, "http://fn", assert.AnError, nil))
+		require.NoError(t, errorHandler(t.Context(), logr.Discard(), tr, producer, "http://fn", assert.AnError, nil))
 	})
 }
