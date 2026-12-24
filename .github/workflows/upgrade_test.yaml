@@ -68,7 +68,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kindversion: ["v1.32.11"]
+        kindversion: ["v1.34.11"]
         os: [ubuntu-24.04]
         # RFC-0028 phase 5. "latest" is the N-1 -> N path RELEASES.md supports;
         # "skip-level" is N-2 -> N, which the support window does NOT promise but
@@ -99,7 +99,7 @@ jobs:
       - name: Setup Kind Cluster
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
-          node_image: kindest/node:${{ matrix.kindversion }}
+          node_image: kindest/node:${{ matrix.kindversion }}@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d
           version: ${{ env.KIND_VERSION }}
           cluster_name: ${{ env.KIND_CLUSTER_NAME }}
 

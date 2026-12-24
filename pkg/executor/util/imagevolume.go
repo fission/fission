@@ -83,8 +83,8 @@ func AddImageVolume(podSpec *apiv1.PodSpec, oa *fv1.OCIArchive, mountPath string
 
 // OCIImageVolumeEnabled reports whether the operator opted into delivering
 // OCI packages via kubelet image volumes (RFC-0001 Path B) by setting
-// ENABLE_OCI_IMAGE_VOLUME=true on the executor. Default off: Path B needs
-// Kubernetes >= 1.33 (KEP-4639), above the supported floor.
+// ENABLE_OCI_IMAGE_VOLUME=true on the executor. Keep this opt-in because the
+// node runtime must also support image volumes (KEP-4639).
 func OCIImageVolumeEnabled() bool {
 	enabled, err := strconv.ParseBool(os.Getenv("ENABLE_OCI_IMAGE_VOLUME"))
 	return err == nil && enabled

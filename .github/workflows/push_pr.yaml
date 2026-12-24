@@ -44,13 +44,32 @@ concurrency:
 jobs:
   # Job to run change detection
   integration-test:
+    name: integration-test (${{ matrix.kindversion }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'skip-ci') }}
     strategy:
       fail-fast: false
       matrix:
-        kindversion: ["v1.32.11", "v1.34.8", "v1.36.1"]
-        os: [ubuntu-24.04]
+        include:
+          - kindversion: v1.34.11
+            os: ubuntu-24.04
+            digest: sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d
+            tenancy: dynamic
+            coverage: true
+            gateway: true
+            registry: true
+          - kindversion: v1.36.4
+            os: ubuntu-24.04
+            digest: sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+            tenancy: static
+            legacy: true
+            telemetry: true
+          - kindversion: v1.37.0
+            os: ubuntu-24.04
+            digest: sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+            tenancy: cluster
+            registry: true
+            imageVolume: true
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
@@ -64,7 +83,7 @@ jobs:
       # parallel, holding each twice on disk at peak (docker store + the kind
       # node's containerd extract); on an unlucky runner that overflows the
       # default free space and the load dies with "no space left" (hit twice
-      # on the v1.36 leg). Drop the large preinstalled toolchains we never
+      # on the image-volume leg). Drop the large preinstalled toolchains we never
       # use — frees ~25GB in a few seconds.
       - name: Free runner disk space
         run: |
@@ -86,7 +105,7 @@ jobs:
       - name: Kind Cluster
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
-          node_image: kindest/node:${{ matrix.kindversion }}
+          node_image: kindest/node:${{ matrix.kindversion }}@${{ matrix.digest }}
           version: ${{ env.KIND_VERSION }}
           cluster_name: ${{ env.KIND_CLUSTER_NAME }}
           config: kind.yaml
@@ -150,7 +169,7 @@ jobs:
           # (via goreleaser) but ignored by go subcommands that don't know the
           # flag (e.g. `go mod tidy`). Never set in release.yaml, so published
           # images are never instrumented.
-          GOFLAGS: ${{ matrix.kindversion == 'v1.32.11' && '-cover -coverpkg=github.com/fission/fission/...' || '' }}
+          GOFLAGS: ${{ matrix.coverage && '-cover -coverpkg=github.com/fission/fission/...' || '' }}
         run: |
           kubectl create ns fission
           make create-crds
@@ -163,23 +182,16 @@ jobs:
           # and leave it empty.
           docker exec kind-control-plane sh -c \
             'mkdir -p /fission-coverage && chown 10001:10001 /fission-coverage && chmod 0700 /fission-coverage'
-          # Multi-namespace tenancy: each leg exercises one of the three postures
-          # by composing a skaffold profile onto kind-ci, so every mode stays
-          # covered.
-          #   v1.32.11 → dynamic  (restart-free FissionTenant onboarding; the
-          #              serial TestDynamicTenantLifecycle onboards a fresh ns).
-          #   v1.36.1  → cluster  (trusted-cluster watch-all; the controller
-          #              auto-onboards every namespace; the serial
-          #              TestClusterTenantAutoOnboard runs a function in a fresh,
-          #              never-declared namespace and asserts fetcher RBAC stays
-          #              per-namespace).
-          #   v1.34.8  → static   (the all-legacy leg; RFC-0002/0013/0012 pinned
-          #              off below, so the static namespacing path is covered too).
-          PROFILE=kind-ci
-          case "${{ matrix.kindversion }}" in
-            v1.32.11) PROFILE=kind-ci,dynamic-tenancy ;;
-            v1.36.1)  PROFILE=kind-ci,cluster-tenancy ;;
+          # Keep all three tenancy modes covered when node versions change.
+          case "${{ matrix.tenancy }}" in
+            dynamic) PROFILE=kind-ci,dynamic-tenancy ;;
+            cluster) PROFILE=kind-ci,cluster-tenancy ;;
+            static) PROFILE=kind-ci ;;
+            *) exit 1 ;;
           esac
+          if [ "${{ matrix.imageVolume }}" != "true" ]; then
+            PROFILE="$PROFILE,oci-fetcher"
+          fi
           SKAFFOLD_PROFILE="$PROFILE" make skaffold-deploy
 
       # The 6-way-parallel integration suite resolves short in-cluster names
@@ -211,19 +223,28 @@ jobs:
           # loop above only waits for deployments that exist.
           kubectl -n fission rollout status deploy/mcp --timeout=3m
 
-      # Pin the v1.34 leg back to the legacy data plane (RFC-0002 gates off):
+      # Pin the static leg back to the legacy data plane (RFC-0002 gates off):
       # kind-ci deploys with the EndpointSlice path on everywhere, so without
       # this the executor-RPC warm path would lose all CI coverage. The
       # gate-dependent integration tests detect the modes from the live
       # Deployments and skip themselves on this leg.
       - name: Pin legacy data plane (RFC-0002 gates off, RFC-0012 image-volume off)
-        if: ${{ matrix.kindversion == 'v1.34.8' }}
+        if: ${{ matrix.legacy }}
         timeout-minutes: 5
         run: |
           kubectl -n fission set env deploy/router ROUTER_ENDPOINTSLICE_CACHE_MODE=off
-          kubectl -n fission set env deploy/executor ENABLE_FUNCTION_SERVICES=false ENABLE_OCI_IMAGE_VOLUME-
+          kubectl -n fission set env deploy/executor ENABLE_FUNCTION_SERVICES=false
           kubectl -n fission rollout status deploy/router --timeout=3m
           kubectl -n fission rollout status deploy/executor --timeout=3m
+
+      - name: Verify executor OCI delivery mode
+        run: |
+          mode=$(kubectl -n fission get deploy/executor -o jsonpath='{.spec.template.spec.containers[?(@.name=="executor")].env[?(@.name=="ENABLE_OCI_IMAGE_VOLUME")].value}')
+          expected="${{ matrix.imageVolume || false }}"
+          if [ "${mode:-false}" != "$expected" ]; then
+            echo "::error::Expected image volumes=$expected, got ${mode:-false}"
+            exit 1
+          fi
 
       # Enable the OCI package producer (RFC-0012) on the image-volume leg:
       # builds push to the in-cluster test registry via cluster DNS and the
@@ -233,7 +254,7 @@ jobs:
       # this leg then rides producer-published OCI packages end-to-end; the
       # other legs keep the tarball pipeline covered.
       - name: Enable OCI package producer (RFC-0012)
-        if: ${{ matrix.kindversion == 'v1.36.1' }}
+        if: ${{ matrix.imageVolume }}
         timeout-minutes: 5
         run: |
           kubectl -n fission set env deploy/buildermgr             PACKAGE_REGISTRY_ENABLED=true             PACKAGE_REGISTRY_REPOSITORY_PREFIX=test-registry.default.svc.cluster.local:5000/fission-builds             PACKAGE_REGISTRY_PUBLISHED_PREFIX=localhost:30500/fission-builds             PACKAGE_REGISTRY_INSECURE_HOSTS=test-registry.default.svc.cluster.local:5000
@@ -246,7 +267,7 @@ jobs:
       # end-to-end; other legs keep the provider enabled but idle (no Gateway,
       # so TestGatewayRoute skips there).
       - name: Install Envoy Gateway (sample Gateway API implementation)
-        if: ${{ matrix.kindversion == 'v1.32.11' }}
+        if: ${{ matrix.gateway }}
         timeout-minutes: 6
         run: |
           helm install envoy-gateway oci://docker.io/envoyproxy/gateway-helm \
@@ -292,12 +313,12 @@ jobs:
       # kind-ci profile's fetcher.allowInsecureRegistries), and the kubelet
       # (Path B image volumes) pulls localhost:30500 through the NodePort —
       # containerd trusts localhost registries over plain HTTP by default, so
-      # no containerd config is needed. Enabled on the 1.32 leg (the floor
-      # version Path A must support) and the 1.36 leg (which also runs the
+      # no containerd config is needed. Enabled on the dynamic leg (the floor
+      # version Path A must support) and the cluster leg (which also runs the
       # image-volume tests); the middle leg skips the
       # FISSION_TEST_REGISTRY-gated tests.
       - name: Deploy test registry (OCI package delivery)
-        if: ${{ matrix.kindversion == 'v1.32.11' || matrix.kindversion == 'v1.36.1' }}
+        if: ${{ matrix.registry }}
         timeout-minutes: 4
         run: |
           kubectl apply -f - <<'EOF'
@@ -347,7 +368,7 @@ jobs:
       # FISSION_TEST_LOKI unset so the test skips (like the Gateway/registry
       # gates). Manifests live in test/integration/otel/, not the chart.
       - name: Deploy OTel Collector + Loki (RFC-0016 logging)
-        if: ${{ matrix.kindversion == 'v1.34.8' }}
+        if: ${{ matrix.telemetry }}
         timeout-minutes: 5
         run: |
           kubectl apply -f test/integration/otel/loki.yaml
@@ -401,7 +422,7 @@ jobs:
           # Gates TestGatewayRoute: set only on the leg where Envoy Gateway +
           # the eg-gateway Gateway are installed (above). Empty elsewhere, so
           # the test skips. Value is the parentRef the test attaches to.
-          TEST_GATEWAY_PARENTREF: ${{ matrix.kindversion == 'v1.32.11' && 'fission/eg-gateway' || '' }}
+          TEST_GATEWAY_PARENTREF: ${{ matrix.gateway && 'fission/eg-gateway' || '' }}
           FISSION_NAMESPACE: fission
           LOG_DIR: ${{ github.workspace }}/test/integration/logs
         run: |
@@ -461,30 +482,30 @@ jobs:
           # FISSION_NAMESPACE), self-healing across pod restarts and blocking
           # dials until the service is ready. Only services dialed by plain
           # HTTP clients outside the framework still need a forward loop:
-          # OCI test registry (RFC-0001), deployed on the 1.32 + 1.36 legs.
+          # OCI test registry (RFC-0001), deployed on the dynamic and cluster legs.
           # Tests push through the forward; the fetcher pulls the Service
-          # address. Env vars unset on other legs => tests skip. The 1.36 leg
+          # address. Env vars unset on other legs => tests skip. The cluster leg
           # additionally runs the image-volume (Path B) tests: the kubelet
           # pulls localhost:30500 via the registry's NodePort (containerd's
           # built-in localhost HTTP exception — no node config needed).
           PF_PID_REG=""
-          if [ "${{ matrix.kindversion }}" = "v1.32.11" ] || [ "${{ matrix.kindversion }}" = "v1.36.1" ]; then
+          if [ "${{ matrix.registry }}" = "true" ]; then
             ( while true; do kubectl port-forward svc/test-registry 5001:5000 -n default || true; sleep 1; done ) >/tmp/pf-registry.log 2>&1 &
             PF_PID_REG=$!
             export FISSION_TEST_REGISTRY=127.0.0.1:5001
             export FISSION_TEST_REGISTRY_INCLUSTER=test-registry.default.svc.cluster.local:5000
           fi
-          if [ "${{ matrix.kindversion }}" = "v1.36.1" ]; then
+          if [ "${{ matrix.imageVolume }}" = "true" ]; then
             export FISSION_TEST_IMAGE_VOLUME=1
             export FISSION_TEST_REGISTRY_NODE=localhost:30500
             export FISSION_TEST_OCI_PRODUCER=1
           fi
-          # OTel Collector + Loki (RFC-0016), deployed on the 1.34 leg. Forward
+          # OTel Collector + Loki (RFC-0016), deployed on the static leg. Forward
           # Loki so the in-process `loki` logdb driver reaches it via LOKI_URL;
           # FISSION_TEST_LOKI gates TestFunctionLogsLokiCorrelation (unset
           # elsewhere => the test skips).
           PF_PID_LOKI=""
-          if [ "${{ matrix.kindversion }}" = "v1.34.8" ]; then
+          if [ "${{ matrix.telemetry }}" = "true" ]; then
             ( while true; do kubectl port-forward svc/loki 3100:3100 -n fission-logging || true; sleep 1; done ) >/tmp/pf-loki.log 2>&1 &
             PF_PID_LOKI=$!
             export LOKI_URL=http://127.0.0.1:3100
@@ -514,7 +535,7 @@ jobs:
           # the collect step. Other legs run uninstrumented.
           COVER_FLAGS=()
           COVER_ARGS=()
-          if [ "${{ matrix.kindversion }}" = "v1.32.11" ]; then
+          if [ "${{ matrix.coverage }}" = "true" ]; then
             mkdir -p "$PWD/covdata-cli"
             COVER_FLAGS=(-cover -coverpkg=github.com/fission/fission/...)
             COVER_ARGS=(-args -test.gocoverdir="$PWD/covdata-cli")
@@ -552,7 +573,7 @@ jobs:
 
       - name: Collect integration coverage
         # Only the instrumented leg produced coverage; collect there.
-        if: ${{ matrix.kindversion == 'v1.32.11' }}
+        if: ${{ matrix.coverage }}
         timeout-minutes: 5
         run: |
           # Graceful delete (foreground cascade) sends SIGTERM and waits for
@@ -581,7 +602,7 @@ jobs:
           fi
 
       - name: Upload integration coverage to CodeCov
-        if: ${{ matrix.kindversion == 'v1.32.11' && hashFiles('integration-coverage.txt') != '' }}
+        if: ${{ matrix.coverage && hashFiles('integration-coverage.txt') != '' }}
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:

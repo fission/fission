@@ -390,3 +390,18 @@ func TestTenantWatchRole(t *testing.T) {
 		})
 	}
 }
+
+func TestKubernetesMinimumVersion(t *testing.T) {
+	t.Parallel()
+	for _, v := range []string{"1.33.9", "1.34.0", "1.34.0-gke.1", "1.37.0"} {
+		t.Run(v, func(t *testing.T) {
+			t.Parallel()
+			_, err := helmTemplate(t, "fission", "--kube-version", v)
+			if v == "1.33.9" {
+				require.ErrorContains(t, err, "1.34.0")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

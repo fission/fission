@@ -16,7 +16,7 @@
 # only ever reach Fission's own pods, never an arbitrary SA.
 #
 # It is a cluster-wide ValidatingAdmissionPolicy (GA in k8s 1.30; the chart's floor
-# is 1.32) keyed on the binding's roleRef, so it applies to the binding SHAPE, not
+# is 1.34) keyed on the binding's roleRef, so it applies to the binding SHAPE, not
 # a particular caller — the controller is the only principal that can create these
 # bindings anyway, but the invariant holds even if another principal ever gains
 # `bind`. It is inert for every other RoleBinding (the matchCondition filters them

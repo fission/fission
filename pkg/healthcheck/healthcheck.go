@@ -77,8 +77,15 @@ func (hc *HealthChecker) CheckKubeVersion() (err error) {
 		return err
 	}
 
-	major, _ := strconv.Atoi(version.Major)
-	minor, _ := strconv.Atoi(version.Minor)
+	major, err := strconv.Atoi(version.Major)
+	if err != nil {
+		return fmt.Errorf("invalid Kubernetes major version %q: %w", version.Major, err)
+	}
+	// Managed clusters can append a plus sign to the minor version.
+	minor, err := strconv.Atoi(strings.TrimSuffix(version.Minor, "+"))
+	if err != nil {
+		return fmt.Errorf("invalid Kubernetes minor version %q: %w", version.Minor, err)
+	}
 	apiVersion := [3]int{major, minor, 0}
 
 	if !isCompatibleVersion(fv1.MinimumKubernetesVersion, apiVersion) {
