@@ -25,6 +25,7 @@ func TestParse(t *testing.T) {
 		"$.items[*].id",
 		"$['weird key']",
 		"$.a[?(@.b > 1)]",
+		"$.a[?(@.b > 1.25e2)]",
 		"$.charge",
 	}
 	for _, p := range valid {
@@ -40,6 +41,9 @@ func TestParse(t *testing.T) {
 		"a.b", // relative: every documented example is $-rooted
 		"@.a", // filter-local root outside a filter
 		"$.a[?(@.b >]",
+		"$.a[?(@.b > 01)]",
+		"$.a[?(@.b > 1.)]",
+		"$.a[?(@.b > 1e)]",
 		"$[",
 	}
 	for _, p := range invalid {

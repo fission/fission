@@ -147,6 +147,22 @@ func (kafka Kafka) producerConfig() (*sarama.Config, error) {
 	return cfg, nil
 }
 
+// Sarama's concrete producer bounds both queue admission and the wait for
+// the broker ack. After submission a timeout means unknown delivery. Leave
+// the record unmarked for replay and never reuse the submitted message.
+func sendMessage(ctx context.Context, producer sarama.SyncProducer, msg *sarama.ProducerMessage) error {
+	if p, ok := producer.(sarama.SyncProducerContext); ok {
+		_, _, err := p.SendMessageContext(ctx, msg)
+		return err
+	}
+	// The public consumer constructor also accepts older custom producers.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, _, err := producer.SendMessage(msg)
+	return err
+}
+
 // NewEgressPublisher implements egress.BrokerPublisherProvider: it opens one
 // shared SyncProducer and returns the publish function the egress consumer
 // loop executes jobs with, plus a closer for the head's shutdown path.
@@ -162,36 +178,18 @@ func (kafka Kafka) NewEgressPublisher() (egress.PublishFunc, io.Closer, error) {
 		return nil, nil, fmt.Errorf("kafka egress: creating producer: %w", err)
 	}
 	publish := func(ctx context.Context, job mqpub.EgressJob) error {
-		// sarama's SyncProducer has no context plumbing, but the consumer's
-		// publishTimeout < lease coupling (A7 shape) must hold — a SendMessage
-		// stuck on a flapping broker (Retry.Max=10 × dial/read timeouts) would
-		// otherwise outlive the lease and turn healthy-but-slow publishes into
-		// redeliveries and false dead-letters. Run it in a goroutine and abandon
-		// it on ctx expiry: the orphaned send may still complete (counted as a
-		// failed attempt here → possible duplicate), which at-least-once already
-		// tolerates and settle_failed/retry meters make visible.
-		errCh := make(chan error, 1)
-		go func() {
-			// Kafka topics are flat: the fission topic name is used as-is. The
-			// headers are provenance/metadata only — fission-namespace is caller-
-			// supplied and NOT an authenticated tenant identity; a downstream
-			// consumer must not authorize on it.
-			_, _, err := producer.SendMessage(&sarama.ProducerMessage{
-				Topic: job.Topic,
-				Value: sarama.ByteEncoder(job.Payload),
-				Headers: []sarama.RecordHeader{
-					{Key: []byte("content-type"), Value: []byte(job.ContentType)},
-					{Key: []byte("fission-namespace"), Value: []byte(job.Namespace)},
-				},
-			})
-			errCh <- err
-		}()
-		select {
-		case err := <-errCh:
-			return err
-		case <-ctx.Done():
-			return fmt.Errorf("kafka egress: publish abandoned: %w", ctx.Err())
-		}
+		// Kafka topics are flat: the fission topic name is used as-is. The
+		// headers are provenance/metadata only — fission-namespace is caller-
+		// supplied and NOT an authenticated tenant identity; a downstream
+		// consumer must not authorize on it.
+		return sendMessage(ctx, producer, &sarama.ProducerMessage{
+			Topic: job.Topic,
+			Value: sarama.ByteEncoder(job.Payload),
+			Headers: []sarama.RecordHeader{
+				{Key: []byte("content-type"), Value: []byte(job.ContentType)},
+				{Key: []byte("fission-namespace"), Value: []byte(job.Namespace)},
+			},
+		})
 	}
 	return publish, producer, nil
 }

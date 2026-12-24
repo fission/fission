@@ -126,3 +126,49 @@ func TestRecycleCounterPerRecord(t *testing.T) {
 	assert.Equal(t, "8", string(ch.errorHeaders(recycled)[1].Value))
 	assert.Equal(t, "1", string(ch.errorHeaders(&sarama.ConsumerMessage{})[1].Value))
 }
+
+type stalledProducer struct {
+	sarama.SyncProducerContext
+	cancel context.CancelFunc
+}
+
+func (p stalledProducer) SendMessageContext(ctx context.Context, _ *sarama.ProducerMessage) (int32, int64, error) {
+	p.cancel()
+	return -1, -1, ctx.Err()
+}
+
+func TestRebalanceDuringPublish(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{{"response", 200}, {"error", 500}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			session := &deliverySession{ctx: ctx}
+			claim := deliveryClaim{messages: make(chan *sarama.ConsumerMessage, 2)}
+			claim.messages <- &sarama.ConsumerMessage{Offset: 1}
+			claim.messages <- &sarama.ConsumerMessage{Offset: 2}
+			close(claim.messages)
+			calls := 0
+			ch := NewMqtConsumerGroupHandler(sarama.V2_0_0_0, logr.Discard(), nameRefTrigger(), stalledProducer{cancel: cancel}, "http://router")
+			ch.httpClient = &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader("result"))}, nil
+			})}
+			require.NoError(t, ch.ConsumeClaim(session, claim))
+			assert.ErrorIs(t, ctx.Err(), context.Canceled)
+			assert.Empty(t, session.marks)
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestSendMessageCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.ErrorIs(t, sendMessage(ctx, stalledProducer{cancel: cancel}, &sarama.ProducerMessage{}), context.Canceled)
+}
