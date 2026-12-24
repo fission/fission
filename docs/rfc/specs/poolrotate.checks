@@ -1,0 +1,3 @@
+poolrotate-matchenvironment:Fresh
+poolrotate-matchuid:Isolated
+poolrotate-checkpoduid:Preserved

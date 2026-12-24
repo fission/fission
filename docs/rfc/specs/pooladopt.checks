@@ -1,0 +1,4 @@
+pooladopt-deployment:D1ClaimedPodsReachable
+pooladopt-early:D1ClaimedPodsReachable
+pooladopt-reset:D2NoFalseIdle
+pooladopt-charge:D3NoPhantomRequest

@@ -1,0 +1,4 @@
+configadopt-capturebefore:Fresh
+configadopt-comparerevision:Fresh
+configadopt-selectsnapshot:KeepWarm
+configadopt-rejectunknown:Verified

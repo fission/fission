@@ -1,0 +1,5 @@
+podcleanup-stale:RetireRoute
+podcleanup-queue:KeepTarget
+podcleanup-cache:KeepService
+podcleanup-delete:KeepPod
+podcleanup-drop:FinishCleanup

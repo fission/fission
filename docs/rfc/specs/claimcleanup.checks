@@ -1,0 +1,4 @@
+claimcleanup-uid:KeepReplacement
+claimcleanup-retry:KeepReplacement
+claimcleanup-transient:RetireClaim
+claimcleanup-conflict:NoAmbiguousClaim

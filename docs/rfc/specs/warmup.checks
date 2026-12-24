@@ -1,0 +1,5 @@
+warmup-count:Bounded
+warmup-epoch:CurrentLabel
+warmup-cache:CurrentLabel
+warmup-pod:KeepReplacement
+warmup-status:CurrentStatus
