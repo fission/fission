@@ -6,6 +6,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -261,4 +262,34 @@ func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+b.token)
 	return b.next.RoundTrip(r)
+}
+
+// Fission forwards raw tool arguments. A float64 round trip would silently
+// change integer identifiers above 2^53 before the function receives them.
+func TestToolNumericArguments(t *testing.T) {
+	t.Parallel()
+	const args = `{"count":3.0,"size":1e2,"id":9007199254740993}`
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var got map[string]json.Number
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+		assert.Equal(t, map[string]json.Number{"count": "3.0", "size": "1e2", "id": "9007199254740993"}, got)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(backend.Close)
+	reg := NewRegistry()
+	e := entry("ns-a", "fn1", "numbers")
+	e.InputSchema = []byte(`{"type":"object","additionalProperties":{"type":"integer"}}`)
+	reg.Upsert(e)
+	s := NewServer(reg, NewProxy(backend.URL, nil, logr.Discard(), 0), NewAuthorizer(nil), logr.Discard())
+	s.ApplyToolDelta([]ToolEntry{e}, nil)
+	srv := httptest.NewServer(s.HTTPHandler())
+	t.Cleanup(srv.Close)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	sess, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: srv.URL}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sess.Close() })
+	res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: e.ToolName, Arguments: json.RawMessage(args)})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.False(t, res.IsError)
 }

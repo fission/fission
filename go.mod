@@ -7,7 +7,7 @@ require (
 	github.com/IBM/sarama v1.62.0
 	github.com/anishathalye/porcupine v1.3.1
 	github.com/bep/debounce v1.2.1
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.17
 	github.com/dchest/uniuri v1.2.0
 	github.com/dustin/go-humanize v1.1.0
 	github.com/fatih/color v1.19.0
@@ -26,8 +26,8 @@ require (
 	github.com/minio/minio-go/v7 v7.4.1
 	github.com/moby/moby/api v1.56.1
 	github.com/moby/moby/client v0.6.2
-	github.com/modelcontextprotocol/go-sdk v1.8.0
-	github.com/ohler55/ojg v1.28.9
+	github.com/modelcontextprotocol/go-sdk v1.9.1
+	github.com/ohler55/ojg v1.28.10
 	github.com/ory/dockertest/v3 v3.12.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
