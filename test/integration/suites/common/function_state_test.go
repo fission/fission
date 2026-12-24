@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	hmacauth "github.com/fission/fission/pkg/auth/hmac"
+	"github.com/fission/fission/pkg/statesvc/stateapi"
 	"github.com/fission/fission/test/integration/framework"
 )
 
@@ -160,6 +161,21 @@ func TestFunctionState(t *testing.T) {
 			Name: fnName, Env: env, Code: framework.WriteTestData(t, "nodejs/state/counter.js"),
 			State: true, StateMaxKeys: 2,
 		})
+		// Admin calls can access orphan keyspaces with default limits. Wait
+		// for a bearer list to confirm that statesvc has indexed this function
+		// and its quota before issuing any writes.
+		bearer := hmacauth.EncodeKeyForEnv(hmacauth.DeriveStateKeyspaceKey(secret, ns.Name, fnName))
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.StateSvcBaseURL()+"/v1/state", nil)
+			require.NoError(c, err)
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			req.Header.Set(stateapi.HeaderNamespace, ns.Name)
+			req.Header.Set(stateapi.HeaderKeyspace, fnName)
+			resp, err := f.HTTPClient().Do(req)
+			require.NoError(c, err)
+			defer resp.Body.Close()
+			assert.Equal(c, http.StatusOK, resp.StatusCode)
+		}, 30*time.Second, 250*time.Millisecond, "statesvc must recognize the function keyspace")
 		cliEnv := map[string]string{"FISSION_INTERNAL_AUTH_SECRET": string(secret)}
 
 		ns.CLIWithEnv(t, ctx, cliEnv, "fn", "state", "set", "--name", fnName, "--key", "k1", "--value", "v1")
