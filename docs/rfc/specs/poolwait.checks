@@ -1,0 +1,3 @@
+poolwait-evict:W1HasProvider
+poolwait-hot:W1HasProvider
+poolwait-stranded:W1HasProvider

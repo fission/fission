@@ -23,7 +23,17 @@ func NewQueue() *Queue {
 func (q *Queue) Push(item *svcWait) {
 	q.mutex.Lock()
 	defer q.mutex.Unlock()
-	q.items.PushBack(item)
+	item.position = q.items.PushBack(item)
+}
+
+// remove reports whether the waiter was still in this queue. list.Remove
+// leaves the list unchanged for elements already popped or in another group.
+func (q *Queue) remove(position *list.Element) bool {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	before := q.items.Len()
+	q.items.Remove(position)
+	return q.items.Len() < before
 }
 
 func (q *Queue) Pop() *svcWait {

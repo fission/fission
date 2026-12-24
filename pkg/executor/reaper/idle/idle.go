@@ -185,10 +185,10 @@ func getDeploymentObj(kubeobjs []apiv1.ObjectReference) *apiv1.ObjectReference {
 	return nil
 }
 
-func scaleDeploymentToMinScale(ctx context.Context, logger logr.Logger, kubeClient kubernetes.Interface, namespace, name string, replicas int32) error {
+func scaleDeploymentToMinScale(ctx context.Context, logger logr.Logger, kubeClient kubernetes.Interface, namespace, name, resourceVersion string, replicas int32) error {
 	logger.Info("scaling down idle deployment", "deployment", name, "namespace", namespace, "replicas", replicas)
 	_, err := kubeClient.AppsV1().Deployments(namespace).UpdateScale(ctx, name, &autoscalingv1.Scale{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, ResourceVersion: resourceVersion},
 		Spec:       autoscalingv1.ScaleSpec{Replicas: replicas},
 	}, metav1.UpdateOptions{})
 	return err
@@ -296,7 +296,7 @@ func podKeyFromFsvc(fsvc *fscache.FuncSvc) string {
 }
 
 func (s *PoolDeleteStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) error {
-	if _, ok := s.fsCache.WebsocketFsvc.Load(fsvc.Name); ok {
+	if s.fsCache.HasWebsocket(fsvc) {
 		return nil
 	}
 	// Skip provisioned pods — the provisioner (RFC-0026) is actively
@@ -381,12 +381,15 @@ func (s *PoolDeleteStrategy) drainThenDelete(ctx context.Context, fsvc *fscache.
 
 	// Strategic-merge null deletes the label; a no-op for pods that never
 	// carried it.
-	patch := fmt.Sprintf(`{"metadata":{"labels":{"%s":null}}}`, fv1.SERVED_LABEL)
 	for i := range fsvc.KubernetesObjects {
 		obj := fsvc.KubernetesObjects[i]
 		if !strings.EqualFold(obj.Kind, "pod") {
 			continue
 		}
+		// Revoke pending publication atomically with removing the label.
+		// The API rejects a patch that would change the immutable UID.
+		patch := fmt.Sprintf(`{"metadata":{"uid":%q,"annotations":{"%s":null},"labels":{"%s":null}}}`,
+			obj.UID, fv1.SERVE_PENDING_ANNOTATION, fv1.SERVED_LABEL)
 		_, err := s.kubeClient.CoreV1().Pods(obj.Namespace).Patch(ctx, obj.Name, k8sTypes.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
 		if err != nil && !k8sErrs.IsNotFound(err) {
 			s.logger.Error(err, "error unlabeling idle pod for drain", "pod", obj.Name, "ns", obj.Namespace)
@@ -423,6 +426,11 @@ func (s *PoolDeleteStrategy) drainThenDelete(ctx context.Context, fsvc *fscache.
 					time.Sleep(time.Duration(attempt) * 5 * time.Second)
 				}
 				if derr = reaper.DeleteKubeObject(dctx, kubeClient, &objs[i]); derr == nil {
+					break
+				}
+				// A UID conflict means the original pod is already gone.
+				if strings.EqualFold(objs[i].Kind, "pod") && objs[i].UID != "" && k8sErrs.IsConflict(derr) {
+					derr = nil
 					break
 				}
 			}
@@ -496,6 +504,10 @@ func (s *ScaleDownStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) err
 		return err
 	}
 
+	if fn.UID != fsvc.Function.UID {
+		// A newly created function may reuse the old name.
+		return nil
+	}
 	if s.checkEnv {
 		if _, ok := s.envUIDs[fsvc.Environment.UID]; !ok {
 			s.logger.Info("function environment no longer exists", "environment", fsvc.Environment.Name, "function", fsvc.Name)
@@ -522,7 +534,17 @@ func (s *ScaleDownStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) err
 	if currentDeploy.Spec.Replicas != nil && *currentDeploy.Spec.Replicas <= minScale {
 		return nil
 	}
-	if err := scaleDeploymentToMinScale(ctx, s.logger, s.kubeClient, deployObj.Namespace, deployObj.Name, minScale); err != nil {
+	// A replacement may have appeared before the GET, or a request
+	// may have refreshed this service while the API calls were in flight.
+	if currentDeploy.UID != deployObj.UID || !s.fsCache.StillIdle(fsvc, threshold) {
+		return nil
+	}
+	// A concurrent update after the GET must win. Re-evaluate on the next
+	// tick instead of retrying an obsolete scale decision.
+	if err := scaleDeploymentToMinScale(ctx, s.logger, s.kubeClient, deployObj.Namespace, deployObj.Name, currentDeploy.ResourceVersion, minScale); err != nil {
+		if k8sErrs.IsConflict(err) {
+			return nil
+		}
 		return err
 	}
 	metrics.RecordIdleReap(ctx, s.ExecutorType(), reapLag(idleFor, threshold))
