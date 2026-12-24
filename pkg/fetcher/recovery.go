@@ -27,8 +27,7 @@ func markStage(stage string) (*os.File, error) {
 	}
 	locked, err := tryStageLock(marker)
 	if err != nil || !locked {
-		marker.Close()
-		return nil, err
+		return nil, errors.Join(err, marker.Close())
 	}
 	if _, err := marker.WriteString(filepath.Base(stage)); err != nil {
 		return nil, errors.Join(err, releaseStage(marker))
