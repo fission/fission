@@ -401,7 +401,7 @@ func combinedHTTPRequest(ctx context.Context, opts invokeOptions) (*http.Respons
 		req.Header.Set(asyncinvoke.HeaderInvokeMode, opts.InvokeModeHeader)
 	}
 
-	var transport http.RoundTripper = otelhttp.NewTransport(http.DefaultTransport)
+	transport := otelhttp.NewTransport(http.DefaultTransport)
 	if opts.SignWithHMAC {
 		secret := os.Getenv("FISSION_INTERNAL_AUTH_SECRET")
 		if secret != "" {

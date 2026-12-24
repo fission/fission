@@ -135,7 +135,7 @@ func MakeClient(logger logr.Logger, executorURL string, masterSecret []byte) Cli
 // MakeRouterClient identifies the router pod in confirmation requests.
 // Empty ownership fields preserve the legacy client behavior.
 func MakeRouterClient(logger logr.Logger, executorURL string, masterSecret []byte, router RouterIdentity) ClientInterface {
-	var rt http.RoundTripper = otelhttp.NewTransport(httpx.PooledTransport(executorIdleConnsPerHost))
+	rt := otelhttp.NewTransport(httpx.PooledTransport(executorIdleConnsPerHost))
 	if len(masterSecret) > 0 {
 		rt = hmacauth.ServiceSigner(masterSecret, hmacauth.ServiceExecutor, rt, time.Now)
 	}

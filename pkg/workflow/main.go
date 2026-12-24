@@ -119,7 +119,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 
 	// Invocations go to the router internal listener, signed exactly like the
 	// timer/mqtrigger publishers.
-	var rt http.RoundTripper = otelhttp.NewTransport(httpx.PooledTransport(defaultInvokerWorkers))
+	rt := otelhttp.NewTransport(httpx.PooledTransport(defaultInvokerWorkers))
 	if master := storagesvcClient.HMACSecretFromEnv(); len(master) > 0 {
 		rt = hmacauth.ServiceSigner(master, hmacauth.ServiceRouterInternal, rt, time.Now)
 	}
