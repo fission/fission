@@ -102,6 +102,9 @@ func SetupPortForward(ctx context.Context, client cmd.Client, namespace, labelSe
 // under the same application=fission-router label, so the internal listener must
 // be addressed by port rather than by the Service's (public) targetPort.
 func SetupPortForwardToPort(ctx context.Context, client cmd.Client, namespace, labelSelector string, port int) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid port %d", port)
+	}
 	pfMu.Lock()
 	defer pfMu.Unlock()
 
@@ -114,7 +117,7 @@ func SetupPortForwardToPort(ctx context.Context, client cmd.Client, namespace, l
 		return "", err
 	}
 	backend, err := portlessk8s.PortForward(client.RestConfig,
-		portlessk8s.LabelSelector(ns, labelSelector), portlessk8s.TargetPort(intstr.FromInt(port)))
+		portlessk8s.LabelSelector(ns, labelSelector), portlessk8s.TargetPort(intstr.FromInt32(int32(port))))
 	if err != nil {
 		return "", fmt.Errorf("error creating port-forward backend for %v: %w", labelSelector, err)
 	}

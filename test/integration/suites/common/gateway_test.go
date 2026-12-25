@@ -16,9 +16,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gatewayclient "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
 
+	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/test/integration/framework"
 )
 
@@ -29,11 +30,9 @@ import (
 // It is gated on TEST_GATEWAY_PARENTREF (e.g. "envoy-gateway/eg" or "eg"): the
 // test only runs against a cluster that has the Gateway API CRDs installed, a
 // Gateway controller, a Gateway to attach to, and the router started with
-// GATEWAY_API_ENABLED=true. Kind CI ships none of these, so the test skips
-// there — mirroring how the runtime-image-gated tests skip when their image env
-// is unset. The live HTTP-via-gateway request is not asserted here (it depends
-// on the operator's Gateway listener address); this checks the object Fission
-// owns, the same way TestIngress checks the Ingress object.
+// GATEWAY_API_ENABLED=true. The minimum-version CI job installs Envoy Gateway.
+// Check the route and the Gateway controller's acceptance independently
+// of the operator's listener address.
 func TestGatewayRoute(t *testing.T) {
 	t.Parallel()
 
@@ -42,13 +41,13 @@ func TestGatewayRoute(t *testing.T) {
 		t.Skip("TEST_GATEWAY_PARENTREF unset; skipping Gateway API route test (needs Gateway API CRDs, a Gateway, and the router started with GATEWAY_API_ENABLED)")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
 	runtime := f.Images().RequireNode(t)
 
-	gwClient, err := gatewayclient.NewForConfig(f.RestConfig())
+	gwClient, err := crd.NewClientGeneratorWithRestConfig(f.RestConfig()).GetGatewayClient()
 	require.NoError(t, err, "build gateway api client")
 
 	ns := f.NewTestNamespace(t)
@@ -71,7 +70,7 @@ func TestGatewayRoute(t *testing.T) {
 		"--route-host", hostName,
 		"--gateway", parentRef)
 	t.Cleanup(func() {
-		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
 		defer cancel()
 		_ = f.FissionClient().CoreV1().HTTPTriggers(ns.Name).Delete(dctx, routeName, metav1.DeleteOptions{})
 	})
@@ -79,7 +78,7 @@ func TestGatewayRoute(t *testing.T) {
 	// The router labels the HTTPRoute with functionName= and triggerName= (via
 	// util.GetDeployLabels), and creates it in POD_NAMESPACE (the router pod's
 	// own namespace), not the trigger's namespace.
-	listSel := "functionName=" + fnName + ",triggerName=" + routeName
+	listSel := client.MatchingLabels{"functionName": fnName, "triggerName": routeName}
 
 	// Parse the expected parentRef name (drop any "namespace/" prefix).
 	wantParentName := parentRef
@@ -90,9 +89,8 @@ func TestGatewayRoute(t *testing.T) {
 	requireHTTPRoute := func(t *testing.T, expectPath, expectHost string, expectExists bool) {
 		t.Helper()
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			list, err := gwClient.GatewayV1().HTTPRoutes(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
-				LabelSelector: listSel,
-			})
+			list := &gwapiv1.HTTPRouteList{}
+			err := gwClient.List(ctx, list, listSel)
 			if !assert.NoErrorf(c, err, "list httproutes") {
 				return
 			}
@@ -130,7 +128,8 @@ func TestGatewayRoute(t *testing.T) {
 	// implementation (Envoy Gateway in CI) must Accept the route, proving the
 	// HTTPRoute Fission generated is valid and attaches to the parent Gateway.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		list, err := gwClient.GatewayV1().HTTPRoutes(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: listSel})
+		list := &gwapiv1.HTTPRouteList{}
+		err := gwClient.List(ctx, list, listSel)
 		if !assert.NoErrorf(c, err, "list httproutes") || !assert.NotEmpty(c, list.Items) {
 			return
 		}

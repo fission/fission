@@ -7,7 +7,7 @@
 package v1
 
 import (
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 )
 
 // ToolConfigApplyConfiguration represents a declarative configuration of the ToolConfig type for use

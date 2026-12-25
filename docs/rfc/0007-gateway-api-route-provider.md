@@ -84,9 +84,10 @@ type RouteProvider interface {
 - One rule: `PathPrefix`/`Exact` match from `RouteConfig.Path` (default `/`); `BackendRefs` →
   `router` Service:80 (the same backend Ingress uses); annotations + `GetDeployLabels` labels.
 - TLS is the Gateway listener's responsibility in attach mode → not set on the `HTTPRoute`.
-- Client: a typed `sigs.k8s.io/gateway-api/pkg/client/clientset/versioned` clientset, doing
-  direct API create/update/delete (mirrors how the Ingress provider uses `kubernetes.Interface` —
-  no Manager cache informer for `HTTPRoute`). Reached via `crd.ClientGenerator.GetGatewayClient()`.
+- The provider uses typed Gateway API v1 HTTPRoutes with an uncached controller-runtime client.
+  The client maps HTTPRoutes directly to their namespaced REST endpoint without discovery or an informer.
+  This avoids importing generated apply configurations that use a different structured-merge-diff version from client-go.
+  Go callers of `crd.ClientGenerator.GetGatewayClient()` now use `client.Client` methods on `gwapiv1.HTTPRoute` objects.
 
 ### CRD (`pkg/apis/core/v1/types.go`)
 

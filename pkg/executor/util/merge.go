@@ -331,6 +331,9 @@ var allowedMergeContainerCapabilities = map[apiv1.Capability]struct{}{
 // authored against the OCI default cap set and need to be audited before
 // drop:["ALL"] can be applied uniformly. Tracked separately.
 func sanitizeContainerSecurityContext(c *apiv1.Container) {
+	if c.HostCgroupNamespace != nil && *c.HostCgroupNamespace {
+		c.HostCgroupNamespace = nil
+	}
 	if c.SecurityContext == nil {
 		return
 	}
@@ -343,6 +346,9 @@ func sanitizeContainerSecurityContext(c *apiv1.Container) {
 	// sanitization local to the merged result.
 	c.SecurityContext = c.SecurityContext.DeepCopy()
 	sc := c.SecurityContext
+	if opts := sc.CgroupOptions; opts != nil && opts.MountMode != nil && *opts.MountMode == apiv1.CgroupMountModeReadWrite {
+		sc.CgroupOptions = nil
+	}
 	if sc.Privileged != nil && *sc.Privileged {
 		sc.Privileged = new(false)
 	}

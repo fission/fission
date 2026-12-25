@@ -49,7 +49,7 @@ func (gp *GenericPool) createSvc(ctx context.Context, name string, labels map[st
 				{
 					Protocol:   apiv1.ProtocolTCP,
 					Port:       svcinfo.PortEnvRuntime,
-					TargetPort: intstr.FromInt(svcinfo.PortEnvRuntime),
+					TargetPort: intstr.FromInt32(svcinfo.PortEnvRuntime),
 				},
 			},
 			Selector: labels,
@@ -173,7 +173,7 @@ func (gpm *GenericPoolManager) ensureFunctionService(ctx context.Context, fn *fv
 				{
 					Protocol:   apiv1.ProtocolTCP,
 					Port:       svcinfo.PortEnvRuntime,
-					TargetPort: intstr.FromInt(svcinfo.PortEnvRuntime),
+					TargetPort: intstr.FromInt32(svcinfo.PortEnvRuntime),
 				},
 			},
 			Selector: selector,

@@ -11,6 +11,16 @@ This change does not affect existing Fission patch branches.
 Kubernetes 1.34 has reached [upstream end of life](https://kubernetes.io/releases/1.34/).
 Use an upstream-maintained version for production.
 
+The Kubernetes v0.38 client update refreshes the embedded PodSpec schemas.
+Before upgrading, check any legacy ScaleIO volumes in Function and Environment pod specs.
+Each ScaleIO volume must set `volumeName`.
+Tenant containers cannot request the host cgroup namespace or writable cgroup mounts.
+An API field in the CRD also requires support from the target cluster and its feature gates.
+
+Go consumers of `crd.ClientGenerator.GetGatewayClient` now receive a controller-runtime client for Gateway API v1 HTTPRoutes.
+Use `Get`, `List`, `Create`, `Update` and `Delete` with typed HTTPRoute objects.
+The Gateway API version and router RBAC requirements are unchanged.
+
 ## Cadence
 
 - A **minor release** (`1.N.0`) ships every quarter.

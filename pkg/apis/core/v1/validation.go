@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/robfig/cron/v3"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
@@ -126,10 +127,10 @@ func ValidateKubeLabel(field string, labels map[string]string) error {
 	var errs error
 
 	for k, v := range labels {
-		if problems := validation.IsQualifiedName(k); len(problems) > 0 {
+		if problems := content.IsLabelKey(k); len(problems) > 0 {
 			errs = errors.Join(errs, MakeValidationErr(ErrorInvalidValue, field+".Key", k, problems...))
 		}
-		if problems := validation.IsValidLabelValue(v); len(problems) > 0 {
+		if problems := content.IsLabelValue(v); len(problems) > 0 {
 			errs = errors.Join(errs, MakeValidationErr(ErrorInvalidValue, field+".Value", v, problems...))
 		}
 	}
@@ -1153,7 +1154,7 @@ func (config IngressConfig) Validate() error {
 
 	var totalSize int64
 	for k, v := range config.Annotations {
-		for _, msg := range validation.IsQualifiedName(strings.ToLower(k)) {
+		for _, msg := range content.IsLabelKey(strings.ToLower(k)) {
 			errs = errors.Join(errs, MakeValidationErr(ErrorInvalidValue, "HTTPTriggerSpec.IngressConfig.Annotations.key", k, msg))
 		}
 		totalSize += int64(len(k)) + int64(len(v))
@@ -1205,7 +1206,7 @@ func (config RouteConfig) Validate() error {
 
 	var totalSize int64
 	for k, v := range config.Annotations {
-		for _, msg := range validation.IsQualifiedName(strings.ToLower(k)) {
+		for _, msg := range content.IsLabelKey(strings.ToLower(k)) {
 			errs = errors.Join(errs, MakeValidationErr(ErrorInvalidValue, "HTTPTriggerSpec.RouteConfig.Annotations.key", k, msg))
 		}
 		totalSize += int64(len(k)) + int64(len(v))

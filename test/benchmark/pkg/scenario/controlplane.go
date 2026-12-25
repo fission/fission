@@ -142,7 +142,7 @@ func createSyntheticEndpoint(ctx context.Context, env *harness.Env, ns, tag stri
 		Spec: apiv1.ServiceSpec{
 			ClusterIP: apiv1.ClusterIPNone,
 			Selector:  map[string]string{fv1.FUNCTION_NAME: fnLabel},
-			Ports:     []apiv1.ServicePort{{Port: 8888, TargetPort: intstr.FromInt(8888)}},
+			Ports:     []apiv1.ServicePort{{Port: 8888, TargetPort: intstr.FromInt32(8888)}},
 		},
 	}
 	if _, err := env.Clients.Kube.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{}); err != nil {

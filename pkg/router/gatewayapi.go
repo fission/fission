@@ -17,10 +17,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gatewayclient "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/pkg/router/util"
 )
 
@@ -44,7 +45,7 @@ func buildRouteProviders(logger logr.Logger, kubeClient kubernetes.Interface, re
 	providers := []RouteProvider{newIngressRouteProvider(logger, kubeClient)}
 
 	if enabled, _ := strconv.ParseBool(os.Getenv(envGatewayAPIEnabled)); enabled {
-		gwClient, err := gatewayclient.NewForConfig(restConfig)
+		gwClient, err := crd.NewClientGeneratorWithRestConfig(restConfig).GetGatewayClient()
 		if err != nil {
 			return nil, fmt.Errorf("building gateway api client: %w", err)
 		}
@@ -86,12 +87,12 @@ func parseDefaultParentRefs(raw string) ([]gwapiv1.ParentReference, error) {
 // trigger.
 type gatewayRouteProvider struct {
 	logger            logr.Logger
-	client            gatewayclient.Interface
+	client            client.Client
 	namespace         string
 	defaultParentRefs []gwapiv1.ParentReference
 }
 
-func newGatewayRouteProvider(logger logr.Logger, client gatewayclient.Interface, defaultParentRefs []gwapiv1.ParentReference) *gatewayRouteProvider {
+func newGatewayRouteProvider(logger logr.Logger, client client.Client, defaultParentRefs []gwapiv1.ParentReference) *gatewayRouteProvider {
 	return &gatewayRouteProvider{
 		logger:            logger.WithName("gateway_provider"),
 		client:            client,
@@ -116,9 +117,10 @@ func (p *gatewayRouteProvider) Reconcile(ctx context.Context, trigger *fv1.HTTPT
 		return fmt.Errorf("trigger %q requests the gateway provider but no parentRefs are set and the router has no default Gateway configured", trigger.Name)
 	}
 
-	existing, err := p.client.GatewayV1().HTTPRoutes(p.namespace).Get(ctx, trigger.Name, metav1.GetOptions{})
+	existing := &gwapiv1.HTTPRoute{}
+	err := p.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if k8serrors.IsNotFound(err) {
-		_, err := p.client.GatewayV1().HTTPRoutes(p.namespace).Create(ctx, desired, metav1.CreateOptions{})
+		err := p.client.Create(ctx, desired)
 		if err != nil && !k8serrors.IsAlreadyExists(err) {
 			return err
 		}
@@ -139,7 +141,7 @@ func (p *gatewayRouteProvider) Reconcile(ctx context.Context, trigger *fv1.HTTPT
 		changes = true
 	}
 	if changes {
-		if _, err := p.client.GatewayV1().HTTPRoutes(p.namespace).Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+		if err := p.client.Update(ctx, existing); err != nil {
 			return err
 		}
 		p.logger.V(1).Info("updated httproute successfully for trigger", "trigger", trigger.Name)
@@ -150,7 +152,7 @@ func (p *gatewayRouteProvider) Reconcile(ctx context.Context, trigger *fv1.HTTPT
 // DeleteByName removes the HTTPRoute with the given name from the provider's
 // namespace. Idempotent: a missing HTTPRoute is not an error.
 func (p *gatewayRouteProvider) DeleteByName(ctx context.Context, name string) error {
-	err := p.client.GatewayV1().HTTPRoutes(p.namespace).Delete(ctx, name, metav1.DeleteOptions{})
+	err := p.client.Delete(ctx, &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: p.namespace, Name: name}})
 	if err != nil && !k8serrors.IsNotFound(err) {
 		return err
 	}

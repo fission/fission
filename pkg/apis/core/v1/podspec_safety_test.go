@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -76,7 +77,7 @@ func TestValidatePodSpecSafety_DangerousFields(t *testing.T) {
 		},
 		{
 			name:      "deprecated serviceAccount (alias) override",
-			mutate:    func(ps *apiv1.PodSpec) { ps.DeprecatedServiceAccount = "cluster-admin" },
+			mutate:    func(ps *apiv1.PodSpec) { ps.DeprecatedServiceAccount = "cluster-admin" }, //nolint:staticcheck // Exercise legacy input.
 			wantInErr: "serviceAccount",
 		},
 		{
@@ -509,6 +510,30 @@ func TestTenantContainerSurfaces_RejectSysAdmin(t *testing.T) {
 			if !strings.Contains(err.Error(), "SYS_ADMIN") {
 				t.Fatalf("error for %s must mention SYS_ADMIN, got: %v", tc.path, err)
 			}
+		})
+	}
+}
+
+func TestContainerCgroupSafety(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		container apiv1.Container
+		field     string
+	}{
+		{"host namespace without security context", apiv1.Container{HostCgroupNamespace: new(true)}, "hostCgroupNamespace"},
+		{"writable", apiv1.Container{SecurityContext: &apiv1.SecurityContext{CgroupOptions: &apiv1.CgroupOptions{MountMode: new(apiv1.CgroupMountModeReadWrite)}}}, "cgroupOptions.mountMode"},
+		{"isolated", apiv1.Container{HostCgroupNamespace: new(false), SecurityContext: &apiv1.SecurityContext{CgroupOptions: &apiv1.CgroupOptions{MountMode: new(apiv1.CgroupMountModeReadOnly)}}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateContainerSafety("runtime", &tc.container)
+			if tc.field == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.field)
+			require.ErrorContains(t, ValidatePodSpecSafety("pod", &apiv1.PodSpec{InitContainers: []apiv1.Container{tc.container}}), tc.field)
 		})
 	}
 }

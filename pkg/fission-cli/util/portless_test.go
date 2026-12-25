@@ -36,11 +36,11 @@ func TestResolveFissionService(t *testing.T) {
 	t.Run("single install resolves", func(t *testing.T) {
 		t.Parallel()
 		kube := fake.NewClientset(routerPod("fission", "router-1"),
-			routerSvc("fission", v1.ServicePort{Port: 80, TargetPort: intstr.FromInt(8888)}))
+			routerSvc("fission", v1.ServicePort{Port: 80, TargetPort: intstr.FromInt32(8888)}))
 		ns, tp, err := resolveFissionService(t.Context(), kube, "", selector)
 		require.NoError(t, err)
 		assert.Equal(t, "fission", ns)
-		assert.Equal(t, intstr.FromInt(8888), tp)
+		assert.Equal(t, intstr.FromInt32(8888), tp)
 	})
 
 	t.Run("two installs error with namespace hint", func(t *testing.T) {
@@ -55,7 +55,7 @@ func TestResolveFissionService(t *testing.T) {
 	t.Run("explicit namespace scopes the search", func(t *testing.T) {
 		t.Parallel()
 		kube := fake.NewClientset(routerPod("fission", "router-1"), routerPod("fission2", "router-2"),
-			routerSvc("fission2", v1.ServicePort{Port: 80, TargetPort: intstr.FromInt(8888)}))
+			routerSvc("fission2", v1.ServicePort{Port: 80, TargetPort: intstr.FromInt32(8888)}))
 		ns, _, err := resolveFissionService(t.Context(), kube, "fission2", selector)
 		require.NoError(t, err)
 		assert.Equal(t, "fission2", ns)
@@ -65,7 +65,7 @@ func TestResolveFissionService(t *testing.T) {
 		t.Parallel()
 		kube := fake.NewClientset(routerPod("fission", "router-1"),
 			routerSvc("fission",
-				v1.ServicePort{Name: "a", Port: 80, TargetPort: intstr.FromInt(8888)},
+				v1.ServicePort{Name: "a", Port: 80, TargetPort: intstr.FromInt32(8888)},
 				v1.ServicePort{Name: "b", Port: 81, TargetPort: intstr.FromString("http")}))
 		_, tp, err := resolveFissionService(t.Context(), kube, "", selector)
 		require.NoError(t, err)
