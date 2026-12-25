@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -67,7 +68,10 @@ func TestWebsocketEventAPI(t *testing.T) {
 		handler(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	}
-	events, err := client.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
+	// The API server can also emit Service events in the default namespace.
+	events, err := client.CoreV1().Events(pod.Namespace).List(ctx, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("involvedObject.uid", string(pod.UID)).String(),
+	})
 	require.NoError(t, err)
 	var reasons []string
 	for _, event := range events.Items {
