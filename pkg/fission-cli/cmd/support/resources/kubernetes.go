@@ -152,7 +152,7 @@ func (res KubernetesObjectDumper) Dump(ctx context.Context, dumpDir string) {
 // serviceClean remove sensitive data(e.g. public IP, external name) from service objects
 func serviceClean(svc corev1.Service) corev1.Service {
 	svc.Spec.ExternalIPs = []string{}
-	svc.Spec.LoadBalancerIP = ""
+	svc.Spec.LoadBalancerIP = "" //nolint:staticcheck // Redact legacy addresses from support bundles.
 	svc.Spec.LoadBalancerSourceRanges = []string{}
 	svc.Spec.ExternalName = ""
 	svc.Status.LoadBalancer = corev1.LoadBalancerStatus{}

@@ -47,10 +47,7 @@ func IsReadyPod(pod *v1.Pod) bool {
 }
 
 func IsPodTerminated(pod *v1.Pod) bool {
-	if phase := pod.Status.Phase; phase != v1.PodPending && phase != v1.PodRunning && phase != v1.PodUnknown {
-		return true
-	}
-	return false
+	return pod.Status.Phase == v1.PodSucceeded || pod.Status.Phase == v1.PodFailed
 }
 
 // PodContainerReadyStatus returns the number of ready containers and total containers present in pod

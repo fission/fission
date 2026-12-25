@@ -64,7 +64,7 @@ func (cn *Container) createOrGetSvc(ctx context.Context, fn *fv1.Function, deplo
 				{
 					Name:       "http-env",
 					Port:       int32(80),
-					TargetPort: intstr.FromInt(int(targetPort)),
+					TargetPort: intstr.FromInt32(targetPort),
 				},
 			},
 			Selector: deployLabels,

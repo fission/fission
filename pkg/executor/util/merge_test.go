@@ -517,3 +517,23 @@ func TestMergePodSpec_SanitizesContainerSecurityContext(t *testing.T) {
 		t.Errorf("InitContainer privileged=true must be sanitized to false")
 	}
 }
+
+func TestMergeContainerCgroups(t *testing.T) {
+	t.Parallel()
+	input := &apiv1.Container{
+		HostCgroupNamespace: new(true),
+		SecurityContext:     &apiv1.SecurityContext{CgroupOptions: &apiv1.CgroupOptions{MountMode: new(apiv1.CgroupMountModeReadWrite)}},
+	}
+	before := input.DeepCopy()
+	merged, err := MergeContainer(&apiv1.Container{}, input)
+	require.NoError(t, err)
+	assert.Nil(t, merged.HostCgroupNamespace)
+	require.NotNil(t, merged.SecurityContext)
+	assert.Nil(t, merged.SecurityContext.CgroupOptions)
+	assert.Equal(t, before, input)
+	input.HostCgroupNamespace = new(false)
+	input.SecurityContext.CgroupOptions.MountMode = new(apiv1.CgroupMountModeReadOnly)
+	merged, err = MergeContainer(&apiv1.Container{}, input)
+	require.NoError(t, err)
+	assert.Equal(t, input, merged)
+}

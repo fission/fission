@@ -76,7 +76,7 @@ func TestIsPodRunning(t *testing.T) {
 		{"pending", corev1.PodPending, false},
 		{"succeeded", corev1.PodSucceeded, false},
 		{"failed", corev1.PodFailed, false},
-		{"unknown", corev1.PodUnknown, false},
+		{"unknown", "Unknown", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -98,7 +98,8 @@ func TestIsPodTerminated(t *testing.T) {
 	}{
 		{"pending is not terminated", corev1.PodPending, false},
 		{"running is not terminated", corev1.PodRunning, false},
-		{"unknown is not terminated", corev1.PodUnknown, false},
+		{"unset phase is not terminated", "", false},
+		{"unknown is not terminated", "Unknown", false},
 		{"succeeded is terminated", corev1.PodSucceeded, true},
 		{"failed is terminated", corev1.PodFailed, true},
 	}

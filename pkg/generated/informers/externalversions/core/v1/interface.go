@@ -12,31 +12,31 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// CanaryConfigs returns a CanaryConfigInformer.
+	// CanaryConfigs returns a TypedCanaryConfigInformer.
 	CanaryConfigs() TypedCanaryConfigInformer
-	// Environments returns a EnvironmentInformer.
+	// Environments returns a TypedEnvironmentInformer.
 	Environments() TypedEnvironmentInformer
-	// FissionTenants returns a FissionTenantInformer.
+	// FissionTenants returns a TypedFissionTenantInformer.
 	FissionTenants() TypedFissionTenantInformer
-	// Functions returns a FunctionInformer.
+	// Functions returns a TypedFunctionInformer.
 	Functions() TypedFunctionInformer
-	// FunctionAliases returns a FunctionAliasInformer.
+	// FunctionAliases returns a TypedFunctionAliasInformer.
 	FunctionAliases() TypedFunctionAliasInformer
-	// FunctionVersions returns a FunctionVersionInformer.
+	// FunctionVersions returns a TypedFunctionVersionInformer.
 	FunctionVersions() TypedFunctionVersionInformer
-	// HTTPTriggers returns a HTTPTriggerInformer.
+	// HTTPTriggers returns a TypedHTTPTriggerInformer.
 	HTTPTriggers() TypedHTTPTriggerInformer
-	// KubernetesWatchTriggers returns a KubernetesWatchTriggerInformer.
+	// KubernetesWatchTriggers returns a TypedKubernetesWatchTriggerInformer.
 	KubernetesWatchTriggers() TypedKubernetesWatchTriggerInformer
-	// MessageQueueTriggers returns a MessageQueueTriggerInformer.
+	// MessageQueueTriggers returns a TypedMessageQueueTriggerInformer.
 	MessageQueueTriggers() TypedMessageQueueTriggerInformer
-	// Packages returns a PackageInformer.
+	// Packages returns a TypedPackageInformer.
 	Packages() TypedPackageInformer
-	// TimeTriggers returns a TimeTriggerInformer.
+	// TimeTriggers returns a TypedTimeTriggerInformer.
 	TimeTriggers() TypedTimeTriggerInformer
-	// Workflows returns a WorkflowInformer.
+	// Workflows returns a TypedWorkflowInformer.
 	Workflows() TypedWorkflowInformer
-	// WorkflowRuns returns a WorkflowRunInformer.
+	// WorkflowRuns returns a TypedWorkflowRunInformer.
 	WorkflowRuns() TypedWorkflowRunInformer
 }
 

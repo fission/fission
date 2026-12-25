@@ -29,6 +29,7 @@ type FunctionVersionInterface interface {
 	Create(ctx context.Context, functionVersion *corev1.FunctionVersion, opts metav1.CreateOptions) (*corev1.FunctionVersion, error)
 	Update(ctx context.Context, functionVersion *corev1.FunctionVersion, opts metav1.UpdateOptions) (*corev1.FunctionVersion, error)
 	Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts metav1.DeleteOptions) (metav1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts metav1.DeleteOptions, listOpts metav1.ListOptions) error
 	Get(ctx context.Context, name string, opts metav1.GetOptions) (*corev1.FunctionVersion, error)
 	List(ctx context.Context, opts metav1.ListOptions) (*corev1.FunctionVersionList, error)

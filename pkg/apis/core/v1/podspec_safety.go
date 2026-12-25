@@ -64,7 +64,7 @@ func ValidatePodSpecSafety(fieldPath string, ps *apiv1.PodSpec) error {
 	// DeprecatedServiceAccount is the pre-1.8 alias for ServiceAccountName.
 	// Kubernetes still honors it for backward compatibility so a tenant could
 	// otherwise bypass the ServiceAccountName check by setting this field.
-	if ps.DeprecatedServiceAccount != "" {
+	if ps.DeprecatedServiceAccount != "" { //nolint:staticcheck // Admission must also reject the legacy alias.
 		errs = errors.Join(errs, fmt.Errorf("%s.serviceAccount (deprecated, alias for serviceAccountName) override is not allowed", fieldPath))
 	}
 	for i, v := range ps.Volumes {
@@ -85,10 +85,8 @@ func ValidatePodSpecSafety(fieldPath string, ps *apiv1.PodSpec) error {
 	return errs
 }
 
-// ValidateContainerSafety rejects the SecurityContext fields of a single
-// container that would let a low-privilege tenant escape the container
-// sandbox: privileged=true, allowPrivilegeEscalation=true, and dangerous
-// Linux capabilities.
+// ValidateContainerSafety rejects host cgroup access, writable cgroup mounts,
+// privileged mode, privilege escalation and disallowed Linux capabilities.
 //
 // It exists as a standalone check because the Environment CRD exposes
 // `spec.runtime.container` and `spec.builder.container` — a bare
@@ -106,11 +104,20 @@ func ValidatePodSpecSafety(fieldPath string, ps *apiv1.PodSpec) error {
 // caller can identify which container failed (e.g.
 // "Environment.spec.runtime.container").
 func ValidateContainerSafety(fieldPath string, c *apiv1.Container) error {
-	if c == nil || c.SecurityContext == nil {
+	if c == nil {
 		return nil
 	}
 	var errs error
+	if c.HostCgroupNamespace != nil && *c.HostCgroupNamespace {
+		errs = errors.Join(errs, fmt.Errorf("%s.hostCgroupNamespace=true is not allowed", fieldPath))
+	}
 	sc := c.SecurityContext
+	if sc == nil {
+		return errs
+	}
+	if opts := sc.CgroupOptions; opts != nil && opts.MountMode != nil && *opts.MountMode == apiv1.CgroupMountModeReadWrite {
+		errs = errors.Join(errs, fmt.Errorf("%s.securityContext.cgroupOptions.mountMode=ReadWrite is not allowed", fieldPath))
+	}
 	if sc.Privileged != nil && *sc.Privileged {
 		errs = errors.Join(errs, fmt.Errorf(
 			"%s.securityContext.privileged=true is not allowed", fieldPath))

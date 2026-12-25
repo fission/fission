@@ -104,7 +104,7 @@ func NewFunctionAliasInformerWithOptions(client versioned.Interface, namespace s
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
 func NewTypedFunctionAliasInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) FunctionAliasIndexInformer {
-	gvr := schema.GroupVersionResource{Group: "fission.io", Version: "v1", Resource: "functionaliass"}
+	gvr := schema.GroupVersionResource{Group: "fission.io", Version: "v1", Resource: "functionaliases"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
 	return cache.NewTypedSharedIndexInformer[*apiscorev1.FunctionAlias](cache.NewSharedIndexInformerWithOptions(

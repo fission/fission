@@ -332,10 +332,10 @@ func (deploy *NewDeploy) getResources(env *fv1.Environment, fn *fv1.Function) ap
 	}
 	for _, key := range []apiv1.ResourceName{apiv1.ResourceCPU, apiv1.ResourceMemory} {
 		if q := fn.Spec.Resources.Requests[key]; !q.IsZero() {
-			resources.Requests[key] = q.DeepCopy()
+			resources.Requests[key] = q
 		}
 		if q := fn.Spec.Resources.Limits[key]; !q.IsZero() {
-			resources.Limits[key] = q.DeepCopy()
+			resources.Limits[key] = q
 		}
 	}
 	return *resources
@@ -370,7 +370,7 @@ func (deploy *NewDeploy) createOrGetSvc(ctx context.Context, fn *fv1.Function, d
 					Name: "http-env",
 					Port: int32(80),
 					// Since Function spec now supports Port , should we make this configurable too?
-					TargetPort: intstr.FromInt(svcinfo.PortEnvRuntime),
+					TargetPort: intstr.FromInt32(svcinfo.PortEnvRuntime),
 				},
 			},
 			Selector: deployLabels,
