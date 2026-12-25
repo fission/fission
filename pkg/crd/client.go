@@ -12,13 +12,17 @@ import (
 	"github.com/go-logr/logr"
 	kedaClient "github.com/kedacore/keda/v2/pkg/generated/clientset/versioned"
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 	"k8s.io/client-go/rest"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
-	gatewayclient "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
+	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/fission/fission/pkg/generated/clientset/versioned"
 	"github.com/fission/fission/pkg/utils"
@@ -37,7 +41,7 @@ type (
 		GetApiExtensionsClient() (apiextensionsclient.Interface, error)
 		GetMetricsClient() (metricsclient.Interface, error)
 		GetKedaClient() (kedaClient.Interface, error)
-		GetGatewayClient() (gatewayclient.Interface, error)
+		GetGatewayClient() (client.Client, error)
 	}
 
 	ClientGenerator struct {
@@ -116,12 +120,21 @@ func (cg *ClientGenerator) GetKedaClient() (kedaClient.Interface, error) {
 	return kedaClient.NewForConfig(config)
 }
 
-func (cg *ClientGenerator) GetGatewayClient() (gatewayclient.Interface, error) {
+func (cg *ClientGenerator) GetGatewayClient() (client.Client, error) {
 	config, err := cg.getRestConfig()
 	if err != nil {
 		return nil, err
 	}
-	return gatewayclient.NewForConfig(config)
+	// Only HTTPRoutes are managed. Map the stable API directly so creating
+	// this uncached client needs neither discovery nor an informer.
+	scheme := runtime.NewScheme()
+	if err := gwapiv1.Install(scheme); err != nil {
+		return nil, err
+	}
+	gv := schema.GroupVersion{Group: gwapiv1.GroupName, Version: gwapiv1.GroupVersion.Version}
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{gv})
+	mapper.Add(gv.WithKind("HTTPRoute"), meta.RESTScopeNamespace)
+	return client.New(config, client.Options{Scheme: scheme, Mapper: mapper})
 }
 
 func NewClientGenerator() *ClientGenerator {

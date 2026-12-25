@@ -5,20 +5,35 @@
 package router
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gatewayfake "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/utils/loggerfactory"
 )
+
+func gatewayFake(t *testing.T) *fake.ClientBuilder {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, gwapiv1.Install(scheme))
+	return fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&gwapiv1.HTTPRoute{})
+}
+
+func getHTTPRoute(t *testing.T, c client.Reader, namespace, name string) (*gwapiv1.HTTPRoute, error) {
+	t.Helper()
+	hr := &gwapiv1.HTTPRoute{}
+	err := c.Get(t.Context(), client.ObjectKey{Namespace: namespace, Name: name}, hr)
+	return hr, err
+}
 
 func gatewayTrigger(name string, parentRefs ...fv1.GatewayParentRef) *fv1.HTTPTrigger {
 	rc := &fv1.RouteConfig{
@@ -37,14 +52,14 @@ func gatewayTrigger(name string, parentRefs ...fv1.GatewayParentRef) *fv1.HTTPTr
 
 func TestGatewayProviderLifecycle(t *testing.T) {
 	logger := loggerfactory.GetLogger()
-	client := gatewayfake.NewClientset()
+	client := gatewayFake(t).Build()
 	p := newGatewayRouteProvider(logger, client, nil)
 
 	trigger := gatewayTrigger("t1", fv1.GatewayParentRef{Name: "eg", Namespace: "envoy-gateway"})
 
 	// Create.
 	require.NoError(t, p.Reconcile(t.Context(), trigger))
-	hr, err := client.GatewayV1().HTTPRoutes(p.namespace).Get(t.Context(), "t1", metav1.GetOptions{})
+	hr, err := getHTTPRoute(t, client, p.namespace, "t1")
 	require.NoError(t, err, "httproute must be created for a gateway trigger")
 	require.Len(t, hr.Spec.ParentRefs, 1)
 	assert.Equal(t, gwapiv1.ObjectName("eg"), hr.Spec.ParentRefs[0].Name)
@@ -53,31 +68,37 @@ func TestGatewayProviderLifecycle(t *testing.T) {
 	require.Len(t, hr.Spec.Hostnames, 1)
 	assert.Equal(t, gwapiv1.Hostname("demo.example.com"), hr.Spec.Hostnames[0])
 
-	// Idempotent update (path changes).
+	// A Gateway controller owns status. A spec update must preserve it.
+	hr.Status.Parents = []gwapiv1.RouteParentStatus{{ParentRef: hr.Spec.ParentRefs[0], ControllerName: "example.org/gateway"}}
+	require.NoError(t, client.Status().Update(t.Context(), hr))
+	stale := hr.DeepCopy()
+	// Change the route path.
 	trigger.Spec.RouteConfig.Path = "/v2"
 	require.NoError(t, p.Reconcile(t.Context(), trigger))
-	hr, err = client.GatewayV1().HTTPRoutes(p.namespace).Get(t.Context(), "t1", metav1.GetOptions{})
+	hr, err = getHTTPRoute(t, client, p.namespace, "t1")
 	require.NoError(t, err)
 	require.Len(t, hr.Spec.Rules, 1)
 	require.Len(t, hr.Spec.Rules[0].Matches, 1)
 	assert.Equal(t, "/v2", *hr.Spec.Rules[0].Matches[0].Path.Value)
+	assert.Equal(t, stale.Status, hr.Status)
+	require.True(t, apierrors.IsConflict(client.Update(t.Context(), stale)))
 
 	// Switch provider to ingress -> gateway provider deletes its HTTPRoute.
 	trigger.Spec.RouteConfig.Provider = fv1.RouteProviderIngress
 	require.NoError(t, p.Reconcile(t.Context(), trigger))
-	_, err = client.GatewayV1().HTTPRoutes(p.namespace).Get(t.Context(), "t1", metav1.GetOptions{})
+	_, err = getHTTPRoute(t, client, p.namespace, "t1")
 	assert.True(t, apierrors.IsNotFound(err), "httproute must be removed when the trigger switches away from the gateway provider")
 }
 
 func TestGatewayProviderUsesDefaultParentRefs(t *testing.T) {
 	logger := loggerfactory.GetLogger()
-	client := gatewayfake.NewClientset()
+	client := gatewayFake(t).Build()
 	defaultRefs := []gwapiv1.ParentReference{{Name: "shared-gw"}}
 	p := newGatewayRouteProvider(logger, client, defaultRefs)
 
 	// Trigger lists no parentRefs of its own -> falls back to the default.
 	require.NoError(t, p.Reconcile(t.Context(), gatewayTrigger("t2")))
-	hr, err := client.GatewayV1().HTTPRoutes(p.namespace).Get(t.Context(), "t2", metav1.GetOptions{})
+	hr, err := getHTTPRoute(t, client, p.namespace, "t2")
 	require.NoError(t, err)
 	require.Len(t, hr.Spec.ParentRefs, 1)
 	assert.Equal(t, gwapiv1.ObjectName("shared-gw"), hr.Spec.ParentRefs[0].Name)
@@ -85,24 +106,25 @@ func TestGatewayProviderUsesDefaultParentRefs(t *testing.T) {
 
 func TestGatewayProviderNoParentRefsErrors(t *testing.T) {
 	logger := loggerfactory.GetLogger()
-	client := gatewayfake.NewClientset()
+	client := gatewayFake(t).Build()
 	p := newGatewayRouteProvider(logger, client, nil)
 
 	// No trigger parentRefs and no default -> error, no object created.
 	err := p.Reconcile(t.Context(), gatewayTrigger("t3"))
 	require.Error(t, err)
-	_, getErr := client.GatewayV1().HTTPRoutes(p.namespace).Get(t.Context(), "t3", metav1.GetOptions{})
+	_, getErr := getHTTPRoute(t, client, p.namespace, "t3")
 	assert.True(t, apierrors.IsNotFound(getErr))
 }
 
 func TestGatewayProviderAnnotationDriftAndNoop(t *testing.T) {
 	logger := loggerfactory.GetLogger()
-	client := gatewayfake.NewClientset()
 	var updates int
-	client.PrependReactor("update", "httproutes", func(k8stesting.Action) (bool, runtime.Object, error) {
-		updates++
-		return false, nil, nil // fall through to the default tracker
-	})
+	client := gatewayFake(t).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			updates++
+			return c.Update(ctx, obj, opts...)
+		},
+	}).Build()
 	p := newGatewayRouteProvider(logger, client, nil)
 
 	trigger := gatewayTrigger("ta", fv1.GatewayParentRef{Name: "eg"})
@@ -117,7 +139,7 @@ func TestGatewayProviderAnnotationDriftAndNoop(t *testing.T) {
 	trigger.Spec.RouteConfig.Annotations = map[string]string{"a": "2", "b": "3"}
 	require.NoError(t, p.Reconcile(t.Context(), trigger))
 	assert.Equal(t, 1, updates, "annotation drift must issue exactly one Update")
-	hr, err := client.GatewayV1().HTTPRoutes(p.namespace).Get(t.Context(), "ta", metav1.GetOptions{})
+	hr, err := getHTTPRoute(t, client, p.namespace, "ta")
 	require.NoError(t, err)
 	assert.Equal(t, "2", hr.Annotations["a"])
 	assert.Equal(t, "3", hr.Annotations["b"])

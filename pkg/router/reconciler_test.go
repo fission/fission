@@ -17,7 +17,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	gatewayfake "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
@@ -118,7 +117,7 @@ func TestHTTPTriggerReconcilerGatewayAndSwitch(t *testing.T) {
 		},
 	}
 	ts, cl, kc := newReconcilerTS(t, fn, trigger)
-	gw := gatewayfake.NewClientset()
+	gw := gatewayFake(t).Build()
 	r := &httpTriggerReconciler{logger: ts.logger, client: cl, ts: ts, providers: []RouteProvider{
 		newIngressRouteProvider(ts.logger, kc),
 		newGatewayRouteProvider(ts.logger, gw, nil),
@@ -128,7 +127,7 @@ func TestHTTPTriggerReconcilerGatewayAndSwitch(t *testing.T) {
 	// Gateway provider creates the HTTPRoute; ingress provider creates nothing.
 	_, err := r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
-	_, err = gw.GatewayV1().HTTPRoutes(podNamespace).Get(t.Context(), "tg", metav1.GetOptions{})
+	_, err = getHTTPRoute(t, gw, podNamespace, "tg")
 	require.NoError(t, err, "HTTPRoute must be created for a gateway trigger")
 	_, err = kc.NetworkingV1().Ingresses(podNamespace).Get(t.Context(), "tg", metav1.GetOptions{})
 	assert.True(t, apierrors.IsNotFound(err), "no Ingress should exist for a gateway trigger")
@@ -140,7 +139,7 @@ func TestHTTPTriggerReconcilerGatewayAndSwitch(t *testing.T) {
 	require.NoError(t, cl.Update(t.Context(), trigger))
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
-	_, err = gw.GatewayV1().HTTPRoutes(podNamespace).Get(t.Context(), "tg", metav1.GetOptions{})
+	_, err = getHTTPRoute(t, gw, podNamespace, "tg")
 	assert.True(t, apierrors.IsNotFound(err), "HTTPRoute must be removed after switching to the ingress provider")
 	_, err = kc.NetworkingV1().Ingresses(podNamespace).Get(t.Context(), "tg", metav1.GetOptions{})
 	require.NoError(t, err, "Ingress must be created after switching to the ingress provider")
