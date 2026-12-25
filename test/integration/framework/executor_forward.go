@@ -14,8 +14,10 @@ import (
 
 	portless "github.com/sanketsudake/go-portless"
 	portlessk8s "github.com/sanketsudake/go-portless/k8s"
+	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -35,7 +37,11 @@ func (f executorForward) target(ctx context.Context) ([]portlessk8s.Option, erro
 		return nil, err
 	}
 	if svc.Spec.Selector["fission.io/executor-routing"] != "selector" {
-		return []portlessk8s.Option{portlessk8s.Service(f.namespace, svc.Name)}, nil
+		pod, port, err := f.executorPod(ctx, svc)
+		if err != nil {
+			return nil, err
+		}
+		return []portlessk8s.Option{portlessk8s.Pod(f.namespace, pod), portlessk8s.TargetPort(port)}, nil
 	}
 	if len(svc.Spec.IPFamilies) == 0 {
 		return nil, fmt.Errorf("executor Service has no address family")
@@ -56,6 +62,36 @@ func (f executorForward) target(ctx context.Context) ([]portlessk8s.Option, erro
 		return nil, fmt.Errorf("no ready executor pod in %s", name)
 	}
 	return []portlessk8s.Option{portlessk8s.Pod(f.namespace, pod.Name), portlessk8s.TargetPort(intstr.FromInt32(*s.Ports[0].Port))}, nil
+}
+
+// During a rolling restore the old pod can still report Ready after its
+// listener closes. The portless Service resolver checks Ready but does not
+// exclude pods with a deletion timestamp. Pin this dial to a live pod.
+func (f executorForward) executorPod(ctx context.Context, svc *corev1.Service) (string, intstr.IntOrString, error) {
+	var port intstr.IntOrString
+	if len(svc.Spec.Selector) == 0 || len(svc.Spec.Ports) != 1 {
+		return "", port, fmt.Errorf("expected an executor selector and a single port")
+	}
+	port = svc.Spec.Ports[0].TargetPort
+	if port.String() == "" || port.String() == "0" {
+		port = intstr.FromInt32(svc.Spec.Ports[0].Port)
+	}
+	pods, err := f.client.CoreV1().Pods(f.namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(svc.Spec.Selector).String()})
+	if err != nil {
+		return "", port, err
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		for _, c := range pod.Status.Conditions {
+			if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+				return pod.Name, port, nil
+			}
+		}
+	}
+	return "", port, fmt.Errorf("no ready non-terminating executor pod in %s", f.namespace)
 }
 
 // Each new connection resolves the current leader. Tie the SPDY session
