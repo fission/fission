@@ -173,7 +173,7 @@ generate-crd-ref-docs:
 	# crd-ref-docs: https://github.com/elastic/crd-ref-docs
 	go tool crd-ref-docs --source-path=pkg/apis/core/v1 --config=tools/crd-ref-docs/config.yaml --renderer markdown
 	cp tools/crd-ref-docs/header.md crd_docs.md
-	cat out.md >> crd_docs.md && rm out.md
+	sed -f tools/crd-ref-docs/markdown.sed out.md >> crd_docs.md && rm out.md
 	mv crd_docs.md ../fission.io/content/en/docs/reference/crd-reference.md
 
 all-generators: codegen generate-crds generate-swagger-doc generate-cli-docs generate-crd-ref-docs
