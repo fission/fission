@@ -659,6 +659,8 @@ type (
 		// number). Webhook-capped at 256KiB (etcd objects cap at ~1.5MiB) —
 		// pass larger inputs by reference.
 		// +optional
+		// +kubebuilder:validation:Schemaless
+		// +kubebuilder:pruning:PreserveUnknownFields
 		Input *apiextensionsv1.JSON `json:"input,omitempty"`
 	}
 
@@ -695,6 +697,8 @@ type (
 		// larger outputs spill to the statestore KV and OutputRef points
 		// there (the CLI dereferences).
 		// +optional
+		// +kubebuilder:validation:Schemaless
+		// +kubebuilder:pruning:PreserveUnknownFields
 		Output *apiextensionsv1.JSON `json:"output,omitempty"`
 		// +optional
 		OutputRef string `json:"outputRef,omitempty"`
@@ -1403,6 +1407,7 @@ type (
 		// open object schema ({"type":"object"}).
 		// +optional
 		// +kubebuilder:pruning:PreserveUnknownFields
+		// +kubebuilder:validation:Schemaless
 		InputSchema *apiextensionsv1.JSON `json:"inputSchema,omitempty"`
 
 		// ToolName overrides the advertised tool name. Defaults to
