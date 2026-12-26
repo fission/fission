@@ -8,6 +8,9 @@ package serial_test
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/test/integration/framework"
@@ -80,8 +84,19 @@ func TestDynamicTenantLifecycle(t *testing.T) {
 	ns.CreateEnv(t, ctx, framework.EnvOptions{Name: envName, Image: pyImage, Poolsize: 1})
 
 	fnName := "hello-" + ns.ID
-	codePath := framework.WriteTestData(t, "python/hello/hello.py")
-	ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: fnName, Env: envName, Code: codePath})
+	ns.CreateConfigMap(t, ctx, "runtime-config", map[string]string{"revision": "first"})
+	ns.CreateSecret(t, ctx, "runtime-secret", map[string]string{"revision": "initial"})
+	codePath := filepath.Join(t.TempDir(), "hello.py")
+	code := fmt.Sprintf(`from pathlib import Path
+
+def main():
+    config = Path("/configs/%[1]s/runtime-config/revision").read_text()
+    secret = Path("/secrets/%[1]s/runtime-secret/revision").read_text()
+    return "hello " + config + " " + secret
+`, tenantNS)
+	require.NoError(t, os.WriteFile(codePath, []byte(code), 0o600))
+	ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: fnName, Env: envName, Code: codePath,
+		ConfigMaps: []string{"runtime-config"}, Secrets: []string{"runtime-secret"}})
 
 	routeURL := "/" + fnName
 	ns.CreateRoute(t, ctx, framework.RouteOptions{Function: fnName, URL: routeURL, Method: "GET"})
@@ -130,7 +145,7 @@ func TestDynamicTenantLifecycle(t *testing.T) {
 	//    that namespace A's key cannot auth as B — is a separate negative test,
 	//    tracked as a follow-up; this asserts the positive path only.)
 	r := f.Router(t)
-	body := r.GetEventually(t, ctx, "/fission-function/"+tenantNS+"/"+fnName, framework.BodyContains("hello"))
+	body := r.GetEventually(t, ctx, "/fission-function/"+tenantNS+"/"+fnName, framework.BodyContains("hello first initial"))
 	require.Contains(t, strings.ToLower(body), "hello")
 
 	// The public HTTPTrigger path must work too: the router re-enqueued the new
@@ -153,6 +168,15 @@ func TestDynamicTenantLifecycle(t *testing.T) {
 	// shows the per-namespace informer fed the EndpointSlices into the index.
 	hitsBefore := scrapeRouterMetric(t, ctx, f, "fission_router_endpointcache_hits_total")
 	assertWarmPathHit(t, ctx, r, f, routeURL, hitsBefore, "warm path never served tenant %q's function", tenantNS)
+
+	// Each rotation must independently reach a previously warmed function.
+	core := f.KubeClient().CoreV1()
+	_, err = core.ConfigMaps(tenantNS).Patch(ctx, "runtime-config", types.MergePatchType, []byte(`{"data":{"revision":"second"}}`), metav1.PatchOptions{})
+	require.NoError(t, err)
+	r.GetEventually(t, ctx, routeURL, framework.BodyContains("hello second initial"))
+	_, err = core.Secrets(tenantNS).Patch(ctx, "runtime-secret", types.MergePatchType, []byte(`{"stringData":{"revision":"rotated"}}`), metav1.PatchOptions{})
+	require.NoError(t, err)
+	r.GetEventually(t, ctx, routeURL, framework.BodyContains("hello second rotated"))
 
 	// 4. Onboarding + serving a fresh tenant must not have rolled any
 	//    control-plane pod (#3298: the whole point of the dynamic model).

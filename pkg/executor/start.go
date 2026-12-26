@@ -125,8 +125,7 @@ func executorCacheOptions() crcache.Options {
 		// Secret cache would mirror every Secret in the cluster into the executor's
 		// memory, the one read the design forbids. Override the per-type namespaces
 		// to the env-seeded set, leaving the cluster-wide default to the Tier-A CRDs
-		// only. (Operators needing Tier-B reads in arbitrary runtime-onboarded
-		// namespaces use cluster mode, which goes cluster-wide above.)
+		// only. The leader watches metadata separately for runtime tenants.
 		byObject[&corev1.Secret{}] = crcache.ByObject{Namespaces: nsConfig}
 		byObject[&corev1.ConfigMap{}] = crcache.ByObject{Namespaces: nsConfig}
 		// ReplicaSets (poolmgr's specialized-pod cleanup watch) are not label-bounded
@@ -410,7 +409,8 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 	// ConfigMap/Secret changes recycle the pods of functions that mount them.
 	// These reconcilers replace the cms informer event handlers and, like the
 	// other mutating controllers, run on the elected leader only.
-	if err := cms.RegisterReconcilers(ctx, crMgr, logger, fissionClient, executorTypes); err != nil {
+	syncConfigWatches, err := cms.RegisterReconcilers(ctx, crMgr, logger, fissionClient, executorTypes)
+	if err != nil {
 		return err
 	}
 
@@ -479,7 +479,7 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 	// without a restart. The cache is cluster-wide for Tier-A types in this mode
 	// (executorCacheOptions); the tenant controller still owns provisioning.
 	// AddResolverSync is a no-op when dynamic tenancy is off.
-	if err := tenant.AddResolverSync(crMgr); err != nil {
+	if err := tenant.AddResolverSync(crMgr, syncConfigWatches); err != nil {
 		return fmt.Errorf("unable to add tenant resolver-sync: %w", err)
 	}
 

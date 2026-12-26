@@ -19,12 +19,11 @@ import (
 // A watch registered after election sees a changed object as
 // an initial Add and loses the rotation. Subscribe before the cache starts.
 // The controller still owns its queue and only the leader runs workers.
-func registerWatch(ctx context.Context, mgr ctrl.Manager, obj client.Object, r reconcile.Reconciler, name string) error {
+func registerWatch(ctx context.Context, mgr ctrl.Manager, obj client.Object, w *configWatch, r reconcile.Reconciler, name string) error {
 	informer, err := mgr.GetCache().GetInformer(ctx, obj)
 	if err != nil {
 		return err
 	}
-	w := newConfigWatch()
 	if _, err := informer.AddEventHandler(w); err != nil {
 		return err
 	}

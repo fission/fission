@@ -31,14 +31,16 @@ Comprehensively unit-tested: the security-critical invariant that the executor's
 
 Integration CI exercises **one posture per k8s leg** so every mode stays covered: `v1.32.11` = `dynamic` (the serial `TestDynamicTenantLifecycle` onboards a fresh namespace at runtime and asserts no restart), `v1.36.1` = `cluster` (the serial `TestClusterTenantAutoOnboard` runs a function in a fresh auto-onboarded namespace and asserts the fetcher's grant stays a per-namespace RoleBinding, never a ClusterRoleBinding), `v1.34.8` = `static`.
 
+In dynamic mode, the elected executor watches Secret and ConfigMap metadata in each tenant namespace added at runtime.
+The ordinary cache still covers the namespaces configured at startup.
+An initial list does not recycle pods.
+Rotation uses the same work queues as the startup watches.
+Offboarding cancels the namespace watches and leadership loss stops all of them.
+
 ## Remaining (refinements + optional hardening — not on the critical path)
 
 None of these block any mode from working; each warrants its own focused change.
 
-- **Phase 4b — Tier-B dynamic caches (dynamic mode only).**
-  The executor's Secret/ConfigMap watch is namespace-scoped to the env-seeded set, so in `dynamic` mode a function in a runtime-onboarded namespace works (the fetcher reads Secrets directly) but RFC-0004 pod-recycle-on-config-change does not yet follow a config change in that namespace.
-  Closing it needs a dynamic per-namespace `cluster.Cluster` with reliable teardown — the PRD's highest-risk new code.
-  (`cluster` mode does not have this gap; its cache is cluster-wide.)
 - **Builder `/build` channel verification.**
   The builder *container* has no master env wired by buildermgr, so `/build` is pass-through today (buildermgr ns-signs, the builder does not verify).
   An additive hardening.
