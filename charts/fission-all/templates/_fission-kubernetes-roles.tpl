@@ -108,6 +108,11 @@ rules:
 {{- end }}
 {{- define "executor-kuberules" }}
 rules:
+{{- if .Values.networkPolicy.poolmgrEnv }}
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["list"]
+{{- end }}
 {{- include "leases-kuberules" . }}
 - apiGroups:
   - ""

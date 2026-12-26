@@ -1704,6 +1704,9 @@ grafana:
 ## `environmentNetworkPolicy` knob below for environment-pod egress.
 networkPolicy:
   enabled: false
+  # Opt in only on clusters that enforce NetworkPolicy. Provision and check
+  # the function pod ingress policy in each tenant namespace.
+  poolmgrEnv: false
 
 
 ## environmentNetworkPolicy: egress isolation for environment/function pods.

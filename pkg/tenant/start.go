@@ -97,6 +97,10 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		tenantReleaseNamespace = ""
 	}
 	tenantR := &TenantReconciler{logger: logger.WithName("tenant"), client: crMgr.GetClient(), resolver: resolver, master: master, releaseNamespace: tenantReleaseNamespace}
+	if os.Getenv("FISSION_POOLMGR_ENV") == "true" {
+		tenantR.policyNamespace = releaseNamespace
+		tenantR.policyReader = crMgr.GetAPIReader()
+	}
 	// Watch FissionTenant spec changes AND Namespace create/delete: the Ready
 	// condition and the resolver entry depend on whether the target namespace
 	// exists, which the FissionTenant watch alone cannot observe.

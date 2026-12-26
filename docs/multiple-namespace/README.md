@@ -97,3 +97,18 @@ Remaining items (the dynamic-mode Tier-B recycle refinement + optional hardening
 - **Tier-A watch** — one cluster-wide, label/predicate-filtered cache for Fission CRDs + Fission-labeled workloads (low sensitivity, free dynamic discovery).
 - **Tier-B watch** — per-namespace dynamic `cluster.Cluster` for Secrets/ConfigMaps (tenant data — never cluster-wide).
 - **Master vs derived key** — the master HMAC secret stays in the control-plane release namespace; tenants receive only `HKDF(master, service:namespace)` derived keys.
+
+## PoolMgr specialization policy
+
+Set `networkPolicy.poolmgrEnv=true` only if the cluster network plugin enforces ingress policies.
+Enable `networkPolicy.enabled` and `internalAuth.enabled` first.
+Verify that unrelated pods cannot reach ports 8000 and 8888.
+Kubernetes API checks cannot confirm packet filtering.
+
+Helm installs `functionpods-allow-internal` in the configured function namespaces.
+The tenant controller creates missing policies for new tenants and checks them every minute.
+It needs cluster-wide permission to create NetworkPolicies.
+It leaves existing policies unchanged and reports a conflict if their rules differ.
+Remove extra ingress grants that select pool pods before using environment injection.
+Disabling the option stops reconciliation.
+Controller-created policies remain until their owner tenant is deleted.

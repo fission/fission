@@ -28,6 +28,13 @@ spec:
         command: ["/fission-bundle"]
         args: ["--tenantController"]
         env:
+        {{- if .Values.networkPolicy.poolmgrEnv }}
+        {{- if or (not .Values.networkPolicy.enabled) (not .Values.internalAuth.enabled) }}
+        {{- fail "networkPolicy.poolmgrEnv requires networkPolicy.enabled and internalAuth.enabled" }}
+        {{- end }}
+        - name: FISSION_POOLMGR_ENV
+          value: "true"
+        {{- end }}
         {{- include "leaderElection.envs" (dict "enabled" (dig "leaderElection" "enabled" false (.Values.tenantController | default dict))) | indent 8 }}
         - name: DEBUG_ENV
           value: {{ .Values.debugEnv | quote }}

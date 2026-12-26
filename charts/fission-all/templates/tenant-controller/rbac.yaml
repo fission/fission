@@ -11,6 +11,15 @@ metadata:
   labels:
     chart: "{{ .Chart.Name }}-{{ .Chart.Version }}"
 rules:
+{{- if .Values.networkPolicy.poolmgrEnv }}
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  resourceNames: ["functionpods-allow-internal"]
+  verbs: ["get"]
+{{- end }}
 - apiGroups:
   - fission.io
   resources:
