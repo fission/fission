@@ -56,6 +56,16 @@ The controller skips it (and offboards it, tearing down its Fission RBAC/keys, i
 Removing the label re-onboards it.
 The `fission.io/enabled` label is thus a symmetric override: `true` opts in (dynamic mode), `false` opts out (cluster mode), absent = the mode default.
 
+**Deleting a tenant and its Functions**
+
+If you plan to keep the namespace, delete unwanted Functions and wait for cleanup before you offboard the tenant.
+Offboarding removes workload permissions in dynamic mode.
+It leaves the Function definitions in place.
+If a Function is already terminating or you delete it later, the executor releases only its own cleanup finalizer after it verifies that no active tenant targets the namespace.
+It does not manage workloads in the offboarded namespace.
+Kubernetes garbage collection removes resources with owner references.
+If you keep the namespace, check for remaining workloads, especially when `disableOwnerReference` is enabled.
+
 ---
 
 ## Phase status

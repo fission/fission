@@ -118,8 +118,9 @@ type functionReconciler struct {
 	client         client.Client
 	apiReader      client.Reader
 	backends       map[fv1.ExecutorType]executortype.FuncReconciler
-	finalizer      bool     // add+honour the cleanup finalizer (opt-in)
-	lastReconciled sync.Map // client.ObjectKey -> *fv1.Function
+	finalizer      bool                     // add+honour the cleanup finalizer (opt-in)
+	tenants        *utils.NamespaceResolver // nil for a namespace-scoped cache
+	lastReconciled sync.Map                 // client.ObjectKey -> *fv1.Function
 }
 
 // updateFinalizerWithRetry reads directly from the API on every conflict.
@@ -160,6 +161,50 @@ func (r *functionReconciler) retirePrevious(ctx context.Context, old *fv1.Functi
 	return nil
 }
 
+// A terminating Function may first appear on an informer relist after
+// offboarding. Admit only the deletion that still needs our finalizer.
+func functionWatch(tenants *utils.NamespaceResolver) predicate.Predicate {
+	changes := predicate.Or(controller.GenerationOrUIDChanged(), deletionTimestampPredicate)
+	if tenants == nil {
+		return changes
+	}
+	return predicate.And(changes, predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return obj != nil && (tenants.IsTenant(obj.GetNamespace()) ||
+			(!obj.GetDeletionTimestamp().IsZero() && controllerutil.ContainsFinalizer(obj, functionFinalizer)))
+	}))
+}
+
+// Offboarding revokes workload RBAC. Never dispatch a backend for an
+// unowned namespace. Confirm membership directly before dropping our
+// finalizer because the resolver can lag startup or re-onboarding.
+func (r *functionReconciler) drainOffboarded(ctx context.Context, fn *fv1.Function) (ctrl.Result, error) {
+	if fn.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(fn, functionFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	var tenants fv1.FissionTenantList
+	if err := r.apiReader.List(ctx, &tenants); err != nil {
+		return ctrl.Result{}, err
+	}
+	for i := range tenants.Items {
+		ft := &tenants.Items[i]
+		if ft.Spec.Namespace == fn.Namespace && ft.DeletionTimestamp.IsZero() {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+	}
+	var readmitted bool
+	stale, err := r.updateFinalizerWithRetry(ctx, fn, func(live *fv1.Function) bool {
+		readmitted = r.tenants.IsTenant(live.Namespace)
+		return !readmitted && controllerutil.RemoveFinalizer(live, functionFinalizer)
+	})
+	if readmitted {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+	if err == nil && !stale {
+		r.lastReconciled.Delete(client.ObjectKeyFromObject(fn))
+	}
+	return ctrl.Result{}, err
+}
+
 func (r *functionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var old *fv1.Function
 	if v, ok := r.lastReconciled.Load(req.NamespacedName); ok {
@@ -169,6 +214,10 @@ func (r *functionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err := r.client.Get(ctx, req.NamespacedName, fn); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
+		}
+		if r.tenants != nil && !r.tenants.IsTenant(req.Namespace) {
+			r.lastReconciled.Delete(req.NamespacedName)
+			return ctrl.Result{}, nil
 		}
 		if old == nil {
 			return ctrl.Result{}, nil
@@ -185,6 +234,10 @@ func (r *functionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, r.retirePrevious(ctx, old)
 	}
 
+	// A queued key can outlive membership or resolve to a replacement.
+	if r.tenants != nil && !r.tenants.IsTenant(fn.Namespace) {
+		return r.drainOffboarded(ctx, fn)
+	}
 	deleting := !fn.DeletionTimestamp.IsZero()
 	held := controllerutil.ContainsFinalizer(fn, functionFinalizer)
 	if deleting && !held {
@@ -295,18 +348,13 @@ func RegisterReconciler(mgr ctrl.Manager, logger logr.Logger, executorTypes map[
 	// self-healing). The Manager cache already scopes those types to
 	// executor-managed objects (executorManagedSelector), so only newdeploy /
 	// container workloads reach the delete-only watch.
-	// Spec/delete events drive the reconciler; when the cache is cluster-wide
-	// (dynamic OR cluster mode) the membership predicate is ANDed on so the
-	// cluster-wide cache only reconciles Functions in live tenant namespaces (no-op
-	// in static mode, where the cache is already namespace-scoped).
-	funcPredicate := predicate.Or(controller.GenerationOrUIDChanged(), deletionTimestampPredicate)
 	if utils.CrdWatchClusterWide() {
-		funcPredicate = predicate.And(funcPredicate, controller.MembershipPredicate(utils.DefaultNSResolver()))
+		r.tenants = utils.DefaultNSResolver()
 	}
 	b := builder.ControllerManagedBy(mgr).
 		Named("executor-function").
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: funcReconcileConcurrency}).
-		For(&fv1.Function{}, builder.WithPredicates(funcPredicate)).
+		For(&fv1.Function{}, builder.WithPredicates(functionWatch(r.tenants))).
 		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(ownedObjectToFunction),
 			builder.WithPredicates(deleteOnlyPredicate)).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(ownedObjectToFunction),
