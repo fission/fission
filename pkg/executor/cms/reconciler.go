@@ -13,17 +13,21 @@ import (
 	"github.com/go-logr/logr"
 	apiv1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/metadata"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/executor/executortype"
 	"github.com/fission/fission/pkg/generated/clientset/versioned"
+	"github.com/fission/fission/pkg/utils"
 )
 
 // ConfigMapReconciler recycles pods of functions that reference a changed ConfigMap.
 type ConfigMapReconciler struct {
+	dynamic       *tenantWatches
 	retries       sync.Map
 	logger        logr.Logger
 	client        client.Client
@@ -33,7 +37,15 @@ type ConfigMapReconciler struct {
 
 func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	cm := &apiv1.ConfigMap{}
-	if err := r.client.Get(ctx, req.NamespacedName, cm); err != nil {
+	if meta, runtimeNS, err := r.dynamic.lookup(req, mapsResource); err != nil {
+		return ctrl.Result{}, err
+	} else if runtimeNS {
+		if meta == nil {
+			r.retries.Delete(req)
+			return ctrl.Result{}, nil
+		}
+		cm.ObjectMeta = *meta
+	} else if err := r.client.Get(ctx, req.NamespacedName, cm); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.retries.Delete(req)
 			return ctrl.Result{}, nil
@@ -52,6 +64,7 @@ func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 // SecretReconciler recycles pods of functions that reference a changed Secret.
 type SecretReconciler struct {
+	dynamic       *tenantWatches
 	retries       sync.Map
 	logger        logr.Logger
 	client        client.Client
@@ -61,7 +74,15 @@ type SecretReconciler struct {
 
 func (r *SecretReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	s := &apiv1.Secret{}
-	if err := r.client.Get(ctx, req.NamespacedName, s); err != nil {
+	if meta, runtimeNS, err := r.dynamic.lookup(req, secretsResource); err != nil {
+		return ctrl.Result{}, err
+	} else if runtimeNS {
+		if meta == nil {
+			r.retries.Delete(req)
+			return ctrl.Result{}, nil
+		}
+		s.ObjectMeta = *meta
+	} else if err := r.client.Get(ctx, req.NamespacedName, s); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.retries.Delete(req)
 			return ctrl.Result{}, nil
@@ -81,31 +102,54 @@ func (r *SecretReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 // RegisterReconcilers wires the ConfigMap + Secret reconcilers onto the executor
 // Manager. They watch through the Manager's (namespace-scoped) cache and, like
 // the rest of the executor's mutating controllers, run on the elected leader
-// only.
+// only. The returned hook follows successful tenant resolver refreshes.
 func RegisterReconcilers(ctx context.Context, mgr ctrl.Manager, logger logr.Logger, fissionClient versioned.Interface,
-	types map[fv1.ExecutorType]executortype.ExecutorType) error {
+	types map[fv1.ExecutorType]executortype.ExecutorType) (func() bool, error) {
 	if err := mgr.GetFieldIndexer().IndexField(ctx, &fv1.FunctionVersion{}, versionObjectIndex, versionObjectKeys); err != nil {
-		return fmt.Errorf("indexing pool version configuration references: %w", err)
+		return nil, fmt.Errorf("indexing pool version configuration references: %w", err)
+	}
+	cmQueue, secretQueue := newConfigWatch(), newConfigWatch()
+	var dynamic *tenantWatches
+	hook := func() bool { return false }
+	if utils.DynamicNamespacesEnabled() {
+		mc, err := metadata.NewForConfig(mgr.GetConfig())
+		if err != nil {
+			return nil, err
+		}
+		resolver := utils.DefaultNSResolver()
+		dynamic = &tenantWatches{
+			logger:   logger,
+			resolver: resolver,
+			seeded:   resolver.FissionNSWithOptions(utils.WithBuilderNs(), utils.WithFunctionNs(), utils.WithDefaultNs()),
+			client:   mc,
+			queues:   map[schema.GroupVersionResource]*configWatch{mapsResource: cmQueue, secretsResource: secretQueue},
+		}
+		if err := mgr.Add(dynamic); err != nil {
+			return nil, err
+		}
+		hook = dynamic.syncTenants
 	}
 	cmReconciler := &ConfigMapReconciler{
+		dynamic:       dynamic,
 		logger:        logger.WithName("configmap_reconciler"),
 		client:        mgr.GetClient(),
 		fissionClient: fissionClient,
 		types:         types,
 	}
-	if err := registerWatch(ctx, mgr, &apiv1.ConfigMap{}, cmReconciler, "executor-configmap"); err != nil {
-		return fmt.Errorf("error registering configmap reconciler: %w", err)
+	if err := registerWatch(ctx, mgr, &apiv1.ConfigMap{}, cmQueue, cmReconciler, "executor-configmap"); err != nil {
+		return nil, fmt.Errorf("error registering configmap reconciler: %w", err)
 	}
 	secretReconciler := &SecretReconciler{
+		dynamic:       dynamic,
 		logger:        logger.WithName("secret_reconciler"),
 		client:        mgr.GetClient(),
 		fissionClient: fissionClient,
 		types:         types,
 	}
-	if err := registerWatch(ctx, mgr, &apiv1.Secret{}, secretReconciler, "executor-secret"); err != nil {
-		return fmt.Errorf("error registering secret reconciler: %w", err)
+	if err := registerWatch(ctx, mgr, &apiv1.Secret{}, secretQueue, secretReconciler, "executor-secret"); err != nil {
+		return nil, fmt.Errorf("error registering secret reconciler: %w", err)
 	}
-	return nil
+	return hook, nil
 }
 
 type refreshTarget struct {
