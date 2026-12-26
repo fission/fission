@@ -172,6 +172,7 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			// indicate this pod is managed by this executor.
 			annotations := gp.getDeployAnnotations(gp.environment)
 			annotations[fv1.SERVE_PENDING_ANNOTATION] = "true"
+			stampRuntime(annotations, chosenPod, gp.environment)
 			patch := podRelabelPatch{Metadata: podRelabelMetadata{
 				ResourceVersion: chosenPod.ResourceVersion,
 				Annotations:     annotations,
@@ -280,4 +281,41 @@ func (gp *GenericPool) deletePoolPod(ctx context.Context, name string, uid k8sTy
 		}
 		return err
 	})
+}
+
+const (
+	claimedRuntimeName = "fission.io/claimed-runtime"
+	claimedRuntimeID   = "fission.io/claimed-container-id"
+)
+
+// Record the running container in the same resource-version guarded patch
+// as the claim. A warm pod may already have restarted before specialization.
+func stampRuntime(annotations map[string]string, pod *apiv1.Pod, env *fv1.Environment) {
+	name := env.Name
+	if c := env.Spec.Runtime.Container; c != nil && c.Name != "" && env.Spec.Runtime.PodSpec != nil {
+		name = c.Name
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == name && status.ContainerID != "" {
+			annotations[claimedRuntimeName] = name
+			annotations[claimedRuntimeID] = status.ContainerID
+			return
+		}
+	}
+}
+
+// A replacement process in the same pod has the same address, but no
+// in-memory function. Do not infer replacement from a readiness transition.
+func lostRuntime(pod *apiv1.Pod) bool {
+	id := pod.Annotations[claimedRuntimeID]
+	name := pod.Annotations[claimedRuntimeName]
+	if id == "" || name == "" || pod.Labels["managed"] != "false" || pod.Labels[fv1.FUNCTION_UID] == "" || pod.Labels[fv1.EXECUTOR_TYPE] != string(fv1.ExecutorTypePoolmgr) || pod.DeletionTimestamp != nil {
+		return false
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == name {
+			return status.ContainerID != "" && status.ContainerID != id
+		}
+	}
+	return false
 }

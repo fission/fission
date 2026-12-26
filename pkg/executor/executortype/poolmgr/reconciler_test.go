@@ -269,3 +269,34 @@ func TestPoolmgrReadyPodReconciler(t *testing.T) {
 		assert.NotContains(t, e.enqueued, "e1", "a Path B pod must not reach the plain pool's queue")
 	})
 }
+
+func TestRetireReplacedRuntime(t *testing.T) {
+	t.Parallel()
+	pod := warmPod("claimed", "env-uid", corev1.PodRunning, "false")
+	pod.UID = "pod-uid"
+	pod.Labels[fv1.FUNCTION_UID] = "fn-uid"
+	pod.Annotations = map[string]string{}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "fetcher", ContainerID: "containerd://sidecar"},
+		{Name: "python", ContainerID: "containerd://original", RestartCount: 2},
+	}
+	env := &fv1.Environment{Name: "python"}
+	stampRuntime(pod.Annotations, pod, env)
+	pod.Status.ContainerStatuses[0].ContainerID = "containerd://other"
+	assert.False(t, lostRuntime(pod))
+	pod.Status.ContainerStatuses[1].ContainerID = ""
+	assert.False(t, lostRuntime(pod))
+	pod.Status.ContainerStatuses[1].ContainerID = "containerd://replacement"
+	require.True(t, lostRuntime(pod))
+	key := client.ObjectKeyFromObject(pod)
+	var retired []podCleanupKey
+	r := &readyPodReconciler{client: crClientK8s(pod), retire: func(k podCleanupKey) { retired = append(retired, k) }}
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	assert.Equal(t, []podCleanupKey{{ObjectKey: key, UID: pod.UID}}, retired)
+	pod.Labels["managed"] = "true"
+	assert.False(t, lostRuntime(pod))
+	pod.Labels["managed"] = "false"
+	pod.Annotations = nil
+	assert.False(t, lostRuntime(pod))
+}
