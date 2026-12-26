@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/test/integration/framework"
 	"github.com/fission/fission/test/integration/testdata"
 )
@@ -44,6 +45,14 @@ func writeEchoEnvPy(t *testing.T, keys ...string) string {
 // It is the E1 assertion narrowed to the executors phase 1 supports — the
 // values a function declares are the values it observes.
 func TestFunctionEnvVars(t *testing.T) {
+	testEnvVars(t, "newdeploy")
+}
+
+func TestPoolEnvVars(t *testing.T) {
+	testEnvVars(t, "poolmgr")
+}
+
+func testEnvVars(t *testing.T, executor string) {
 	t.Parallel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
@@ -51,6 +60,9 @@ func TestFunctionEnvVars(t *testing.T) {
 
 	f := framework.Connect(t)
 	runtime := f.Images().RequirePython(t)
+	if executor == "poolmgr" {
+		runtime = "ghcr.io/fission/python-env:1.36.0"
+	}
 
 	ns := f.NewTestNamespace(t)
 	envName := "py-fnenv-" + ns.ID
@@ -59,19 +71,35 @@ func TestFunctionEnvVars(t *testing.T) {
 	cmName := "env-cm-" + ns.ID
 
 	ns.CreateEnv(t, ctx, framework.EnvOptions{Name: envName, Image: runtime})
+	if executor == "poolmgr" {
+		envs := f.FissionClient().CoreV1().Environments(ns.Name)
+		env, err := envs.Get(ctx, envName, metav1.GetOptions{})
+		require.NoError(t, err)
+		if env.Annotations == nil {
+			env.Annotations = map[string]string{}
+		}
+		env.Annotations[fv1.PoolEnvAnnotation] = "v1"
+		_, err = envs.Update(ctx, env, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
 	ns.CreateSecret(t, ctx, secName, map[string]string{"token": "s3cr3t", "other": "ignored"})
 	ns.CreateConfigMap(t, ctx, cmName, map[string]string{"level": "debug"})
 
 	code := writeEchoEnvPy(t, "DATABASE_URL", "token", "API_TOKEN", "level", "LOG_LEVEL")
-	ns.CreateFunction(t, ctx, framework.FunctionOptions{
+	opts := framework.FunctionOptions{
 		Name: fnName, Env: envName, Code: code,
-		ExecutorType: "newdeploy", MinScale: 1, MaxScale: 2,
-		EnvVars: []string{"DATABASE_URL=postgres://db"},
+		ExecutorType: executor,
+		EnvVars:      []string{"DATABASE_URL=postgres://db"},
 		// whole object (every data key becomes a variable), one key by its own
 		// name, and one key renamed.
 		EnvFromSecrets:    []string{secName, secName + "/token:API_TOKEN"},
 		EnvFromConfigMaps: []string{cmName + "/level:LOG_LEVEL"},
-	})
+	}
+	if executor == "newdeploy" {
+		opts.MinScale = 1
+		opts.MaxScale = 2
+	}
+	ns.CreateFunction(t, ctx, opts)
 	ns.CreateRoute(t, ctx, framework.RouteOptions{Function: fnName, URL: "/" + fnName, Method: "GET"})
 
 	body := f.Router(t).GetEventually(t, ctx, "/"+fnName, framework.BodyContains("DATABASE_URL=postgres://db"))
@@ -130,11 +158,7 @@ func TestFunctionEnvVarRotation(t *testing.T) {
 		"rotating a Secret referenced only via env must recycle the function's pods")
 }
 
-// TestFunctionEnvVarsPoolmgrRejected pins the phase gate. Poolmgr injection
-// rides the specialize payload and needs the capability-gated runtime
-// contract, so until that lands a poolmgr function declaring env must be
-// REJECTED at admission rather than deployed with a silently empty
-// DATABASE_URL — which is the failure this whole feature exists to prevent.
+// Unannotated runtimes must be rejected before a function can serve.
 func TestFunctionEnvVarsPoolmgrRejected(t *testing.T) {
 	t.Parallel()
 
@@ -142,7 +166,8 @@ func TestFunctionEnvVarsPoolmgrRejected(t *testing.T) {
 	defer cancel()
 
 	f := framework.Connect(t)
-	runtime := f.Images().RequirePython(t)
+	f.Images().RequirePython(t)
+	const runtime = "ghcr.io/fission/python-env:1.35.0"
 
 	ns := f.NewTestNamespace(t)
 	envName := "py-envgate-" + ns.ID
@@ -152,7 +177,7 @@ func TestFunctionEnvVarsPoolmgrRejected(t *testing.T) {
 	_, err := ns.CLICaptureStdoutWithEnvBestEffort(t, ctx, nil, "fn", "create", "--name", "fn-gate-"+ns.ID,
 		"--env", envName, "--code", code,
 		"--executortype", "poolmgr", "--env-var", "DATABASE_URL=postgres://db")
-	require.Error(t, err, "poolmgr must reject env/envFrom until the specialize-payload phase lands")
+	require.Error(t, err, "poolmgr requires an opted-in runtime")
 	assert.Contains(t, strings.ToLower(err.Error()), "poolmgr",
 		"the rejection must name the executor so the user knows what to change")
 }

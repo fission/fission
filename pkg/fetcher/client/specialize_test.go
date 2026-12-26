@@ -85,3 +85,21 @@ func TestSpecializationReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestPoolEnvRequiresFetcherAck(t *testing.T) {
+	t.Parallel()
+	req := &fetcher.FunctionSpecializeRequest{FetchReq: fetcher.FunctionFetchRequest{PoolEnv: &fetcher.PoolEnvSources{}}}
+	for _, reply := range []string{"", "{}", fetcher.PoolEnvAck} {
+		c := makeClientWithTransport(logr.Discard(), "http://fetcher", replyFunc(func(r *http.Request) (*http.Response, error) {
+			require.Equal(t, "/specialize-env", r.URL.Path)
+			require.NoError(t, r.Body.Close())
+			return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(strings.NewReader(reply))}, nil
+		}))
+		err := c.Specialize(t.Context(), req)
+		if reply == fetcher.PoolEnvAck {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
+	}
+}

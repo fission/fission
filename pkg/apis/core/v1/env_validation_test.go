@@ -85,10 +85,6 @@ func TestValidateFunctionEnv(t *testing.T) {
 	}
 }
 
-// TestFunctionSpecEnvPhaseGates pins the RFC-0030 phase-1 gates: poolmgr (and
-// empty executor type, which defaults to poolmgr) rejects env/envFrom until
-// the specialize-payload phase lands, and a set MountPath is rejected rather
-// than silently ignored until files mode lands.
 func TestFunctionSpecEnvPhaseGates(t *testing.T) {
 	t.Parallel()
 
@@ -123,7 +119,7 @@ func TestFunctionSpecEnvPhaseGates(t *testing.T) {
 
 		fn.Spec.Env = []apiv1.EnvVar{{Name: "DATABASE_URL", Value: "postgres://db"}}
 		fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = ExecutorTypePoolmgr
-		require.Error(t, fn.ValidateForAdmission(), "poolmgr gate must be rejected at admission")
+		require.NoError(t, fn.ValidateForAdmission(), "the webhook checks the live Environment")
 
 		fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = ExecutorTypeNewdeploy
 		fn.Spec.Secrets = []SecretReference{{Namespace: "default", Name: "s", MountPath: "/etc/app"}}
@@ -157,20 +153,12 @@ func TestFunctionSpecEnvPhaseGates(t *testing.T) {
 		assert.NoError(t, newdeploySpec().Validate())
 	})
 
-	t.Run("poolmgr with env rejected", func(t *testing.T) {
-		t.Parallel()
+	for _, et := range []ExecutorType{ExecutorTypePoolmgr, ""} {
 		s := newdeploySpec()
-		s.InvokeStrategy.ExecutionStrategy.ExecutorType = ExecutorTypePoolmgr
-		assert.Error(t, s.Validate())
-	})
-
-	t.Run("empty executor type with env rejected (defaults to poolmgr)", func(t *testing.T) {
-		t.Parallel()
-		s := newdeploySpec()
-		s.InvokeStrategy = InvokeStrategy{}
-		assert.Error(t, s.Validate())
-	})
-
+		s.InvokeStrategy.ExecutionStrategy.ExecutorType = et
+		assert.True(t, s.UsesPoolEnv())
+		assert.NoError(t, s.validateEnvForAdmission())
+	}
 	// Files mode has landed, so a relative mountPath is accepted and only the
 	// unmaterialisable shapes are refused. Full rules: TestValidateMountPaths.
 	t.Run("mountPath must be relative and confined", func(t *testing.T) {

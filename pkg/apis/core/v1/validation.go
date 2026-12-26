@@ -444,9 +444,8 @@ func (spec FunctionSpec) validateForAdmission() error {
 }
 
 // validateEnvForAdmission holds the RFC-0030 admission rules: the env source
-// narrowing, the reserved-name denylist, the file-projection path rules, and
-// the remaining "not implemented yet" gate, which must reject rather than
-// silently ignore.
+// narrowing, the reserved-name denylist and file-projection path rules.
+// The webhook and executor check the live PoolMgr Environment separately.
 func (spec FunctionSpec) validateEnvForAdmission() error {
 	var errs error
 
@@ -457,14 +456,6 @@ func (spec FunctionSpec) validateEnvForAdmission() error {
 	}
 
 	errs = errors.Join(errs, validateFunctionEnv(spec.Env, spec.EnvFrom))
-
-	// Poolmgr injection rides the specialize payload and needs the
-	// capability-gated runtime contract (RFC-0030 §3); until that phase
-	// lands, reject rather than deploy a function whose DATABASE_URL
-	// would be silently empty. Empty executor type defaults to poolmgr.
-	if et := spec.InvokeStrategy.ExecutionStrategy.ExecutorType; et == ExecutorTypePoolmgr || et == "" {
-		errs = errors.Join(errs, MakeValidationErr(ErrorInvalidObject, "FunctionSpec.Env", "", "env/envFrom are not supported on the poolmgr executor yet (lands with RFC-0030 phase 2); use the newdeploy or container executor"))
-	}
 
 	// On the container executor the legacy name-only references are
 	// synthesized into EnvFrom by the executor; when the function declares

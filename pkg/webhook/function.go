@@ -7,6 +7,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/go-logr/logr"
 
@@ -121,6 +122,9 @@ func (r *Function) Validate(new *v1.Function) error {
 		}
 	}
 
+	if err := validatePoolEnv(r.reader, new.Spec, new.Namespace); err != nil {
+		return v1.AggregateValidationErrors("Function", err)
+	}
 	if hasMountPath(new.Spec) {
 		if err := rejectMountPathOnInfiniteEnv(r.reader, r.Logger, new.Spec, new.Namespace, new.Name); err != nil {
 			return v1.AggregateValidationErrors("Function", err)
@@ -218,4 +222,18 @@ func (r *Function) rejectStateOnInfiniteEnv(fn *v1.Function) error {
 		return fmt.Errorf("the state API (spec.state) is incompatible with environment %q (allowedFunctionsPerContainer: infinite): its pods serve multiple functions from one shared mount, which cannot deliver a per-function scoped state token", env.Name)
 	}
 	return nil
+}
+
+func validatePoolEnv(reader client.Reader, spec v1.FunctionSpec, namespace string) error {
+	if !spec.UsesPoolEnv() {
+		return nil
+	}
+	if os.Getenv("FISSION_POOLMGR_ENV") != "true" || reader == nil {
+		return fmt.Errorf("PoolMgr env requires networkPolicy.poolmgrEnv")
+	}
+	var env v1.Environment
+	if err := reader.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: spec.Environment.Name}, &env); err != nil {
+		return fmt.Errorf("checking PoolMgr Environment: %w", err)
+	}
+	return spec.ValidatePoolEnv(&env, namespace)
 }

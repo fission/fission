@@ -143,3 +143,18 @@ func (spec EnvironmentSpec) EffectiveTerminationGracePeriod() int64 {
 	}
 	return *spec.TerminationGracePeriod
 }
+
+const PoolEnvAnnotation = "fission.io/specialize-env"
+
+func (spec FunctionSpec) UsesPoolEnv() bool {
+	et := spec.InvokeStrategy.ExecutionStrategy.ExecutorType
+	return (et == "" || et == ExecutorTypePoolmgr) && (len(spec.Env) > 0 || len(spec.EnvFrom) > 0)
+}
+
+// ValidatePoolEnv runs at admission and again against the selected pool.
+func (spec FunctionSpec) ValidatePoolEnv(env *Environment, namespace string) error {
+	if env == nil || namespace == "" || env.Namespace != namespace || env.Name != spec.Environment.Name || env.Spec.Version < 2 || env.Spec.AllowedFunctionsPerContainer == AllowedFunctionsPerContainerInfinite || env.Annotations[PoolEnvAnnotation] != "v1" {
+		return errors.New("PoolMgr env requires a same-namespace, single-function v2 Environment with fission.io/specialize-env=v1")
+	}
+	return validateFunctionEnv(spec.Env, spec.EnvFrom)
+}

@@ -115,6 +115,6 @@ func (gpm *GenericPoolManager) getFunctionOCIPool(ctx context.Context, fn *fv1.F
 	}
 	return &ociPoolSpec{
 		archive:        pkg.Spec.Deployment.OCI,
-		fetcherVariant: len(fn.Spec.Secrets) > 0 || len(fn.Spec.ConfigMaps) > 0,
+		fetcherVariant: fn.Spec.UsesPoolEnv() || len(fn.Spec.Secrets) > 0 || len(fn.Spec.ConfigMaps) > 0,
 	}, nil
 }

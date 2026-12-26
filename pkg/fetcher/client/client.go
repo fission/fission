@@ -116,7 +116,14 @@ func (c *client) Specialize(ctx context.Context, req *fetcher.FunctionSpecialize
 	// Following a 307 or 308 would send a second load without a retry decision.
 	client := *c.httpClient
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	_, err := sendRequest(c.logger, ctx, &client, req, c.getSpecializeUrl(), specializeOnce)
+	url := c.getSpecializeUrl()
+	if req.FetchReq.PoolEnv != nil {
+		url += "-env"
+	}
+	body, err := sendRequest(c.logger, ctx, &client, req, url, specializeOnce)
+	if err == nil && req.FetchReq.PoolEnv != nil && string(body) != fetcher.PoolEnvAck {
+		return errors.New("fetcher did not acknowledge environment injection")
+	}
 	return err
 }
 

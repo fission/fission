@@ -347,11 +347,14 @@ func (fetcher *Fetcher) SpecializeHandler(w http.ResponseWriter, r *http.Request
 	var req FunctionSpecializeRequest
 	err = json.Unmarshal(body, &req)
 	if err != nil {
-		logger.Error(err, "error parsing request body")
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		http.Error(w, "invalid specialization request", http.StatusBadRequest)
 		return
 	}
 
+	if (r.URL.Path == "/specialize-env") != (req.FetchReq.PoolEnv != nil) {
+		http.Error(w, "invalid specialization endpoint", http.StatusBadRequest)
+		return
+	}
 	code, beforeLoad, err := fetcher.specializePod(ctx, req.FetchReq, req.LoadReq)
 	if err != nil {
 		if beforeLoad {
@@ -362,7 +365,11 @@ func (fetcher *Fetcher) SpecializeHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// all done
+	if req.FetchReq.PoolEnv != nil {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, PoolEnvAck)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -959,11 +966,23 @@ func (fetcher *Fetcher) specializePod(ctx context.Context, fetchReq FunctionFetc
 		}
 	}
 
+	if sources := fetchReq.PoolEnv; sources != nil {
+		values, err := fetcher.resolvePoolEnv(ctx, loadReq, sources)
+		if err != nil {
+			return http.StatusUnprocessableEntity, false, err
+		}
+		code, err = fetcher.loadWithEnv(ctx, loadReq, values)
+		return code, false, err
+	}
 	code, err = fetcher.loadRuntime(ctx, loadReq)
 	return code, false, err
 }
 
 func (fetcher *Fetcher) loadRuntime(ctx context.Context, loadReq FunctionLoadRequest) (int, error) {
+	return fetcher.loadWithEnv(ctx, loadReq, nil)
+}
+
+func (fetcher *Fetcher) loadWithEnv(ctx context.Context, loadReq FunctionLoadRequest, values map[string]string) (int, error) {
 	logger := otelUtils.LoggerWithTraceID(ctx, fetcher.logger)
 	var contentType string
 	var specializeURL string
@@ -972,7 +991,16 @@ func (fetcher *Fetcher) loadRuntime(ctx context.Context, loadReq FunctionLoadReq
 	// server, possibly an old env image, non-Go) — same non-Go-reader
 	// contract as run.go's local /v2/specialize call, so pin exact v1
 	// emission.
-	loadPayload, err := json.Marshal(loadReq, jsonv1.DefaultOptionsV1())
+	var loadPayload []byte
+	var err error
+	if values != nil {
+		if loadReq.EnvVersion < 2 {
+			return http.StatusBadRequest, errors.New("environment injection requires v2")
+		}
+		loadPayload, err = json.Marshal(runtimeEnvRequest{loadReq.FilePath, loadReq.FunctionName, values})
+	} else {
+		loadPayload, err = json.Marshal(loadReq, jsonv1.DefaultOptionsV1())
+	}
 	if err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("error encoding load request: %w", err)
 	}
@@ -983,6 +1011,9 @@ func (fetcher *Fetcher) loadRuntime(ctx context.Context, loadReq FunctionLoadReq
 	if loadReq.EnvVersion >= 2 {
 		contentType = "application/json"
 		specializeURL = fmt.Sprintf("http://127.0.0.1:%d/v2/specialize", svcinfo.PortEnvRuntime)
+		if values != nil {
+			specializeURL += "-env"
+		}
 		logger.Info("calling environment v2 specialization endpoint")
 	} else {
 		contentType = "text/plain"
@@ -1019,6 +1050,9 @@ func (fetcher *Fetcher) loadRuntime(ctx context.Context, loadReq FunctionLoadReq
 		})...)
 		resp, err := ctxhttp.Post(ctx, &client, specializeURL, contentType, bytes.NewReader(loadPayload))
 		if err == nil {
+			if values != nil {
+				return checkEnvAck(resp)
+			}
 			if resp.StatusCode < 300 {
 				resp.Body.Close()
 				return resp.StatusCode, nil

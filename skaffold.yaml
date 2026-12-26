@@ -172,6 +172,9 @@ profiles:
       - op: replace
         path: /manifests/helm/releases/0/setValues/networkPolicy.enabled
         value: true
+      - op: add
+        path: /manifests/helm/releases/0/setValues/networkPolicy.poolmgrEnv
+        value: true
       # Exercise the RFC-0016 per-invocation access record in CI so the
       # structured "function access" log is covered end-to-end (verifiable in
       # the kind-logs artifact); off by default for users.

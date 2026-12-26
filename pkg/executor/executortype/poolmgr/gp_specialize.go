@@ -21,7 +21,9 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	ferror "github.com/fission/fission/pkg/error"
+	"github.com/fission/fission/pkg/fetcher"
 	fetcherClient "github.com/fission/fission/pkg/fetcher/client"
+	"github.com/fission/fission/pkg/specializepolicy"
 	storagesvcClient "github.com/fission/fission/pkg/storagesvc/client"
 	"github.com/fission/fission/pkg/svcinfo"
 	"github.com/fission/fission/pkg/utils"
@@ -145,6 +147,25 @@ func (gp poolSnapshot) doSpecializePod(ctx context.Context, pod *apiv1.Pod, fn *
 		return fmt.Errorf("pod %s in namespace %s has no IP", pod.Name, pod.Namespace)
 	}
 
+	if fn.Spec.UsesPoolEnv() {
+		if os.Getenv("FISSION_POOLMGR_ENV") != "true" || len(storagesvcClient.HMACSecretFromEnv()) == 0 || (gp.oci != nil && !gp.ociFetcherVariant) {
+			return fmt.Errorf("PoolMgr environment injection requires an enabled, authenticated fetcher")
+		}
+		// Capability annotations can change without advancing Generation.
+		live, err := gp.fissionClient.CoreV1().Environments(fn.Namespace).Get(ctx, fn.Spec.Environment.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("reading PoolMgr Environment: %w", err)
+		}
+		if live.UID != gp.environment.UID || live.Generation != gp.environment.Generation || !live.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("PoolMgr Environment changed during specialization")
+		}
+		if err := fn.Spec.ValidatePoolEnv(live, fn.Namespace); err != nil {
+			return err
+		}
+		if err := specializepolicy.Verify(ctx, gp.kubernetesClient.NetworkingV1(), pod, os.Getenv("POD_NAMESPACE")); err != nil {
+			return err
+		}
+	}
 	// Fetcherless Path B pods (B-direct) have no fetcher to relay through:
 	// the code is already mounted, so go straight to the env's load
 	// endpoint. B-fetcher pods (RFC-0012) fall through to the normal
@@ -199,6 +220,9 @@ func (gp poolSnapshot) doSpecializePod(ctx context.Context, pod *apiv1.Pod, fn *
 	logger.Info("calling fetcher to copy function", "function", fn.Name, "url", fetcherURL)
 
 	specializeReq := gp.fetcherConfig.NewSpecializeRequest(fn, gp.environment)
+	if fn.Spec.UsesPoolEnv() {
+		specializeReq.FetchReq.PoolEnv = &fetcher.PoolEnvSources{Env: fn.Spec.Env, EnvFrom: fn.Spec.EnvFrom}
+	}
 
 	logger.Info("specializing pod", "function", fn.Name)
 

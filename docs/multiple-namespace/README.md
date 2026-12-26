@@ -112,3 +112,30 @@ It leaves existing policies unchanged and reports a conflict if their rules diff
 Remove extra ingress grants that select pool pods before using environment injection.
 Disabling the option stops reconciliation.
 Controller-created policies remain until their owner tenant is deleted.
+
+### Enable environment variables for PoolMgr functions
+
+Upgrade all Fission components and replace old pool pods before you enable this option.
+Use a trusted single-function v2 Environment.
+Python `ghcr.io/fission/python-env:1.36.0` and Node `ghcr.io/fission/node-env:1.36` implement the protocol.
+Set `networkPolicy.poolmgrEnv=true` as described above.
+Then annotate the Environment.
+
+```sh
+kubectl annotate environment -n team python fission.io/specialize-env=v1
+```
+
+Use `spec.env` and `spec.envFrom` on the Function.
+Use Secret references for credentials.
+Literal values are visible in the Function and travel in the signed HTTP request.
+The fetcher reads referenced objects in the Function namespace.
+Later sources take precedence, followed by explicit variables.
+Literal values are passed unchanged.
+Invalid UTF-8, null bytes and reserved names prevent specialization.
+
+The executor checks the live Environment and pod ingress policies on each new specialization.
+The fetcher sends the resolved map to the local runtime at `/v2/specialize-env`.
+It requires HTTP 200 and a JSON object with `envApplied` set to true.
+It never falls back to the legacy endpoint.
+Replace the pod after a runtime restart because the runtime does not persist injected values.
+Migrate these functions before disabling the option or rolling back Fission.
