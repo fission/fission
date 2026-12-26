@@ -301,6 +301,10 @@ Bodies *under* the cap are still drained in full before the signature check — 
 Operators that legitimately need to upload archives larger than 256 MiB should bump the cap rather than disable enforcement; the cap is the largest archive size we expect to see in practice.
 For the one bulk-data endpoint, `storagesvc /v1/archive`, the cap is operator-tunable: set the Helm value `storagesvc.maxArchiveSizeMib` (env var `STORAGE_MAX_ARCHIVE_SIZE_MIB`).
 Whether the drained body is *held in memory* is a separate knob: with `VerifierOpts.SpoolThresholdBytes` set (storagesvc sets 4 MiB), over-threshold bodies are hashed while streaming to a temp file and re-read from it, so verifier memory is bounded by the threshold — raising the archive cap no longer requires raising the storagesvc memory request/limit to match.
+The CLI and fetcher also need writable temporary storage for uploads larger than 4 MiB.
+Each client saves one private multipart copy until the request completes so that signing and sending read identical bytes, even for a non-seekable source.
+Allow space for one archive plus multipart headers per concurrent upload on the client.
+
 Spool files go to the container's temp dir, and storagesvc's multipart parsing writes its own temp copy of the same body, so a max-size upload transiently occupies up to ~2× the cap on the node's ephemeral storage; size the pod's ephemeral-storage request for `2 × cap × expected concurrent uploads`.
 A spool failure (full or read-only temp dir) is answered `500`, never `401`, so a disk fault is distinguishable from an auth failure in both status codes and logs.
 The classification happens during the pre-verification drain, so during a disk fault the 500s (and their error-level log lines) are produced for any allowlisted peer's over-threshold request, signed or not — expect the 5xx rate and error-log volume to track total traffic on that listener, which is the loud signal a broken disk should produce.

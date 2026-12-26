@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -260,14 +261,34 @@ func UploadWithChecksum(ctx context.Context, c ClientInterface, name string, r i
 	return id, fv1.Checksum{Type: fv1.ChecksumTypeSHA256, Sum: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
+// Keep small multipart uploads in memory. Larger uploads need one private
+// snapshot so signing and retries can replay non-seekable checksum readers.
+const uploadMemoryLimit = 4 << 20
+
 // UploadReader sends the contents of r (of length fileSize, named fileName in
 // the multipart form) to the storage service and returns the file ID. It is the
 // reader-based form of Upload: a caller that has already opened the file — for
 // example through an os.Root on the server-side fetch path — passes the open
 // file directly so no second, path-based open is needed.
 func (c *client) UploadReader(ctx context.Context, fileName string, r io.Reader, fileSize int64, metadata *map[string]string) (string, error) {
-	buf := &bytes.Buffer{}
-	bodyWriter := multipart.NewWriter(buf)
+	if fileSize < 0 || fileSize == math.MaxInt64 {
+		return "", fmt.Errorf("invalid archive size %d", fileSize)
+	}
+	var buf bytes.Buffer
+	var dst io.Writer = &buf
+	var spool *os.File
+	if fileSize > uploadMemoryLimit {
+		f, err := os.CreateTemp("", "fission-upload-*")
+		if err != nil {
+			return "", fmt.Errorf("create upload spool: %w", err)
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		spool, dst = f, f
+	}
+	// Stop at the first extra byte if the source grows during the upload.
+	r = io.LimitReader(r, fileSize+1)
+	bodyWriter := multipart.NewWriter(dst)
 	fileWriter, err := bodyWriter.CreateFormFile("uploadfile", fileName)
 	if err != nil {
 		return "", err
@@ -287,9 +308,22 @@ func (c *client) UploadReader(ctx context.Context, fileName string, r io.Reader,
 		return "", err
 	}
 
-	req, err := http.NewRequest(http.MethodPost, c.url+"/archive", buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/archive", &buf)
 	if err != nil {
 		return "", err
+	}
+	if spool != nil {
+		length, err := spool.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return "", err
+		}
+		// Section readers have independent offsets even if the transport is
+		// still closing the preceding request while a redirect is prepared.
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(io.NewSectionReader(spool, 0, length)), nil
+		}
+		req.ContentLength = length
+		req.Body, _ = req.GetBody()
 	}
 	req.Header["X-File-Size"] = []string{fmt.Sprintf("%v", fileSize)}
 	req.Header["Content-Type"] = []string{contentType}
