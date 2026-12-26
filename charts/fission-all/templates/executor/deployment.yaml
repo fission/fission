@@ -43,6 +43,13 @@ spec:
         command: ["/fission-bundle"]
         args: ["--executorPort", "8888"]
         env:
+        {{- if .Values.networkPolicy.poolmgrEnv }}
+        {{- if or (not .Values.networkPolicy.enabled) (not .Values.internalAuth.enabled) }}
+        {{- fail "networkPolicy.poolmgrEnv requires networkPolicy.enabled and internalAuth.enabled" }}
+        {{- end }}
+        - name: FISSION_POOLMGR_ENV
+          value: "true"
+        {{- end }}
         - name: LEADER_ELECTION_ENABLED
           value: {{ include "executor.leaderElection" . | quote }}
         {{- if gt (int .Values.executor.replicas) 1 }}

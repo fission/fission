@@ -14,14 +14,19 @@
 # matches pods in the policy's own namespace, so rendering this in the
 # release namespace would make it a no-op when functionNamespace differs
 # (e.g. the kind-ci profile sets functionNamespace=fission-function).
+{{- $namespaces := list (include "fission-function-ns" .) }}
+{{- if .Values.networkPolicy.poolmgrEnv }}
+{{- $namespaces = splitList " " (include "fission.functionNamespaces" .) }}
+{{- end }}
+{{- range $ns := uniq $namespaces }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: functionpods-allow-internal
-  namespace: {{ include "fission-function-ns" . | quote }}
+  namespace: {{ $ns | quote }}
   labels:
-    chart: "{{ .Chart.Name }}-{{ .Chart.Version }}"
+    chart: "{{ $.Chart.Name }}-{{ $.Chart.Version }}"
     svc: executor
 spec:
   podSelector:
@@ -44,7 +49,7 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+              kubernetes.io/metadata.name: {{ $.Release.Namespace | quote }}
           podSelector:
             matchLabels:
               svc: executor
@@ -60,7 +65,7 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+              kubernetes.io/metadata.name: {{ $.Release.Namespace | quote }}
           podSelector:
             matchLabels:
               application: fission-router
@@ -68,4 +73,5 @@ spec:
       ports:
         - port: 8888
           protocol: TCP
+{{- end }}
 {{- end }}

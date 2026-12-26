@@ -79,6 +79,8 @@ type TenantReconciler struct {
 	// live; it is the subject namespace for the workload RoleBindings provisioned
 	// into each tenant namespace. Empty skips that binding (static Roles apply).
 	releaseNamespace string
+	policyNamespace  string
+	policyReader     client.Reader
 }
 
 func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -142,6 +144,13 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		Name:       ft.Name,
 		UID:        ft.UID,
 	}
+	if err := r.ensurePolicy(ctx, ft.Spec.Namespace, owner); err != nil {
+		controller.SetConditions(ctx, r.logger, r.client, ft, metav1.Condition{
+			Type: fv1.FissionTenantConditionReady, Status: metav1.ConditionFalse,
+			Reason: ReasonProvisioningFailed, Message: err.Error(),
+		})
+		return ctrl.Result{}, fmt.Errorf("ensuring tenant specialization policy: %w", err)
+	}
 	if err := EnsureNamespaceRBAC(ctx, r.client, ft.Spec.Namespace, r.releaseNamespace, owner); err != nil {
 		controller.SetConditions(ctx, r.logger, r.client, ft, metav1.Condition{
 			Type:    fv1.FissionTenantConditionRBACProvisioned,
@@ -192,6 +201,10 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		Message: fmt.Sprintf("namespace %q is onboarded", ft.Spec.Namespace),
 	})
 	controller.SetConditions(ctx, r.logger, r.client, ft, conds...)
+	if r.policyReader != nil {
+		// Check for deletion or drift without a cluster-wide policy informer.
+		return ctrl.Result{RequeueAfter: time.Minute}, r.syncResolver(ctx)
+	}
 	return ctrl.Result{}, r.syncResolver(ctx)
 }
 
