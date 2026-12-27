@@ -49,6 +49,10 @@ type (
 	addressActivity struct {
 		owners int
 		atime  time.Time
+		// A scale write covers the generations sharing this Service when
+		// the write starts. A later cache insertion is a separate decision.
+		scaling       chan struct{}
+		scaledThrough uint64
 	}
 
 	// FunctionServiceCache represents the function service cache
@@ -137,18 +141,70 @@ func (fsc *FunctionServiceCache) DumpDebugInfo(ctx context.Context) error {
 // an RV-keyed lookup would miss the entry Add()/DeleteEntry() operate on,
 // splitting one function's cache entry across RV churn.
 func (fsc *FunctionServiceCache) GetByFunction(m *metav1.ObjectMeta) (*FuncSvc, error) {
+	return fsc.GetByFunctionContext(context.Background(), m)
+}
+
+// GetByFunctionContext waits only for a scale-to-zero of this Service.
+// The informer may still show a ready replica after UpdateScale succeeds.
+func (fsc *FunctionServiceCache) GetByFunctionContext(ctx context.Context, m *metav1.ObjectMeta) (*FuncSvc, error) {
+	key := crd.CacheKeyUGFromMeta(m)
+	for {
+		fsc.lock.Lock()
+		svc, err := fsc.byFunction.Get(key)
+		if err != nil {
+			fsc.lock.Unlock()
+			return nil, err
+		}
+		activity := fsc.byAddress[svc.Address]
+		if done := activity.scaling; done != nil {
+			fsc.lock.Unlock()
+			select {
+			case <-done:
+				continue // Re-read the index in case this entry was replaced.
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if svc.entryID <= activity.scaledThrough {
+			// Preserve administrative indexes for teardown until a request needs
+			// to replace the entry, just as validation of a zero-replica hit does.
+			fsc.removeDeploymentLocked(svc)
+			fsc.lock.Unlock()
+			return nil, ferror.MakeError(ferror.ErrorNotFound, "deployment scaled to zero")
+		}
+		activity.atime = time.Now()
+		snapshot := fsc.snapshotLocked(svc)
+		fsc.lock.Unlock()
+		return snapshot, nil
+	}
+}
+
+// BeginScaleToZero combines the last idle check and publication of the
+// pending write. Call the returned function once with the write outcome.
+// No cache lock is held during the API call.
+func (fsc *FunctionServiceCache) BeginScaleToZero(candidate *FuncSvc, threshold time.Duration) func(bool) {
 	fsc.lock.Lock()
 	defer fsc.lock.Unlock()
-
-	key := crd.CacheKeyUGFromMeta(m)
-
-	fsvc, err := fsc.byFunction.Get(key)
-	if err != nil {
-		return nil, err
+	current := fsc.idleDeploymentLocked(candidate, threshold)
+	if current == nil {
+		return nil
 	}
-
-	fsc.byAddress[fsvc.Address].atime = time.Now()
-	return fsc.snapshotLocked(fsvc), nil
+	activity := fsc.byAddress[current.Address]
+	if activity.scaling != nil {
+		return nil
+	}
+	through := fsc.nextEntryID
+	activity.scaling = make(chan struct{})
+	return func(scaled bool) {
+		fsc.lock.Lock()
+		defer fsc.lock.Unlock()
+		// Retain the original address record even if its last owner left.
+		if scaled {
+			activity.scaledThrough = through
+		}
+		close(activity.scaling)
+		activity.scaling = nil
+	}
 }
 
 // ReserveCapacity atomically checks the function's concurrency cap and

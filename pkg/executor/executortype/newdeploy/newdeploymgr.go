@@ -169,7 +169,7 @@ func (deploy *NewDeploy) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fsc
 // code (IsValid checks the backing objects, not the function generation).
 func (deploy *NewDeploy) GetFuncSvcFromCache(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
 	otelUtils.SpanTrackEvent(ctx, "GetFuncSvcFromCache")
-	return deploy.fsCache.GetByFunction(&fn.ObjectMeta)
+	return deploy.fsCache.GetByFunctionContext(ctx, &fn.ObjectMeta)
 }
 
 // DeleteFuncSvcFromCache deletes a function service from cache.
@@ -340,7 +340,7 @@ func (deploy *NewDeploy) createFunction(ctx context.Context, fn *fv1.Function) (
 		if ableToCreate {
 			return deploy.fnCreate(ctx, fn)
 		}
-		return deploy.fsCache.GetByFunction(&fn.ObjectMeta)
+		return deploy.fsCache.GetByFunctionContext(ctx, &fn.ObjectMeta)
 	})
 
 	if err != nil {

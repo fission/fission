@@ -316,6 +316,57 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name     string
+		conflict bool
+		executor fv1.ExecutorType
+	}{
+		{"container scales to zero", false, fv1.ExecutorTypeContainer},
+		{"newdeploy scales to zero", false, fv1.ExecutorTypeNewdeploy},
+		{"scale conflict retains address", true, fv1.ExecutorTypeContainer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				fc := fscache.MakeFunctionServiceCache(logr.Discard())
+				svc := makeFsvc()
+				svc.Executor = tc.executor
+				svc.Address = "service:8888"
+				_, err := fc.Add(*svc)
+				require.NoError(t, err)
+				kc := k8sfake.NewSimpleClientset(deployWithReplicas(1))
+				result := make(chan error, 1)
+				kc.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					require.Equal(t, "scale", action.GetSubresource())
+					// Hold the API response until a cache lookup has started.
+					go func() {
+						_, err := fc.GetByFunction(svc.Function)
+						result <- err
+					}()
+					synctest.Wait()
+					assert.Empty(t, result, "the old address escaped during scale-to-zero")
+					if tc.conflict {
+						return true, nil, k8sErrs.NewConflict(action.GetResource().GroupResource(), deplName, assert.AnError)
+					}
+					return true, &autoscalingv1.Scale{}, nil
+				})
+				strategy := NewScaleDownStrategy(logr.Discard(), tc.executor, fissionfake.NewClientset(makeFn(0)), fc, kc, 2*time.Minute, 5*time.Second, false)
+				synctest.Sleep(time.Hour)
+				listed, err := strategy.ListIdle()
+				require.NoError(t, err)
+				require.Len(t, listed, 1)
+				require.NoError(t, strategy.Reap(t.Context(), listed[0]))
+				synctest.Wait()
+				require.Len(t, result, 1)
+				if tc.conflict {
+					require.NoError(t, <-result)
+				} else {
+					require.Error(t, <-result, "a stale informer can still report a ready replica")
+				}
+			})
+		})
+	}
+
 	t.Run("scales an idle deployment down to MinScale", func(t *testing.T) {
 		kc := k8sfake.NewSimpleClientset(deployWithReplicas(3))
 		var scaled int32 = -1
