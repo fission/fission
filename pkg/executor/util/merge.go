@@ -52,6 +52,15 @@ func MergeContainer(dst *apiv1.Container, src *apiv1.Container) (*apiv1.Containe
 	return &dstC, errs
 }
 
+// ApplyGracePeriodOverride also runs before fetcher injection. The fetcher
+// needs the final pod deadline when it builds its preStop hook, but the
+// remaining pod fields must merge after the fetcher is present.
+func ApplyGracePeriodOverride(pod, override *apiv1.PodSpec) {
+	if override != nil && override.TerminationGracePeriodSeconds != nil {
+		pod.TerminationGracePeriodSeconds = override.TerminationGracePeriodSeconds
+	}
+}
+
 // MergePodSpec updates srcPodSpec with targetPodSpec fields if not empty
 func MergePodSpec(srcPodSpec *apiv1.PodSpec, targetPodSpec *apiv1.PodSpec) (*apiv1.PodSpec, error) {
 	if targetPodSpec == nil {
@@ -122,9 +131,7 @@ func MergePodSpec(srcPodSpec *apiv1.PodSpec, targetPodSpec *apiv1.PodSpec) (*api
 		srcPodSpec.PriorityClassName = targetPodSpec.PriorityClassName
 	}
 
-	if targetPodSpec.TerminationGracePeriodSeconds != nil {
-		srcPodSpec.TerminationGracePeriodSeconds = targetPodSpec.TerminationGracePeriodSeconds
-	}
+	ApplyGracePeriodOverride(srcPodSpec, targetPodSpec)
 
 	// Possibility to disable kubernetes environment variables for functions/environments (#1599)
 	if targetPodSpec.EnableServiceLinks != nil {

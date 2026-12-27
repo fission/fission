@@ -128,10 +128,8 @@ func (cn *Container) getDeploymentSpec(ctx context.Context, fn *fv1.Function, ta
 		Name:                   fn.Name,
 		ImagePullPolicy:        cn.runtimeImagePullPolicy,
 		TerminationMessagePath: "/dev/termination-log",
-		// Connection-draining preStop hook; see utils.DrainLifecycle.
-		Lifecycle: utils.DrainLifecycle(gracePeriodSeconds),
-		Env:       platformEnv,
-		EnvFrom:   envFromSources,
+		Env:                    platformEnv,
+		EnvFrom:                envFromSources,
 		// https://istio.io/docs/setup/kubernetes/additional-setup/requirements/
 		Resources: resources,
 	}
@@ -154,6 +152,7 @@ func (cn *Container) getDeploymentSpec(ctx context.Context, fn *fv1.Function, ta
 	if err != nil {
 		return nil, err
 	}
+	utils.ApplyRuntimeDrain(podSpec, fn.Name)
 	pod := apiv1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
 			Labels:      podLabels,

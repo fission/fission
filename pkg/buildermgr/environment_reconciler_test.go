@@ -586,3 +586,25 @@ func TestBuilderSpecHashGolden(t *testing.T) {
 		})
 	}
 }
+
+func TestBuilderFetcherGraceOverride(t *testing.T) {
+	t.Parallel()
+	envw := newTestEnvironmentWatcher(t)
+	envw.podSpecPatch = &apiv1.PodSpec{TerminationGracePeriodSeconds: new(int64(90))}
+	env := newTestBuilderEnv()
+	env.Spec.Builder.PodSpec = &apiv1.PodSpec{TerminationGracePeriodSeconds: new(int64(6))}
+	deployment, err := envw.createBuilderDeployment(t.Context(), env, "default")
+	require.NoError(t, err)
+	pod := deployment.Spec.Template.Spec
+	require.Equal(t, int64(6), *pod.TerminationGracePeriodSeconds)
+	for _, c := range pod.Containers {
+		if c.Name == "fetcher" {
+			require.NotNil(t, c.Lifecycle)
+			require.NotNil(t, c.Lifecycle.PreStop)
+			require.NotNil(t, c.Lifecycle.PreStop.Sleep)
+			assert.Equal(t, int64(3), c.Lifecycle.PreStop.Sleep.Seconds)
+			return
+		}
+	}
+	t.Fatal("missing fetcher")
+}

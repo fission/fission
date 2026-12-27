@@ -1020,3 +1020,25 @@ func TestCreateRollbackOwnership(t *testing.T) {
 		})
 	}
 }
+
+// A runtime pod override is merged after the fetcher is added. Both
+// generated hooks must use the same final deadline.
+func TestPodGraceOverride(t *testing.T) {
+	t.Parallel()
+	deploy := newTestNewDeploy(t)
+	env := newTestNewDeployEnv()
+	env.Spec.TerminationGracePeriod = new(int64(90))
+	env.Spec.Runtime.PodSpec = &apiv1.PodSpec{TerminationGracePeriodSeconds: new(int64(6))}
+	fn := newTestNewDeployFunction()
+	dep, err := deploy.getDeploymentSpec(t.Context(), fn, env, nil, fn.Name, fn.Namespace, nil, nil)
+	require.NoError(t, err)
+	pod := dep.Spec.Template.Spec
+	require.Equal(t, int64(6), *pod.TerminationGracePeriodSeconds)
+	require.Len(t, pod.Containers, 2)
+	for _, c := range pod.Containers {
+		require.NotNil(t, c.Lifecycle)
+		require.NotNil(t, c.Lifecycle.PreStop)
+		require.NotNil(t, c.Lifecycle.PreStop.Sleep)
+		assert.Equal(t, int64(3), c.Lifecycle.PreStop.Sleep.Seconds, c.Name)
+	}
+}

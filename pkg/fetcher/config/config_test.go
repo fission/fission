@@ -52,8 +52,8 @@ func TestAddFetcherToPodSpecPreStopLifecycle(t *testing.T) {
 		preStop := fetcherContainer.Lifecycle.PreStop
 		assert.Nil(t, preStop.Exec, "PreStop.Exec must be nil — fetcher image has no /bin/sleep")
 		require.NotNil(t, preStop.Sleep, "PreStop.Sleep must be set for kubelet-native drain")
-		assert.Equal(t, int64(360), preStop.Sleep.Seconds,
-			"PreStop.Sleep.Seconds must equal the pod's TerminationGracePeriodSeconds")
+		assert.Equal(t, int64(350), preStop.Sleep.Seconds,
+			"the fetcher needs time to exit after preStop")
 	})
 
 	t.Run("zero grace period produces nil lifecycle", func(t *testing.T) {
