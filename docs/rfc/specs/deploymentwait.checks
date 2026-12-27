@@ -1,0 +1,3 @@
+deploymentwait-read:ReadBounded
+deploymentwait-reply:NoLateSuccess
+deploymentwait-caller:CallerPreserved

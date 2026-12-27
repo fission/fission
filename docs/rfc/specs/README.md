@@ -155,6 +155,7 @@ The text after the colon names the expected violation.
 | [`createrace.tla`](createrace.tla) · [checks](createrace.checks) | Concurrent creation of Services, Deployments and autoscalers | Container and newdeploy executors |
 | [`createrollback.tla`](createrollback.tla) · [checks](createrollback.checks) | Rollback after failed specialization | Container and newdeploy executors |
 | [`objectteardown.tla`](objectteardown.tla) · [checks](objectteardown.checks) | Deletion of a function or version | Container and newdeploy executors |
+| [`deploymentwait.tla`](deploymentwait.tla) · [checks](deploymentwait.checks) | Deployment polling deadlines | Container and newdeploy executors |
 | [`scalestart.tla`](scalestart.tla) · [checks](scalestart.checks) | Cold starts and concurrent scaling | Container and newdeploy executors |
 | [`scalelookup.tla`](scalelookup.tla) · [checks](scalelookup.checks) | Cache reads during scale-to-zero | Newdeploy and container executors |
 | [`idlescale.tla`](idlescale.tla) · [checks](idlescale.checks) | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
@@ -1757,6 +1758,15 @@ It does not model a second publication of the same version name before selection
 
 ## Deployment scale-up
 
+`deploymentwait` models the wait for available replicas.
+One deadline covers every deployment read and the delay between reads.
+The caller can expire before, with or after the wait deadline.
+A blocked read must have a cancellation path when the deadline expires.
+A reply received before the deadline can still be processed too late.
+The model assumes a transport that honors request cancellation.
+It checks that interruption is enabled and does not bound scheduler latency.
+Run `go test -race -run TestWaitForDeployment ./pkg/executor/util` to exercise the client and timer paths.
+
 `scalestart` models a cold start that requests a minimum replica count and a function update that preserves the count.
 One concurrent status write, scale change, deletion or replacement can race the operation.
 A scale retry reads the same deployment again and stops when the count already meets the minimum.
@@ -2014,6 +2024,9 @@ are **expected to fail** — each documents why a guard exists:
 - `objectteardown-labels.cfg` lets custom metadata replace identity labels and violates `SelectedKind`.
 - `objectteardown-uid.cfg` removes the UID check and violates `SameObject`.
 - `objectteardown-version.cfg` ignores an ownership change on the same object and violates `SameOwner`.
+- `deploymentwait-read.cfg` leaves a stalled read without cancellation and violates `ReadBounded`.
+- `deploymentwait-reply.cfg` accepts a delayed response and violates `NoLateSuccess`.
+- `deploymentwait-caller.cfg` hides a caller deadline and violates `CallerPreserved`.
 - `scalestart-scaleversion.cfg` scales from a stale deployment read and violates `PreserveScale`.
 - `scalestart-specversion.cfg` writes a stale replica count with a function update and violates `PreserveScale`.
 - `scalestart-checkminimum.cfg` ignores a higher replica count after a conflict and violates `PreserveScale`.

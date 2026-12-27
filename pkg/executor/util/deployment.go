@@ -260,41 +260,47 @@ func WaitForDeployment(ctx context.Context, kubeClient kubernetes.Interface, log
 
 	logger = otelUtils.LoggerWithTraceID(ctx, logger)
 
-	// The timeout is a wall-clock deadline (the poll interval varies, so an
-	// iteration count would silently shrink or stretch it).
-	deadline := time.Now().Add(time.Duration(specializationTimeout) * time.Second)
+	// Bound the Kubernetes GETs as well as the delays between them.
+	// The parent may carry an earlier specialization deadline.
+	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(specializationTimeout)*time.Second)
+	defer cancel()
+	deadline, _ := waitCtx.Deadline()
+	expired := func() bool { return waitCtx.Err() != nil || !time.Now().Before(deadline) }
 	delay := waitPollInitialDelay
 	// One reusable timer across polls (Reset is safe on Go ≥1.23 timers)
 	// instead of a time.After allocation per iteration.
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 
-	for {
-		latestDepl, err = readDeployment(ctx, kubeClient, depl)
-		if err != nil {
-			return nil, err
-		}
-		// TODO check for imagePullerror
-		if DeploymentAvailable(latestDepl, replicas) {
-			otelUtils.SpanTrackEvent(ctx, "deploymentAvailable", otelUtils.GetAttributesForDeployment(latestDepl)...)
-			return latestDepl, err
-		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+	latestDepl = depl
+	for !expired() {
+		current, readErr := readDeployment(waitCtx, kubeClient, depl)
+		// A response can race cancellation. Never publish a late success.
+		if expired() {
 			break
 		}
-		// Wait before the next poll, but stay responsive to cancellation
-		// (executor shutdown / loss of leadership) instead of blocking for the
-		// full interval.
-		timer.Reset(min(delay, remaining))
+		if readErr != nil {
+			return nil, readErr
+		}
+		latestDepl = current
+		if DeploymentAvailable(latestDepl, replicas) {
+			otelUtils.SpanTrackEvent(ctx, "deploymentAvailable", otelUtils.GetAttributesForDeployment(latestDepl)...)
+			return latestDepl, nil
+		}
+		timer.Reset(delay)
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-waitCtx.Done():
 		case <-timer.C:
 		}
 		delay = nextWaitPollDelay(delay)
 	}
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The clock can reach the parent deadline before its timer runs.
+	if parent, ok := ctx.Deadline(); ok && !time.Now().Before(parent) {
+		return nil, context.DeadlineExceeded
+	}
 	logger.Error(nil, "Deployment provision failed within timeout window", "name", latestDepl.Name, "old_status", oldStatus,
 		"current_status", latestDepl.Status, "timeout", specializationTimeout)
 
