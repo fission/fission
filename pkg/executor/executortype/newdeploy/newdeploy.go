@@ -128,9 +128,7 @@ func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function
 		Image:                  env.Spec.Runtime.Image,
 		ImagePullPolicy:        deploy.runtimeImagePullPolicy,
 		TerminationMessagePath: "/dev/termination-log",
-		// Connection-draining preStop hook; see utils.DrainLifecycle.
-		Lifecycle: utils.DrainLifecycle(gracePeriodSeconds),
-		Env:       platformEnv,
+		Env:                    platformEnv,
 		// https://istio.io/docs/setup/kubernetes/additional-setup/requirements/
 		Ports: []apiv1.ContainerPort{
 			{
@@ -221,6 +219,8 @@ func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function
 		return nil, err
 	}
 
+	util.ApplyGracePeriodOverride(&deployment.Spec.Template.Spec, env.Spec.Runtime.PodSpec)
+
 	// Order of merging is important here - first fetcher, then containers and lastly pod spec
 	err = deploy.fetcherConfig.AddSpecializingFetcherToPodSpec(
 		&deployment.Spec.Template.Spec,
@@ -245,6 +245,8 @@ func (deploy *NewDeploy) getDeploymentSpec(ctx context.Context, fn *fv1.Function
 		// container. See GHSA-85g2-pmrx-r49q.
 		deployment.Spec.Template.Spec.AutomountServiceAccountToken = new(false)
 	}
+
+	utils.ApplyRuntimeDrain(&deployment.Spec.Template.Spec, mainContainerName)
 
 	// Fill-if-nil: applies env.Spec.RuntimeClassName only when the merge
 	// above (or the base spec) left RuntimeClassName unset, so a

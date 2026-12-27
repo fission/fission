@@ -567,6 +567,8 @@ func (r *EnvironmentReconciler) genBuilderDeployment(env *fv1.Environment, ns st
 		},
 	}
 
+	util.ApplyGracePeriodOverride(&deployment.Spec.Template.Spec, env.Spec.Builder.PodSpec)
+
 	err = r.fetcherConfig.AddFetcherToPodSpec(&deployment.Spec.Template.Spec, "builder", ns)
 	if err != nil {
 		return nil, err

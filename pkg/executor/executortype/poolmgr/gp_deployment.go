@@ -122,8 +122,6 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 		// before its function is known; the fetcher writes the token file at
 		// specialize time (FISSION_STATE_TOKEN_PATH points the SDK at it).
 		Env: util.StateAPIEnvVars(gp.fetcherConfig.SharedMountPath()),
-		// Connection-draining preStop hook; see utils.DrainLifecycle.
-		Lifecycle: utils.DrainLifecycle(gracePeriodSeconds),
 		// https://istio.io/docs/setup/kubernetes/additional-setup/requirements/
 		Ports: []apiv1.ContainerPort{
 			{
@@ -159,12 +157,9 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 			Annotations: podAnnotations,
 		},
 		Spec: apiv1.PodSpec{
-			Containers:                   []apiv1.Container{*container},
-			ServiceAccountName:           fv1.FissionFetcherSA,
-			AutomountServiceAccountToken: &automountSAToken,
-			// TerminationGracePeriodSeconds should be equal to the
-			// preStop sleep so SIGTERM is only sent once the drain
-			// window has elapsed.
+			Containers:                    []apiv1.Container{*container},
+			ServiceAccountName:            fv1.FissionFetcherSA,
+			AutomountServiceAccountToken:  &automountSAToken,
 			TerminationGracePeriodSeconds: &gracePeriodSeconds,
 			Volumes:                       baseVolumes,
 		},
@@ -218,6 +213,8 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 		}
 	}
 
+	util.ApplyGracePeriodOverride(&deploymentSpec.Template.Spec, env.Spec.Runtime.PodSpec)
+
 	// Order of merging is important here - first fetcher, then containers and lastly pod spec.
 	// Fetcherless Path B pods (B-direct) skip the fetcher entirely: the
 	// kubelet mounts the code; specialization is load-only (see
@@ -241,6 +238,8 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 		// container. See GHSA-85g2-pmrx-r49q.
 		deploymentSpec.Template.Spec.AutomountServiceAccountToken = new(false)
 	}
+
+	utils.ApplyRuntimeDrain(&deploymentSpec.Template.Spec, mainContainerName)
 
 	// Fill-if-nil: applies env.Spec.RuntimeClassName only when the merge
 	// above (or the base spec) left RuntimeClassName unset, so a

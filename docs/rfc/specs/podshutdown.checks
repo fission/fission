@@ -1,0 +1,3 @@
+podshutdown-full:ShutdownRoom
+podshutdown-runtime:RuntimeBudget
+podshutdown-fetcher:FetcherBudget

@@ -93,6 +93,10 @@ func TestContainerGetDeploymentSpec(t *testing.T) {
 		assert.Equal(t, apiv1.PullIfNotPresent, ctr.ImagePullPolicy)
 		require.NotNil(t, pod.TerminationGracePeriodSeconds)
 		assert.Equal(t, int64(30), *pod.TerminationGracePeriodSeconds)
+		require.NotNil(t, ctr.Lifecycle)
+		require.NotNil(t, ctr.Lifecycle.PreStop)
+		require.NotNil(t, ctr.Lifecycle.PreStop.Sleep)
+		assert.Equal(t, int64(20), ctr.Lifecycle.PreStop.Sleep.Seconds)
 	})
 
 	t.Run("nil targetReplicas falls back to MinScale", func(t *testing.T) {

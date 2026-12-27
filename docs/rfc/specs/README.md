@@ -130,6 +130,7 @@ The text after the colon names the expected violation.
 | [`claimcleanup.tla`](claimcleanup.tla) · [checks](claimcleanup.checks) | Failed specialization and Istio target cleanup | Pool manager |
 | [`podaddress.tla`](podaddress.tla) · [checks](podaddress.checks) | Pod ownership at adoption and address validation on a cache hit | Pool manager |
 | [`podpublish.tla`](podpublish.tla) · [checks](podpublish.checks) | Post-specialization writes during drain and pod replacement | RFC-0002 |
+| [`podshutdown.tla`](podshutdown.tla) · [checks](podshutdown.checks) | Generated preStop hooks and the pod termination deadline | Runtime and fetcher |
 | [`idledrain.tla`](idledrain.tla) · [checks](idledrain.checks) | Idle pod identity during drain and deletion | RFC-0002 |
 | [`executorsweep.tla`](executorsweep.tla) · [checks](executorsweep.checks) | Startup cleanup after a concurrent update or replacement | Executor reaper |
 | [`serviceadoption.tla`](serviceadoption.tla) · [checks](serviceadoption.checks) | Headless Service ownership after executor downtime | RFC-0002 and RFC-0025 |
@@ -1300,6 +1301,16 @@ It excludes persistent API failures, restarts and older executors that lack thes
 
 ## Idle pod drainage
 
+`podshutdown` models the time available to the runtime and fetcher after their generated preStop hooks.
+The Kubernetes [termination grace period](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/) includes preStop.
+For a budget of at least two seconds, Fission reserves half the period rounded down, up to ten seconds, for shutdown.
+A one-second budget goes entirely to shutdown.
+Zero disables the hook.
+For example, a 90-second pod gets an 80-second sleep.
+If the final pod spec overrides that budget to six seconds, both containers sleep for three seconds.
+The model covers both hook completion orders, with no scheduling delays or user-defined hooks.
+It checks the generated configuration and cannot guarantee how quickly an application will exit.
+
 `idledrain` follows a cached pod UID through immediate deletion or a drain grace period.
 A replacement can take the same name before the label patch, during the grace period,
 or before a retry.
@@ -2361,6 +2372,9 @@ are **expected to fail** — each documents why a guard exists:
 - `podpublish-pending.cfg` skips the pending check and violates `StayDrained`.
 - `podpublish-clear.cfg` leaves publication pending after drain and violates `StayDrained`.
 - `podpublish-retry.cfg` omits the UID on retry and violates `LeaveReplacement`.
+- `podshutdown-full.cfg` spends the whole grace period in preStop and violates `ShutdownRoom`.
+- `podshutdown-runtime.cfg` ignores the pod override for the runtime and violates `RuntimeBudget`.
+- `podshutdown-fetcher.cfg` ignores the pod override for the fetcher and violates `FetcherBudget`.
 - `idledrain-patch.cfg` removes the routing label of a replacement and violates `PreserveRouting`.
 - `idledrain-delete.cfg` deletes a replacement on the first attempt and violates `PreservePod`.
 - `idledrain-retry.cfg` loses the UID on retry and violates `PreservePod`.
