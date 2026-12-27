@@ -495,7 +495,7 @@ func (gpm *GenericPoolManager) IsValid(ctx context.Context, fsvc *fscache.FuncSv
 		}
 		pod := &apiv1.Pod{}
 		err := gpm.crClient.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Name}, pod)
-		if err != nil || pod.UID != obj.UID || !utils.IsReadyPod(pod) {
+		if err != nil || pod.UID != obj.UID || !utils.IsReadyPod(pod) || lostRuntime(pod) {
 			continue
 		}
 		if !gpm.enableIstio && fsvc.Address != podRuntimeAddress(pod.Status.PodIP) {
@@ -764,9 +764,10 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *ado
 			// gates every cached hand-out on live readiness. Skipping it
 			// here meant the post-adopt reaper deleted it instead (the
 			// annotation was never re-stamped), turning a readiness blip
-			// into a killed warm pod. Only terminal or already-deleting
-			// pods are skipped.
-			if !IsPodActive(pod) {
+			// into a killed warm pod.
+			// A new process can already be Ready at the same IP while the
+			// pod controller still has its cleanup queued. Leave it unclaimed.
+			if !IsPodActive(pod) || lostRuntime(pod) {
 				continue
 			}
 
@@ -876,8 +877,10 @@ func (gpm *GenericPoolManager) adoptSpecializedPods(ctx context.Context, wg *ado
 					}
 				}
 
+				// A UID precondition cannot detect a restart between the list
+				// and the patch. Inspect the status returned by the API server.
 				claimed, ok := stamp(pod)
-				if !ok {
+				if !ok || lostRuntime(claimed) {
 					return
 				}
 				pod = claimed

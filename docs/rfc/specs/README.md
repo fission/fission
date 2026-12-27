@@ -71,6 +71,7 @@ The text after the colon names the expected violation.
 | [`refreshretry.tla`](refreshretry.tla) · [checks](refreshretry.checks) | Partial failures during a configuration refresh | Executor |
 | [`streamstart.tla`](streamstart.tla) · [checks](streamstart.checks) | Cold start deadlines for streaming requests | Router |
 | [`poolrotate.tla`](poolrotate.tla) · [checks](poolrotate.checks) | Configuration refresh across environments | Executor |
+| [`poolruntime.tla`](poolruntime.tla) · [checks](poolruntime.checks) | Runtime replacement before asynchronous pod cleanup | Pool manager |
 | [`poolreplay.tla`](poolreplay.tla) · [checks](poolreplay.checks) | Repeated Function events after pod adoption | Pool manager |
 | [`kvfast.tla`](kvfast.tla) · [checks](kvfast.checks) | PostgreSQL writes without a TTL | Statestore |
 | [`kvrow.tla`](kvrow.tla) · [checks](kvrow.checks) | Key expiry during PostgreSQL row and insert conflicts | Statestore |
@@ -513,6 +514,19 @@ The two generations run in different environments.
 A pod can be replaced after the list call.
 The Function UID scopes the list and each pod UID guards its deletion.
 The model assumes a successful refresh trigger and covers shared references.
+
+## Runtime replacement during adoption
+
+`poolruntime` starts with one specialized pod whose runtime container ID was recorded at claim time.
+The pod UID and address remain stable when the runtime restarts.
+The replacement can become ready before the cleanup worker removes the pod.
+A cache lookup must reject the replacement even when the pod is ready.
+After an executor restart, both the listed pod and the claim response must still identify the specialized process.
+A temporary readiness change alone must preserve adoption.
+
+The model checks the identity visible at each read.
+It excludes older pods without a recorded ID, informer lag and EndpointSlice propagation.
+`TestRuntimeIdentityBeforeCleanup` covers direct and Istio addresses and a replacement during the claim.
 
 ## Pool manager replay
 
@@ -2111,6 +2125,9 @@ are **expected to fail** — each documents why a guard exists:
 - `poolrotate-matchenvironment.cfg` leaves a pinned pod on the old configuration and violates `Fresh`.
 - `poolrotate-matchuid.cfg` recycles a different Function with the same name and violates `Isolated`.
 - `poolrotate-checkpoduid.cfg` deletes a replacement pod and violates `Preserved`.
+- `poolruntime-cache.cfg` accepts a ready replacement before cleanup and violates `NoStaleLookup`.
+- `poolruntime-list.cfg` tries to claim an already replaced runtime and violates `NoStaleClaim`.
+- `poolruntime-patch.cfg` adopts a runtime replaced after listing and violates `NoStaleAdoption`.
 - `poolreplay-blind.cfg` refreshes on every repeat observation and violates `ReplaySafe`.
 - `asyncpin-miss.cfg` treats a route miss as deletion and violates `Pinned`.
 - `asyncpin-error.cfg` falls back after a failed read and violates `Pinned`.
