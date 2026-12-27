@@ -18,6 +18,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 
 	"github.com/fission/fission/test/integration/framework"
 	"github.com/fission/fission/test/integration/testdata"
@@ -192,8 +195,36 @@ def main():
 	ns.CreateRoute(t, ctx, framework.RouteOptions{Function: fn, URL: route, Method: "GET"})
 	router := f.Router(t)
 	first := router.GetEventually(t, ctx, route, func(status int, body string) bool { return status == 200 && strings.HasPrefix(body, "poolmgr-") })
-	// A closed connection or a retry on a replacement are both valid.
-	_, _, _ = router.Get(ctx, route+"?stop="+url.QueryEscape(first))
+	// A second specialization can win the next request while the first
+	// address propagates. Keep targeting only the original hostname until
+	// Kubernetes confirms its retirement. Another pod's 200 is insufficient.
+	// The installation can override the function pod namespace.
+	matches, err := f.KubeClient().CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("metadata.name", first).String(),
+		LabelSelector: "functionName=" + fn + ",functionNamespace=" + ns.Name,
+	})
+	require.NoError(t, err)
+	require.Len(t, matches.Items, 1)
+	initial := matches.Items[0]
+	pods := f.KubeClient().CoreV1().Pods(initial.Namespace)
+	stop := route + "?stop=" + url.QueryEscape(first)
+	require.Eventually(t, func() bool {
+		current, err := pods.Get(ctx, first, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if current.UID != initial.UID {
+			return true
+		}
+		if current.DeletionTimestamp == nil {
+			// The targeted process exits without returning an HTTP response.
+			_, _, _ = router.Get(ctx, stop)
+		}
+		return false
+	}, 90*time.Second, time.Second, "original runtime pod %s was not retired", first)
 	router.GetEventually(t, ctx, route, func(status int, body string) bool {
 		return status == 200 && strings.HasPrefix(body, "poolmgr-") && body != first
 	})
