@@ -556,3 +556,57 @@ func TestPoolAdoptionCompleteness(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeIdentityBeforeCleanup(t *testing.T) {
+	t.Parallel()
+	env := fv1.Environment{Name: "env1", Namespace: "default"}
+	original := specializedAdoptPod("warm", "default", "fn-uid-1", "3")
+	original.UID = "live"
+	original.Status.ContainerStatuses[0].Name = env.Name
+	original.Status.ContainerStatuses[0].ContainerID = "containerd://original"
+	stampRuntime(original.Annotations, original, &env)
+	replaced := original.DeepCopy()
+	replaced.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+	for _, tc := range []struct {
+		name string
+		pod  *apiv1.Pod
+		want bool
+	}{
+		{"original", original, true},
+		{"replacement", replaced, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gpm := runAdoptWithEnv(t, tc.pod.DeepCopy(), env)
+			after := podAfterAdopt(t, gpm, tc.pod.Namespace, tc.pod.Name)
+			assert.Equal(t, tc.want, after.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] == "inst-1", "claim")
+			gpm.crClient = crClientK8s(tc.pod.DeepCopy())
+			entry := &fscache.FuncSvc{
+				Address:           "10.9.9.9:8888",
+				KubernetesObjects: []apiv1.ObjectReference{{Kind: "pod", Namespace: tc.pod.Namespace, Name: tc.pod.Name, UID: tc.pod.UID}},
+			}
+			assert.Equal(t, tc.want, gpm.IsValid(t.Context(), entry), "direct address")
+			gpm.enableIstio = true
+			assert.Equal(t, tc.want, gpm.IsValid(t.Context(), entry), "service address")
+			_, err := gpm.fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 3).ObjectMeta, 1, 1)
+			assert.Equal(t, tc.want, err == nil, "adoption")
+		})
+	}
+	t.Run("restart during claim", func(t *testing.T) {
+		t.Parallel()
+		kc := k8sfake.NewSimpleClientset(original.DeepCopy())
+		kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, replaced.DeepCopy(), nil
+		})
+		gpm := &GenericPoolManager{
+			logger: logr.Discard(), kubernetesClient: kc, nsResolver: utils.DefaultNSResolver(),
+			instanceID: "new", fsCache: fscache.MakeFunctionServiceCache(logr.Discard()),
+		}
+		var wg adoptionPass
+		gpm.adoptSpecializedPods(t.Context(), &wg, map[string]fv1.Environment{"default/env1": env})
+		wg.Wait()
+		require.Equal(t, "patch", kc.Actions()[len(kc.Actions())-1].GetVerb())
+		_, err := gpm.fsCache.GetFuncSvc(t.Context(), &liveFn("fn-uid-1", 3).ObjectMeta, 1, 1)
+		require.Error(t, err)
+	})
+}
