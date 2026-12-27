@@ -16,25 +16,17 @@ import (
 	"github.com/fission/fission/test/integration/framework"
 )
 
-// TestCreateFunctionWithURL is the Go port of test/tests/test_create_fn_with_url.sh.
-// It exercises the CLI's `--code <url>` path, where the CLI fetches the URL,
-// base64-encodes the content, and stores it as a Package literal. We don't
-// re-verify the literal byte-for-byte (bash did, but that's a CLI internal);
-// we verify the function is invocable end-to-end.
-//
-// The URL is the same one bash used (raw GitHub from fission/examples). If
-// the URL becomes unreachable, this test will fail at fn-create — that's
-// real signal for the user, not flakiness.
+// TestCreateFunctionWithURL exercises --code with a URL. The CLI computes
+// the checksum and the fetcher retrieves the code for invocation.
 func TestCreateFunctionWithURL(t *testing.T) {
 	t.Parallel()
 
-	const codeURL = "https://raw.githubusercontent.com/fission/examples/master/nodejs/hello.js"
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	t.Cleanup(cancel)
 
 	f := framework.Connect(t)
 	image := f.Images().RequireNode(t)
+	codeURL := nodeArchiveBase(t) + "/hello.js"
 
 	ns := f.NewTestNamespace(t)
 	envName := "nodejs-urlfn-" + ns.ID
@@ -45,7 +37,7 @@ func TestCreateFunctionWithURL(t *testing.T) {
 	ns.CreateFunction(t, ctx, framework.FunctionOptions{
 		Name: fnName,
 		Env:  envName,
-		Code: codeURL, // CLI accepts a URL here and inlines the response.
+		Code: codeURL,
 	})
 	ns.CreateRoute(t, ctx, framework.RouteOptions{Function: fnName, URL: routePath, Method: "GET"})
 
