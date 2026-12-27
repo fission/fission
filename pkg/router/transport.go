@@ -184,8 +184,8 @@ func (roundTripper *RetryingRoundTripper) settle() {
 //     previously held admission slot is released on re-resolve) and dials it.
 //   - A network dial error invalidates the address (quarantine for
 //     index-admitted endpoints, cache eviction after svcAddrRetryCount timeouts
-//     for executor-cached ones) and retries with exponential back-off, up to
-//     maxRetries.
+//     for executor-cached ones, immediate cache eviction for a refused
+//     scale-to-zero Service) and retries with exponential back-off, up to maxRetries.
 //   - Any non-dial response or error is relayed to the caller as-is, without
 //     retrying; a resolver error surfaces as 500 via the reverse proxy's error
 //     handler (429 from ensureCapacity passes through unchanged).
@@ -376,20 +376,25 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 
 		roundTripper.totalRetry++
 
+		// A Service can outlive its last pod (#3183). A refused dial does
+		// not advance the timeout counter, so resolving again would keep
+		// returning the same stale address. Evict even on the last attempt.
+		netErr := network.Adapter(err)
+		isNetDialErr := netErr != nil && netErr.IsDialError()
+		isNetTimeoutErr := netErr != nil && netErr.IsTimeoutError()
+		refusedService := roundTripper.urlFromCache && roundTripper.release == nil &&
+			isNetDialErr && netErr.IsConnRefusedError() &&
+			roundTripper.fn.GetExecutorType() != fv1.ExecutorTypePoolmgr &&
+			roundTripper.fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale == 0
+		if refusedService {
+			roundTripper.resolver.Invalidate(roundTripper.fn, roundTripper.serviceURL, InvalidateRefusedService)
+			retryCounter = 0
+		}
+
 		if i >= roundTripper.params.maxRetries-1 {
 			// return here if we are in the last round
 			logger.Error(err, "error getting response from function")
 			return nil, err
-		}
-
-		// if transport.RoundTrip returns a non-network dial error, then relay it back to user
-		netErr := network.Adapter(err)
-
-		// dial timeout or dial network errors goes here
-		var isNetDialErr, isNetTimeoutErr bool
-		if netErr != nil {
-			isNetDialErr = netErr.IsDialError()
-			isNetTimeoutErr = netErr.IsTimeoutError()
 		}
 
 		// if transport.RoundTrip returns a non-network dial error (e.g. "context canceled"), then relay it back to user
@@ -455,8 +460,9 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 			retryCounter++
 		}
 
-		// If it's not a timeout error or retryCounter exceeded pre-defined threshold,
-		if retryCounter >= roundTripper.params.svcAddrRetryCount {
+		// A refusal already evicted the matching publication. A second,
+		// unconditional eviction could remove a concurrent refresh.
+		if !refusedService && retryCounter >= roundTripper.params.svcAddrRetryCount {
 			logger.V(1).Info(fmt.Sprintf(
 				"retry counter exceeded pre-defined threshold of %v",
 				roundTripper.params.svcAddrRetryCount))

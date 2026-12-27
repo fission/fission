@@ -119,6 +119,16 @@ func (c *Cache[K, V]) Delete(key K) {
 	delete(c.cache, key)
 }
 
+// CompareAndDelete removes key only if its current value still matches old.
+// The function form allows Cache to continue storing non-comparable values.
+func CompareAndDelete[K, V comparable](c *Cache[K, V], key K, old V) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if current, ok := c.cache[key]; ok && current.value == old {
+		delete(c.cache, key)
+	}
+}
+
 func (c *Cache[K, V]) Copy() map[K]V {
 	c.lock.RLock()
 	defer c.lock.RUnlock()

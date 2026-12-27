@@ -1,0 +1,3 @@
+servicerefusal-keep:NoStaleRetry
+servicerefusal-race:KeepRefresh
+servicerefusal-scope:Scope
