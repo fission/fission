@@ -32,17 +32,17 @@ import (
 func TestPackageChecksum(t *testing.T) {
 	t.Parallel()
 
-	const url1 = "https://raw.githubusercontent.com/fission/examples/main/nodejs/hello.js"
-	const url2 = "https://raw.githubusercontent.com/fission/examples/main/nodejs/hello-callback.js"
-
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	t.Cleanup(cancel)
 
 	f := framework.Connect(t)
 	image := f.Images().RequireNode(t)
 
+	base := nodeArchiveBase(t)
+	url1, url2 := base+"/hello.js", base+"/hello-callback.js"
 	sum1 := fetchSHA256(t, ctx, url1)
 	sum2 := fetchSHA256(t, ctx, url2)
+	require.NotEqual(t, sum1, sum2, "the update must change the code")
 
 	ns := f.NewTestNamespace(t)
 	envName := "nodejs-pkgsum-" + ns.ID

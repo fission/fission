@@ -540,6 +540,12 @@ jobs:
             COVER_FLAGS=(-cover -coverpkg=github.com/fission/fission/...)
             COVER_ARGS=(-args -test.gocoverdir="$PWD/covdata-cli")
           fi
+          # The in-process CLI and the fetcher pods must download the same URL.
+          # On Linux both can reach the runner on the Kind bridge gateway.
+          FISSION_TEST_ARCHIVE_IP="$(docker network inspect kind | jq -er '
+            [.[0].IPAM.Config[].Gateway | select(type == "string" and contains("."))] | first
+          ')"
+          export FISSION_TEST_ARCHIVE_IP
           go test -tags=integration "${COVER_FLAGS[@]}" -timeout=35m -parallel 6 -v \
             ./test/integration/suites/common/... "${COVER_ARGS[@]}"
 
