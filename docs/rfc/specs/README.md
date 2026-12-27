@@ -46,6 +46,7 @@ The text after the colon names the expected violation.
 | [`endpointadmission.tla`](endpointadmission.tla) · [checks](endpointadmission.checks) | Per-pod admission across slice removal, delayed picks and reappearance | RFC-0002 router |
 | [`endpointreplay.tla`](endpointreplay.tla) · [checks](endpointreplay.checks) | Namespace readiness and slice ownership after label updates | RFC-0002 and RFC-0028 router |
 | [`poolhandoff.tla`](poolhandoff.tla) · [checks](poolhandoff.checks) | Slot assignment and cancellation during specialization | RFC-0002 executor |
+| [`poollookup.tla`](poollookup.tla) · [checks](poollookup.checks) | Cancelled pool requests and late replies | Pool manager |
 | [`poollifecycle.tla`](poollifecycle.tla) · [checks](poollifecycle.checks) | Pool size zero, runtime updates and delayed requests | Pool manager |
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
 | [`envdispatch.tla`](envdispatch.tla) · [checks](envdispatch.checks) | Environment cache misses, update retries and name reuse | Executor |
@@ -205,6 +206,12 @@ A runtime change also updates an image pool created before the plain pool.
 The model treats completed reconciliation as atomic and assumes successful API operations.
 It excludes requests already specializing, informer lag and the legacy fixed pool size for Environment versions below 3.
 See `TestPoolLifecycle`, `TestPoolLifecycleReplacement` and `TestEnvPoolsizeUpdate`.
+
+The `poollookup` model checks one caller and a serial pool manager.
+Cancellation must let the caller leave before or after the manager accepts the request.
+A late reply must still let the manager return to work.
+These checks cover enabled actions, without assuming that Kubernetes calls finish within a fixed time.
+See `TestPoolLookupCancellation`.
 
 ## Function deletion
 
@@ -2072,6 +2079,9 @@ are **expected to fail** — each documents why a guard exists:
 - `webhookcert-names.cfg` ignores changed DNS names and violates `CorrectHost`.
 - `webhookcert-force.cfg` ignores an explicit rotation and violates `RotationHonored`.
 - `webhookcert-split.cfg` generates an independent trust bundle and violates `EventualMatch`.
+- `poollookup-send.cfg` ignores cancellation before acceptance and violates `CanLeave`.
+- `poollookup-receive.cfg` ignores cancellation while awaiting a reply and violates `CanLeave`.
+- `poollookup-buffer.cfg` blocks on a late reply and violates `CanReply`.
 - `poollifecycle-zero.cfg` creates a disabled pool and violates `NoDisabledPool`.
 - `poollifecycle-stale.cfg` keeps an old Environment cached and violates `CurrentCache`.
 - `poollifecycle-early.cfg` skips an existing image pool and violates `OnlyCurrentImage`.
