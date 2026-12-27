@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	apiv1 "k8s.io/api/core/v1"
 
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -374,4 +376,24 @@ func TestFunctionWebhook_Validate_MountPathOnInfiniteEnv(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPoolEnvCapability(t *testing.T) {
+	fn := makeValidFunction("team", "team", "team")
+	fn.Spec.Env = []apiv1.EnvVar{{Name: "KEY", Value: "value"}}
+	env := &v1.Environment{Name: "env-1", Namespace: "team", Spec: v1.EnvironmentSpec{Version: 2}}
+	env.Annotations = map[string]string{v1.PoolEnvAnnotation: "v1"}
+	r := &Function{reader: fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(env).Build()}
+	t.Setenv("FISSION_POOLMGR_ENV", "false")
+	require.Error(t, r.Validate(fn))
+	t.Setenv("FISSION_POOLMGR_ENV", "true")
+	require.NoError(t, r.Validate(fn))
+	env.Spec.AllowedFunctionsPerContainer = v1.AllowedFunctionsPerContainerInfinite
+	require.Error(t, fn.Spec.ValidatePoolEnv(env, fn.Namespace))
+	env.Spec.AllowedFunctionsPerContainer = ""
+	env.Spec.Version = 1
+	require.Error(t, fn.Spec.ValidatePoolEnv(env, fn.Namespace))
+	env.Spec.Version = 2
+	env.Annotations = nil
+	require.Error(t, fn.Spec.ValidatePoolEnv(env, fn.Namespace))
 }

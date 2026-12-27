@@ -113,3 +113,18 @@ func TestSpecializeImplicitPackageNamespace(t *testing.T) {
 	assert.Equal(t, fn.Namespace, req.FetchReq.Package.Namespace)
 	assert.Empty(t, fn.Spec.Package.PackageRef.Namespace)
 }
+
+func TestPoolEnvExcludedFromStartupArgs(t *testing.T) {
+	t.Parallel()
+	cfg, err := MakeFetcherConfig("/userfunc")
+	require.NoError(t, err)
+	fn := stateTestFn(nil)
+	fn.Spec.Env = []apiv1.EnvVar{{Name: "LOCAL", Value: "literal-marker"}}
+	fn.Spec.EnvFrom = []apiv1.EnvFromSource{{SecretRef: &apiv1.SecretEnvSource{Name: "source-marker"}}}
+	req := cfg.NewSpecializeRequest(fn, stateTestEnv())
+	data, err := json.Marshal(req)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "literal-marker")
+	assert.NotContains(t, string(data), "source-marker")
+	assert.Nil(t, req.FetchReq.PoolEnv)
+}

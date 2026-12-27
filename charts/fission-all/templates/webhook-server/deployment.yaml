@@ -35,8 +35,12 @@ spec:
         imagePullPolicy: {{ .Values.pullPolicy }}
         command: ["/fission-bundle"]
         args: ["--webhookPort", "9443"]
-        {{- if .Values.coverage.enabled }}
+        {{- if or .Values.coverage.enabled .Values.networkPolicy.poolmgrEnv }}
         env:
+        {{- if .Values.networkPolicy.poolmgrEnv }}
+        - name: FISSION_POOLMGR_ENV
+          value: "true"
+        {{- end }}
         {{- include "coverage.envs" . | indent 8 }}
         {{- end }}
         volumeMounts:

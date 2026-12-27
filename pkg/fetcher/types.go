@@ -22,6 +22,7 @@ type (
 	}
 
 	FunctionFetchRequest struct {
+		PoolEnv       *PoolEnvSources          `json:"poolEnv,omitempty"`
 		FetchType     FetchRequestType         `json:"fetchType"`
 		Package       metav1.ObjectMeta        `json:"package"`
 		URL           string                   `json:"url"`

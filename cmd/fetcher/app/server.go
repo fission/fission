@@ -101,6 +101,9 @@ func Run(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger log
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", f.FetchHandler)
 	mux.HandleFunc("/specialize", f.SpecializeHandler)
+	if len(hmacauth.DecodeKeyFromEnv(os.Getenv("FISSION_FETCHER_KEY"))) > 0 || os.Getenv("FISSION_INTERNAL_AUTH_SECRET") != "" {
+		mux.HandleFunc("/specialize-env", f.SpecializeHandler)
+	}
 	mux.HandleFunc("/upload", f.UploadHandler)
 	mux.HandleFunc("/version", f.VersionHandler)
 	mux.HandleFunc("/wsevent/start", f.WsStartHandler)
