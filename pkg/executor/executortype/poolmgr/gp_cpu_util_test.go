@@ -22,6 +22,7 @@ import (
 	metricsfake "k8s.io/metrics/pkg/client/clientset/versioned/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/crd"
 	ferror "github.com/fission/fission/pkg/error"
 	"github.com/fission/fission/pkg/executor/fscache"
 	"github.com/fission/fission/pkg/utils/loggerfactory"
@@ -174,4 +175,53 @@ func TestCPUAfterPodNameReuse(t *testing.T) {
 	fc.UpdatePodCPUAt("env", "default", "warm", busy, now.Add(time.Second))
 	_, err = fc.GetFuncSvc(t.Context(), svc.Function, 2, 1)
 	require.True(t, ferror.IsTooManyRequests(err), "replacement lost its metrics index: %v", err)
+}
+
+func TestCPUAdmissionRecovery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		limit string
+	}{{"no CPU limit", "0"}, {"missing metrics", "1"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				fc := fscache.MakeFunctionServiceCache(logr.Discard())
+				fn := liveFn("fn-uid-1", 3)
+				pod := specializedAdoptPod("warm", "default", "fn-uid-1", "3")
+				pod.Spec.Containers = []apiv1.Container{{}}
+				if tc.limit != "0" {
+					pod.Spec.Containers[0].Resources.Limits = apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse(tc.limit)}
+				}
+				svc := fscache.FuncSvc{
+					Name: pod.Name, Address: "10.9.9.9:8888", Function: &fn.ObjectMeta,
+					Environment: &fv1.Environment{UID: "env"}, CPULimit: podCPUThreshold(pod),
+					KubernetesObjects: []apiv1.ObjectReference{{Kind: "pod", Name: pod.Name, Namespace: "default", UID: "pod"}},
+				}
+				fc.AdoptPoolPod(svc, 0)
+				sample := time.Now()
+				busy := resource.MustParse("900m")
+				fc.UpdatePodCPUAt("env", "default", pod.Name, busy, sample)
+				if tc.limit != "0" {
+					synctest.Sleep(89 * time.Second)
+					_, err := fc.GetFuncSvc(ctx, svc.Function, 1, 1)
+					require.True(t, ferror.IsTooManyRequests(err), "fresh high CPU must still reject")
+					fc.UpdatePodCPUAt("env", "default", pod.Name, busy, sample)
+					synctest.Sleep(time.Second)
+				}
+				got, err := fc.GetFuncSvc(ctx, svc.Function, 1, 1)
+				require.NoError(t, err)
+				require.Equal(t, svc.Name, got.Name)
+				_, err = fc.GetFuncSvc(ctx, svc.Function, 1, 1)
+				require.True(t, ferror.IsTooManyRequests(err), "request limit remains binding")
+				fc.MarkAvailable(crd.CacheKeyUGFromMeta(svc.Function), svc.Address)
+				if tc.limit != "0" {
+					fc.UpdatePodCPUAt("env", "default", pod.Name, busy, time.Now())
+					_, err = fc.GetFuncSvc(ctx, svc.Function, 1, 1)
+					require.True(t, ferror.IsTooManyRequests(err), "a new busy reading restores CPU admission")
+				}
+			})
+		})
+	}
 }

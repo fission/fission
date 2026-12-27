@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/fission/fission/pkg/executor/fscache"
 	"github.com/fission/fission/pkg/utils"
 )
 
@@ -28,7 +29,7 @@ func (gp *GenericPool) checkMetricsApi() bool {
 
 func (gp *GenericPool) updateCPUUtilizationSvc(ctx context.Context, envUID types.UID) {
 	available := gp.checkMetricsApi()
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(fscache.CPUPollInterval)
 	defer ticker.Stop()
 
 	if !available {
@@ -64,7 +65,7 @@ func (gp *GenericPool) updateCPUUtilizationSvc(ctx context.Context, envUID types
 				if !available {
 					continue
 				}
-				ticker.Reset(30 * time.Second)
+				ticker.Reset(fscache.CPUPollInterval)
 			}
 			serviceFunc(ctx)
 		}

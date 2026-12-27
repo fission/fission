@@ -105,7 +105,7 @@ func TestW1LastPodDeletion(t *testing.T) {
 		for range 2 {
 			require.NoError(t, c.ReserveCapacity(key, 2, 0))
 		}
-		c.SetSvcValue(t.Context(), key, "old", &FuncSvc{}, resource.Quantity{}, 2, 0)
+		c.SetSvcValue(t.Context(), key, "old", &FuncSvc{}, resource.MustParse("850m"), 2, 0)
 		c.SetCPUUtilization(key, "old", resource.MustParse("1"))
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
