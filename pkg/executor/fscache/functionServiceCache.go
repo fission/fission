@@ -51,8 +51,8 @@ type (
 		atime  time.Time
 		// A scale write covers the generations sharing this Service when
 		// the write starts. A later cache insertion is a separate decision.
-		scaling       chan struct{}
-		scaledThrough uint64
+		scaling        chan struct{}
+		invalidThrough uint64
 	}
 
 	// FunctionServiceCache represents the function service cache
@@ -165,12 +165,12 @@ func (fsc *FunctionServiceCache) GetByFunctionContext(ctx context.Context, m *me
 				return nil, ctx.Err()
 			}
 		}
-		if svc.entryID <= activity.scaledThrough {
+		if svc.entryID <= activity.invalidThrough {
 			// Preserve administrative indexes for teardown until a request needs
 			// to replace the entry, just as validation of a zero-replica hit does.
 			fsc.removeDeploymentLocked(svc)
 			fsc.lock.Unlock()
-			return nil, ferror.MakeError(ferror.ErrorNotFound, "deployment scaled to zero")
+			return nil, ferror.MakeError(ferror.ErrorNotFound, "deployment needs revalidation")
 		}
 		activity.atime = time.Now()
 		snapshot := fsc.snapshotLocked(svc)
@@ -179,8 +179,20 @@ func (fsc *FunctionServiceCache) GetByFunctionContext(ctx context.Context, m *me
 	}
 }
 
+// InvalidateDeployment retires the listed entry and older generations on
+// its Service. A newer publication can race the reaper's deployment GET.
+// Keep the administrative indexes until the next request or teardown.
+func (fsc *FunctionServiceCache) InvalidateDeployment(candidate *FuncSvc) {
+	fsc.lock.Lock()
+	defer fsc.lock.Unlock()
+	if activity := fsc.byAddress[candidate.Address]; activity != nil {
+		activity.invalidThrough = max(activity.invalidThrough, candidate.entryID)
+	}
+}
+
 // BeginScaleToZero combines the last idle check and publication of the
-// pending write. Call the returned function once with the write outcome.
+// pending write. Call the returned function once with true if the write
+// succeeded or its outcome is unknown.
 // No cache lock is held during the API call.
 func (fsc *FunctionServiceCache) BeginScaleToZero(candidate *FuncSvc, threshold time.Duration) func(bool) {
 	fsc.lock.Lock()
@@ -195,12 +207,12 @@ func (fsc *FunctionServiceCache) BeginScaleToZero(candidate *FuncSvc, threshold 
 	}
 	through := fsc.nextEntryID
 	activity.scaling = make(chan struct{})
-	return func(scaled bool) {
+	return func(invalidate bool) {
 		fsc.lock.Lock()
 		defer fsc.lock.Unlock()
 		// Retain the original address record even if its last owner left.
-		if scaled {
-			activity.scaledThrough = through
+		if invalidate {
+			activity.invalidThrough = max(activity.invalidThrough, through)
 		}
 		close(activity.scaling)
 		activity.scaling = nil

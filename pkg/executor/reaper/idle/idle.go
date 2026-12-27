@@ -526,26 +526,29 @@ func (s *ScaleDownStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) err
 	}
 	currentDeploy, err := s.kubeClient.AppsV1().Deployments(deployObj.Namespace).Get(ctx, deployObj.Name, metav1.GetOptions{})
 	if err != nil {
+		if k8sErrs.IsNotFound(err) {
+			s.fsCache.InvalidateDeployment(fsvc)
+		}
 		return err
 	}
+	// The direct read can precede the informer update. Do not let stale
+	// readiness validate a target that is already gone or scaled down.
+	if currentDeploy.UID != deployObj.UID || currentDeploy.DeletionTimestamp != nil ||
+		(currentDeploy.Spec.Replicas != nil && *currentDeploy.Spec.Replicas == 0) {
+		s.fsCache.InvalidateDeployment(fsvc)
+		return nil
+	}
 	minScale := int32(fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale)
-	// Do nothing if the current replica count is already at or below MinScale.
-	// Not a reap: nothing was released, so it stays out of the metrics.
 	if currentDeploy.Spec.Replicas != nil && *currentDeploy.Spec.Replicas <= minScale {
 		return nil
 	}
-	// A replacement may have appeared before the GET, or a request
-	// may have refreshed this service while the API calls were in flight.
-	if currentDeploy.UID != deployObj.UID {
-		return nil
-	}
-	var scaled bool
+	var invalidate bool
 	if minScale == 0 {
 		finish := s.fsCache.BeginScaleToZero(fsvc, threshold)
 		if finish == nil {
 			return nil
 		}
-		defer func() { finish(scaled) }()
+		defer func() { finish(invalidate) }()
 	} else if !s.fsCache.StillIdle(fsvc, threshold) {
 		return nil
 	}
@@ -555,9 +558,12 @@ func (s *ScaleDownStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) err
 		if k8sErrs.IsConflict(err) {
 			return nil
 		}
+		// A timeout can follow a committed write. Force a fresh lookup
+		// without recording an unconfirmed reap as a success.
+		invalidate = true
 		return err
 	}
-	scaled = true
+	invalidate = true
 	metrics.RecordIdleReap(ctx, s.ExecutorType(), reapLag(idleFor, threshold))
 	return nil
 }
