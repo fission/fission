@@ -45,6 +45,7 @@ func TestSpecArchiveReuse(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("FISSION_STORAGESVC_URL", server.URL)
+	t.Setenv("FISSION_NAMESPACE", "fission")
 	client := cmd.Client{KubernetesClient: fake.NewClientset(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "storagesvc", Namespace: "fission", Labels: map[string]string{"application": "fission-storage"}}})}
 	root := t.TempDir()
 	path := filepath.Join(root, "source")
@@ -59,7 +60,8 @@ func TestSpecArchiveReuse(t *testing.T) {
 		{"other namespace", "http://storagesvc.fission/v1/archive?id=_tenant_%2Fother%2Fabc", false},
 		{"missing", "http://storagesvc.fission/v1/archive?id=missing", false},
 		{"wrong service", "http://another.invalid/v1/archive?id=abc", false},
-		{"s3", "https://packages.s3.amazonaws.com/folder/abc", true},
+		{"s3 through service", "http://storagesvc.fission/v1/archive?id=folder%2Fabc", true},
+		{"legacy s3", "https://packages.s3.amazonaws.com/folder/abc", false},
 		{"other bucket", "https://other.s3.amazonaws.com/folder/abc", false},
 		{"scoped s3", "https://packages.s3.amazonaws.com/_tenant_/other/abc", false},
 		{"external", "https://example.invalid/releases/latest.zip", false},
@@ -89,5 +91,5 @@ func TestSpecArchiveReuse(t *testing.T) {
 	require.Equal(t, candidate.URL, lookup(*checksum))
 	live[0].Spec.Deployment.SecretRef = &corev1.LocalObjectReference{Name: "private"}
 	require.Empty(t, newArchiveLookup(t.Context(), client, live)(*checksum))
-	require.Equal(t, int32(6), requests.Load())
+	require.Equal(t, int32(5), requests.Load())
 }

@@ -17,7 +17,8 @@ import (
 	"github.com/fission/fission/pkg/fission-cli/util"
 )
 
-// sharedArchiveID recognizes the two URL forms produced by the CLI.
+// sharedArchiveID only accepts StorageSvc candidates. A legacy bucket URL
+// must be replaced on apply even if its object still exists.
 // Spec uploads can have consumers in multiple namespaces, so never reuse
 // a namespace-scoped ID, even when its digest matches.
 func sharedArchiveID(raw string) string {
@@ -25,13 +26,10 @@ func sharedArchiveID(raw string) string {
 	if err != nil || u.User != nil || u.Fragment != "" {
 		return ""
 	}
-	var id string
-	switch {
-	case u.Scheme == "http" && u.Path == fv1.StorageServiceArchivePath:
-		id = u.Query().Get("id")
-	case u.Scheme == "https" && strings.HasSuffix(u.Host, ".s3.amazonaws.com") && u.RawQuery == "":
-		id = strings.TrimPrefix(u.Path, "/")
+	if u.Scheme != "http" || u.Path != fv1.StorageServiceArchivePath {
+		return ""
 	}
+	id := u.Query().Get("id")
 	parts := strings.Split(id, "/")
 	if slices.Contains(parts, "_tenant_") || slices.Contains(parts, "..") || strings.ContainsRune(id, '\\') {
 		return ""

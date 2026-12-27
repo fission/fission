@@ -857,6 +857,10 @@ It excludes process crashes, competing writers and cancellation after the final 
 
 `archivereuse` checks a local file against one live Package reference.
 The object must exist in the configured storage backend, permit shared access and have a matching declared digest.
+Both new uploads and reused references must point to StorageSvc.
+A direct AWS bucket URL cannot identify a private S3-compatible endpoint.
+An old direct reference therefore requires a new upload on the next spec apply.
+The model treats the storage service name and archive ID encoding as correct.
 The model assumes that the storage response is accurate and that the object remains unchanged after lookup.
 It does not verify the stored bytes or model failures during upload.
 
@@ -2223,6 +2227,8 @@ are **expected to fail** — each documents why a guard exists:
 - `zippublish-checkzip.cfg` ignores the final ZIP write error and violates `Finalized`.
 - `zippublish-checkfile.cfg` ignores the file close error and violates `Closed`.
 - `zippublish-checkcancel.cfg` publishes after observing cancellation and violates `Active`.
+- `archivereuse-publish.cfg` publishes a direct bucket URL for an S3 upload and violates `Portable`.
+- `archivereuse-route.cfg` reuses a legacy direct bucket URL and violates `Portable`.
 - `archivereuse-checkscope.cfg` uses a private object for a shared upload and violates `Shared`.
 - `archivereuse-checkorigin.cfg` accepts a URL outside the configured storage service and violates `Storage`.
 - `archivereuse-checkdigest.cfg` reuses a different digest and violates `Matching`.

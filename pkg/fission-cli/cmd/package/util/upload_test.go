@@ -18,7 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/fission-cli/cmd"
 	"github.com/fission/fission/pkg/utils"
 )
 
@@ -46,10 +45,11 @@ func TestUploadArchiveDigest(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("FISSION_STORAGESVC_URL", server.URL)
-	ar, err := UploadArchiveFile(t.Context(), cmd.Client{}, file, "default")
+	t.Setenv("FISSION_NAMESPACE", "fission")
+	ar, err := UploadArchiveFile(t.Context(), archiveClient("fission"), file, "default")
 	require.NoError(t, err)
 	want, err := utils.GetChecksum(bytes.NewReader(original))
 	require.NoError(t, err)
 	assert.Equal(t, *want, ar.Checksum)
-	assert.Equal(t, "https://archives.s3.amazonaws.com/saved", ar.URL)
+	assert.Equal(t, "http://storagesvc.fission/v1/archive?id=saved", ar.URL)
 }
