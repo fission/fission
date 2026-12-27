@@ -1,0 +1,3 @@
+poollookup-send:CanLeave
+poollookup-receive:CanLeave
+poollookup-buffer:CanReply

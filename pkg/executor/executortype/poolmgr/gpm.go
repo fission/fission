@@ -1087,27 +1087,39 @@ func (gpm *GenericPoolManager) handleGetEnvPools(req *request) {
 	req.responseChannel <- &response{pools: pools}
 }
 
+// lookup lets a caller leave while the manager is busy with another pool.
+// Each accepted request gets one reply. Buffer it so a late reply cannot
+// block the manager after the caller has left.
+func (gpm *GenericPoolManager) lookup(req *request) *response {
+	if err := req.ctx.Err(); err != nil {
+		return &response{error: err}
+	}
+	req.responseChannel = make(chan *response, 1)
+	select {
+	case gpm.requestChannel <- req:
+	case <-req.ctx.Done():
+		return &response{error: req.ctx.Err()}
+	}
+	select {
+	case resp := <-req.responseChannel:
+		return resp
+	case <-req.ctx.Done():
+		return &response{error: req.ctx.Err()}
+	}
+}
+
 func (gpm *GenericPoolManager) getPool(req *request) (*GenericPool, bool, error) {
 	otelUtils.SpanTrackEvent(req.ctx, "getPool", otelUtils.GetAttributesForEnv(req.env)...)
 	req.requestType = GET_POOL
-	req.responseChannel = make(chan *response)
-	gpm.requestChannel <- req
-	resp := <-req.responseChannel
+	resp := gpm.lookup(req)
 	return resp.pool, resp.created, resp.error
 }
 
 // getEnvPools returns every live pool of an env: the plain pool plus any
 // per-image pools (RFC-0001 Path B).
-func (gpm *GenericPoolManager) getEnvPools(ctx context.Context, env *fv1.Environment) []*GenericPool {
-	c := make(chan *response)
-	gpm.requestChannel <- &request{
-		ctx:             ctx,
-		requestType:     GET_ENV_POOLS,
-		env:             env,
-		responseChannel: c,
-	}
-	resp := <-c
-	return resp.pools
+func (gpm *GenericPoolManager) getEnvPools(ctx context.Context, env *fv1.Environment) ([]*GenericPool, error) {
+	resp := gpm.lookup(&request{ctx: ctx, requestType: GET_ENV_POOLS, env: env})
+	return resp.pools, resp.error
 }
 
 func (gpm *GenericPoolManager) cleanupPool(ctx context.Context, env *fv1.Environment) {
@@ -1237,8 +1249,12 @@ func (gpm *GenericPoolManager) reconcileEnvPool(ctx context.Context, env *fv1.En
 		return err
 	}
 	// An image pool may already exist when the plain pool is created.
+	pools, err := gpm.getEnvPools(ctx, env)
+	if err != nil {
+		return err
+	}
 	var errs error
-	for _, pool := range gpm.getEnvPools(ctx, env) {
+	for _, pool := range pools {
 		errs = errors.Join(errs, pool.updatePoolDeployment(ctx, env))
 	}
 	if errs != nil {
