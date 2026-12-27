@@ -7,6 +7,7 @@ package util
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,7 +20,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	restfake "k8s.io/client-go/rest/fake"
 	k8stesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -190,10 +194,6 @@ func TestWaitForDeployment(t *testing.T) {
 		}
 		client := fake.NewClientset(dep)
 
-		// AvailableReplicas already satisfies the target, so the poll loop
-		// returns on the first iteration without sleeping. The wall-clock
-		// timeout path (floored at fv1.DefaultSpecializationTimeOut) is left
-		// to integration coverage so the unit test stays fast.
 		got, err := WaitForDeployment(t.Context(), client, loggerfactory.GetLogger(), dep, 1, 1)
 		require.NoError(t, err)
 		require.NotNil(t, got)
@@ -282,6 +282,58 @@ func TestWaitForDeployment(t *testing.T) {
 			assert.GreaterOrEqual(t, time.Since(started), time.Duration(fv1.DefaultSpecializationTimeOut)*time.Second,
 				"the virtual clock must have advanced through the wait's own window")
 		})
+	})
+}
+
+func TestWaitForDeploymentStalledRead(t *testing.T) {
+	t.Parallel()
+	const window = time.Duration(fv1.DefaultSpecializationTimeOut) * time.Second
+	for _, tc := range []struct {
+		name                       string
+		parentTimeout, wantElapsed time.Duration
+		wantErr                    error
+	}{
+		{"wait deadline", window + time.Minute, window, ErrDeploymentNotAvailable},
+		{"same deadline", window, window, context.DeadlineExceeded},
+		{"caller deadline", time.Second, time.Second, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				// The transport never sends headers. Only the request context
+				// can interrupt the in-flight deployment GET.
+				client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})
+				kube, err := kubernetes.NewForConfigAndClient(&rest.Config{Host: "https://kube.test"}, client)
+				require.NoError(t, err)
+				dep := &appsv1.Deployment{Namespace: "default", Name: "stalled"}
+				ctx, cancel := context.WithTimeout(t.Context(), tc.parentTimeout)
+				defer cancel()
+				start := time.Now()
+				got, err := WaitForDeployment(ctx, kube, loggerfactory.GetLogger(), dep, 1, 1)
+				assert.Nil(t, got)
+				assert.ErrorIs(t, err, tc.wantErr)
+				assert.Equal(t, tc.wantElapsed, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestWaitForDeploymentLateReply(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		dep := &appsv1.Deployment{Namespace: "default", Name: "late", Status: appsv1.DeploymentStatus{AvailableReplicas: 1}}
+		kube := fake.NewClientset()
+		kube.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+			// Simulate a decoded response that reaches the loop after cancellation.
+			synctest.Sleep(time.Duration(fv1.DefaultSpecializationTimeOut+1) * time.Second)
+			return true, dep, nil
+		})
+		got, err := WaitForDeployment(t.Context(), kube, loggerfactory.GetLogger(), dep, 1, 1)
+		require.ErrorIs(t, err, ErrDeploymentNotAvailable)
+		assert.Nil(t, got)
 	})
 }
 
