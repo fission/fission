@@ -7,7 +7,10 @@
 package common_test
 
 import (
+	"archive/zip"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,29 +21,15 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/test/integration/framework"
+	"github.com/fission/fission/test/integration/testdata"
 )
 
-// TestKubectlApply is the Go port of test_kubectl/test_kubectl.sh.
-//
-// The bash version exercises a kubectl apply / kubectl replace round-trip
-// against intentionally-malformed Package CRs:
-//
-//  1. apply env + package (URL has typo `hello.gogo` → 404)
-//  2. wait for build to fail
-//  3. sed-fix the URL on disk; apply again — bash expects the build to
-//     stay failed (the test was written before /status subresource enablement,
-//     so apply preserved Status); replace finally re-triggers the build
-//
-// We don't replicate the apply-vs-replace nuance — that's a Kubernetes
-// status-subresource semantic, not a Fission behavior. The Fission-relevant
-// signal is "broken URL → build fails; corrected URL → build succeeds; the
-// function then serves traffic." We exercise the same CRD path via the
-// fission clientset, which is exactly what the bash test was using
-// kubectl apply for.
+// TestKubectlApply corrects a broken source URL on the same Package,
+// resets its failed status and invokes the rebuilt function.
 func TestKubectlApply(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -58,8 +47,16 @@ func TestKubectlApply(t *testing.T) {
 		Name: envName, Image: runtime, Builder: builder, Period: 5,
 	})
 
-	const goodURL = "https://raw.githubusercontent.com/fission/examples/main/go/hello-world/hello.go"
-	const badURL = "https://raw.githubusercontent.com/fission/examples/main/go/hello-world/hello.gogo"
+	// Stage the checked-in Go example as a deployment to obtain a real
+	// tenant-scoped archive URL without triggering a second build.
+	fixture := "source-" + ns.ID
+	ns.CreatePackage(t, ctx, framework.PackageOptions{Name: fixture, Env: envName, Deploy: goSourceArchive(t)})
+	source := ns.GetPackage(t, ctx, fixture).Spec.Deployment
+	require.Equal(t, fv1.ArchiveTypeUrl, source.Type)
+	require.NotEmpty(t, source.URL)
+	// The local backend ends in ?id=<id> and S3 ends in the object key.
+	// Keep the same tenant and host, but request an absent object.
+	badURL := source.URL + ".missing"
 
 	// Phase 1 — package with bad URL; build should fail.
 	pkg := &fv1.Package{
@@ -100,7 +97,7 @@ func TestKubectlApply(t *testing.T) {
 		if gerr != nil {
 			return gerr
 		}
-		fresh.Spec.Source.URL = goodURL
+		fresh.Spec.Source.URL = source.URL
 		_, uerr := pkgs.Update(ctx, fresh, metav1.UpdateOptions{})
 		return uerr
 	}), "update package %q spec to good URL", pkgName)
@@ -128,4 +125,27 @@ func TestKubectlApply(t *testing.T) {
 		framework.BodyContains("Hello"))
 	require.True(t, strings.Contains(body, "Hello"),
 		"expected /fission-function/%s body to contain Hello, got %q", fnName, body)
+}
+
+// Store the fixture without compression and pad it past the CLI inline
+// threshold so the builder has to fetch the archive by URL.
+func goSourceArchive(t *testing.T) string {
+	t.Helper()
+	src, err := testdata.FS.ReadFile("go/hello_world/hello.go")
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "source.zip")
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	zw := zip.NewWriter(file)
+	header := &zip.FileHeader{Name: "hello.go", Method: zip.Store}
+	header.SetMode(0o644)
+	entry, err := zw.CreateHeader(header)
+	require.NoError(t, err)
+	_, err = entry.Write(src)
+	require.NoError(t, err)
+	_, err = entry.Write([]byte("\n//" + strings.Repeat(" ", int(fv1.ArchiveLiteralSizeLimit)) + "\n"))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	require.NoError(t, file.Close())
+	return path
 }
