@@ -91,13 +91,13 @@ type readyPodEnqueuer interface {
 // readyPodReconciler feeds warm (unspecialized, Running) pool pods into their
 // pool's readyPodQueue, which choosePod consumes on cold start. It replaces the
 // per-pool readyPod informer with a single Manager-cache Pod watch, routing each
-// pod to the right pool by its environment UID label. It is purely additive: a
-// specialized or deleted pod needs no handling here because choosePod skips any
-// queue entry that is no longer a warm pod.
+// pod to the right pool by its environment UID label. After a claim, the same watch
+// detects loss of the specialized runtime, including across executor restarts.
 type readyPodReconciler struct {
 	logger   logr.Logger
 	client   client.Client
 	enqueuer readyPodEnqueuer
+	retire   func(podCleanupKey)
 }
 
 func (r *readyPodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -108,7 +108,11 @@ func (r *readyPodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		return ctrl.Result{}, err
 	}
-	// Only feed warm, Running pods. The predicate already filters managed=true, but
+	if lostRuntime(pod) {
+		r.retire(podCleanupKey{ObjectKey: req.NamespacedName, UID: pod.UID})
+		return ctrl.Result{}, nil
+	}
+	// Only feed warm, Running pods. The predicate filters managed pods, but
 	// re-check defensively and gate on Running (the old informer used a
 	// status.phase=Running field selector).
 	if pod.Labels["managed"] != "true" || pod.Status.Phase != apiv1.PodRunning {
@@ -125,11 +129,9 @@ func (r *readyPodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return ctrl.Result{}, nil
 }
 
-// poolmgrWarmPodPredicate keeps the readyPod reconciler to pool-manager warm
-// pods (managed=true), matching what the old per-pool informer watched.
-var poolmgrWarmPodPredicate = predicate.NewPredicateFuncs(func(obj client.Object) bool {
-	l := obj.GetLabels()
-	return l[fv1.EXECUTOR_TYPE] == string(fv1.ExecutorTypePoolmgr) && l["managed"] == "true"
+var poolmgrPodPredicate = predicate.NewPredicateFuncs(func(obj client.Object) bool {
+	pod, ok := obj.(*apiv1.Pod)
+	return ok && pod.Labels[fv1.EXECUTOR_TYPE] == string(fv1.ExecutorTypePoolmgr) && (pod.Labels["managed"] == "true" || lostRuntime(pod))
 })
 
 // ReconcileFunction satisfies executortype.FuncReconciler for the pool manager:
@@ -249,11 +251,12 @@ func (gpm *GenericPoolManager) RegisterReconcilers(mgr ctrl.Manager) error {
 
 	// The readyPod reconciler reacts to pod status (phase → Running), so it must
 	// NOT use GenerationChangedPredicate (status changes leave Generation
-	// unchanged) — only the warm-pod label filter.
+	// unchanged). Runtime replacement also arrives as a status update.
 	pr := &readyPodReconciler{
 		logger:   gpm.logger.WithName("readypod_reconciler"),
 		client:   mgr.GetClient(),
 		enqueuer: gpm,
+		retire:   func(key podCleanupKey) { gpm.poolPodC.spCleanupPodQueue.Add(key) },
 	}
 
 	// RFC-0026 provisioner: construct after crClient is set so it can
@@ -269,5 +272,5 @@ func (gpm *GenericPoolManager) RegisterReconcilers(mgr ctrl.Manager) error {
 		gpm.provisioner = NewProvisioner(gpm.logger.WithName("provisioner"), gpm, gpm.fissionClient, gpm.kubernetesClient, gpm.crClient, cfg)
 	}
 	return controller.RegisterWithPredicates(mgr, &apiv1.Pod{}, pr, "poolmgr-readypod", 0,
-		poolmgrWarmPodPredicate)
+		poolmgrPodPredicate)
 }

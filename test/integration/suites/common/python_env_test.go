@@ -10,8 +10,10 @@ import (
 	"archive/zip"
 	"context"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,4 +163,38 @@ func zipTestDataTree(t *testing.T, embedDir, archiveName string) string {
 	}))
 	require.NoError(t, zw.Close())
 	return dst
+}
+
+// TestPoolRuntimeReplacement stops only the first test runtime. A new
+// process in the old pod must not inherit the old pod's serving address.
+func TestPoolRuntimeReplacement(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	f := framework.Connect(t)
+	runtime := f.Images().RequirePython(t)
+	ns := f.NewTestNamespace(t)
+	env, fn := "py-restart-"+ns.ID, "fn-restart-"+ns.ID
+	ns.CreateEnv(t, ctx, framework.EnvOptions{Name: env, Image: runtime, Poolsize: 1, GracePeriod: 5})
+	path := filepath.Join(t.TempDir(), "main.py")
+	require.NoError(t, os.WriteFile(path, []byte(`import os
+import socket
+from flask import request
+
+def main():
+    host = socket.gethostname()
+    if request.args.get("stop") == host:
+        os._exit(1)
+    return host
+`), 0o600))
+	ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: fn, Env: env, Code: path, ExecutorType: "poolmgr"})
+	route := "/" + fn
+	ns.CreateRoute(t, ctx, framework.RouteOptions{Function: fn, URL: route, Method: "GET"})
+	router := f.Router(t)
+	first := router.GetEventually(t, ctx, route, func(status int, body string) bool { return status == 200 && strings.HasPrefix(body, "poolmgr-") })
+	// A closed connection or a retry on a replacement are both valid.
+	_, _, _ = router.Get(ctx, route+"?stop="+url.QueryEscape(first))
+	router.GetEventually(t, ctx, route, func(status int, body string) bool {
+		return status == 200 && strings.HasPrefix(body, "poolmgr-") && body != first
+	})
 }
