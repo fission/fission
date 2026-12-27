@@ -159,7 +159,7 @@ func (caaf *Container) GetFuncSvc(ctx context.Context, fn *fv1.Function) (*fscac
 // container (IsValid checks the backing objects, not the function generation).
 func (caaf *Container) GetFuncSvcFromCache(ctx context.Context, fn *fv1.Function) (*fscache.FuncSvc, error) {
 	otelUtils.SpanTrackEvent(ctx, "GetFuncSvcFromCache", otelUtils.GetAttributesForFunction(fn)...)
-	return caaf.fsCache.GetByFunction(&fn.ObjectMeta)
+	return caaf.fsCache.GetByFunctionContext(ctx, &fn.ObjectMeta)
 }
 
 // DeleteFuncSvcFromCache deletes a function service from cache.
@@ -241,7 +241,7 @@ func (caaf *Container) createFunction(ctx context.Context, fn *fv1.Function) (*f
 		if ableToCreate {
 			return caaf.fnCreate(ctx, fn)
 		}
-		return caaf.fsCache.GetByFunction(&fn.ObjectMeta)
+		return caaf.fsCache.GetByFunctionContext(ctx, &fn.ObjectMeta)
 	})
 	if err != nil {
 		e := "error creating k8s resources for function"

@@ -536,7 +536,17 @@ func (s *ScaleDownStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) err
 	}
 	// A replacement may have appeared before the GET, or a request
 	// may have refreshed this service while the API calls were in flight.
-	if currentDeploy.UID != deployObj.UID || !s.fsCache.StillIdle(fsvc, threshold) {
+	if currentDeploy.UID != deployObj.UID {
+		return nil
+	}
+	var scaled bool
+	if minScale == 0 {
+		finish := s.fsCache.BeginScaleToZero(fsvc, threshold)
+		if finish == nil {
+			return nil
+		}
+		defer func() { finish(scaled) }()
+	} else if !s.fsCache.StillIdle(fsvc, threshold) {
 		return nil
 	}
 	// A concurrent update after the GET must win. Re-evaluate on the next
@@ -547,6 +557,7 @@ func (s *ScaleDownStrategy) Reap(ctx context.Context, fsvc *fscache.FuncSvc) err
 		}
 		return err
 	}
+	scaled = true
 	metrics.RecordIdleReap(ctx, s.ExecutorType(), reapLag(idleFor, threshold))
 	return nil
 }

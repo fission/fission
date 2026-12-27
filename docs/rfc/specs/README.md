@@ -156,6 +156,7 @@ The text after the colon names the expected violation.
 | [`createrollback.tla`](createrollback.tla) · [checks](createrollback.checks) | Rollback after failed specialization | Container and newdeploy executors |
 | [`objectteardown.tla`](objectteardown.tla) · [checks](objectteardown.checks) | Deletion of a function or version | Container and newdeploy executors |
 | [`scalestart.tla`](scalestart.tla) · [checks](scalestart.checks) | Cold starts and concurrent scaling | Container and newdeploy executors |
+| [`scalelookup.tla`](scalelookup.tla) · [checks](scalelookup.checks) | Cache reads during scale-to-zero | Newdeploy and container executors |
 | [`idlescale.tla`](idlescale.tla) · [checks](idlescale.checks) | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | [`slicehandoff.tla`](slicehandoff.tla) · [checks](slicehandoff.checks) | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | [`poolwait.tla`](poolwait.tla) · [checks](poolwait.checks) | Queue admission and completion of the last pending specialization | RFC-0002 executor |
@@ -1777,7 +1778,15 @@ S1 checks the latest local access time before the executor sends a scale request
 S2 checks that the deployment UID matches the scanned reference.
 S3 uses the deployment resource version from the GET to reject a conflicting update.
 The model assumes Kubernetes enforces this version and checks one replacement and one concurrent writer.
-Traffic after the final cache check can still overlap the remote scale operation.
+`scalelookup` continues where `idlescale` ends.
+Two generations share a Service and a replacement can arrive during the scale write.
+A local executor lookup waits until the write finishes.
+A successful write forces a cache miss for the old entries even if the informer still reports a ready replica.
+A conflict preserves the entries for normal validation.
+The write must leave a later insertion available.
+The model excludes requests already routed, other executor replicas, and ambiguous API failures.
+Run `go test -race -run TestScaleZeroSharedAddress ./pkg/executor/fscache` to check shared addresses and cancellation.
+
 Run `go test -race -run TestScaleDownStrategy_Reap ./pkg/executor/reaper/idle` for the fake-client checks.
 
 ## Idle pool eviction
@@ -2009,6 +2018,9 @@ are **expected to fail** — each documents why a guard exists:
 - `scalestart-checkowner.cfg` retries against a replacement deployment and violates `Owned`.
 - `scalestart-checkready.cfg` accepts a replacement during the availability wait and violates `ReadyOwner`.
 - `scalestart-safeexit.cfg` allows cleanup by name after the deployment disappears and violates `NoCleanup`.
+- `scalelookup-early.cfg` permits a lookup before the write finishes and violates `Wait`.
+- `scalelookup-stale.cfg` ignores a successful scale write and violates `NoOldHit`.
+- `scalelookup-late.cfg` includes a replacement in the completed write and violates `ReplacementSurvives`.
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.

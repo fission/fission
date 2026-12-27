@@ -5,6 +5,7 @@
 package fscache
 
 import (
+	"context"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -135,4 +136,51 @@ func TestD3SharedDeploymentActivity(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestScaleZeroSharedAddress(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fc := MakeFunctionServiceCache(logr.Discard())
+		add := func(gen int64, address string) *FuncSvc {
+			_, err := fc.Add(FuncSvc{Function: &metav1.ObjectMeta{UID: "fn", Generation: gen}, Address: address})
+			require.NoError(t, err)
+			for _, entry := range fc.ListByFunctionUID("fn") {
+				if entry.Function.Generation == gen {
+					return entry
+				}
+			}
+			t.Fatal("missing inserted generation")
+			return nil
+		}
+		a := add(1, "shared")
+		b := add(2, "shared")
+		other := add(3, "other")
+		synctest.Sleep(2 * time.Minute)
+		finish := fc.BeginScaleToZero(a, time.Minute)
+		require.NotNil(t, finish)
+		require.Nil(t, fc.BeginScaleToZero(b, time.Minute))
+		_, err := fc.GetByFunctionContext(t.Context(), other.Function)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = fc.GetByFunctionContext(ctx, a.Function)
+		require.ErrorIs(t, err, context.Canceled)
+		result := make(chan error, 1)
+		go func() {
+			_, err := fc.GetByFunctionContext(t.Context(), b.Function)
+			result <- err
+		}()
+		synctest.Wait()
+		require.Empty(t, result)
+		fc.DeleteEntry(a)
+		next := add(1, "shared")
+		finish(true)
+		synctest.Wait()
+		require.Len(t, result, 1)
+		require.True(t, IsNotFoundError(<-result))
+		got, err := fc.GetByFunctionContext(t.Context(), next.Function)
+		require.NoError(t, err)
+		require.Equal(t, next.entryID, got.entryID)
+	})
 }
