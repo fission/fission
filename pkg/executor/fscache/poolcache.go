@@ -25,6 +25,10 @@ import (
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
 
+// CPUPollInterval is the normal metrics collection period. Three missed
+// periods restore the same admission behavior as an absent metrics API.
+const CPUPollInterval = 30 * time.Second
+
 type (
 	funcSvcInfo struct {
 		websocket       bool
@@ -33,8 +37,9 @@ type (
 		admissions      map[string]poolAdmission // nil timer means confirmed, absent means released
 		activeRequests  int                      // number of requests served by function pod
 		cpuSampleAt     time.Time
+		cpuExpiresAt    time.Time
 		currentCPUUsage resource.Quantity // current cpu usage of the specialized function pod
-		cpuLimit        resource.Quantity // if currentCPUUsage is more than cpuLimit cache miss occurs in getValue request
+		cpuLimit        resource.Quantity // zero means no configured CPU threshold
 	}
 
 	funcSvcGroup struct {
@@ -105,6 +110,21 @@ func (c *PoolCache) MarkFuncDeleted(function crd.CacheKeyUG) {
 	}
 }
 
+// Keep the source timestamp for ordering even after expiry. A repeated
+// metrics response must not extend the lifetime of an old busy reading.
+func (svc *funcSvcInfo) recordCPU(usage resource.Quantity, at time.Time) {
+	now := time.Now()
+	if at.IsZero() || at.After(now) {
+		at = now
+	}
+	svc.cpuExpiresAt = at.Add(3 * CPUPollInterval)
+	svc.currentCPUUsage = usage
+}
+
+func (svc *funcSvcInfo) cpuAvailable() bool {
+	return svc.cpuLimit.IsZero() || svc.currentCPUUsage.Cmp(svc.cpuLimit) <= 0 || !time.Now().Before(svc.cpuExpiresAt)
+}
+
 // getSvcValue runs the cache-side of GetSvcValue under the lock. When the
 // request is parked for capacity it returns a non-nil svcWait; the caller waits
 // on its channel *after* the lock is released (the matching setValue send must
@@ -122,15 +142,14 @@ func (c *PoolCache) getSvcValue(ctx context.Context, function crd.CacheKeyUG, re
 			fmt.Sprintf("function Name '%s' not found", function))
 	}
 	// check if any specialized pod is available
-	for addr := range funcSvcGroup.svcs {
-		if funcSvcGroup.svcs[addr].activeRequests < requestsPerPod &&
-			funcSvcGroup.svcs[addr].currentCPUUsage.Cmp(funcSvcGroup.svcs[addr].cpuLimit) < 1 {
+	for addr, info := range funcSvcGroup.svcs {
+		if info.activeRequests < requestsPerPod && info.cpuAvailable() {
 			// mark active
-			funcSvcGroup.svcs[addr].activeRequests++
+			info.activeRequests++
 			if c.logger.V(1).Enabled() {
-				otelUtils.LoggerWithTraceID(ctx, c.logger).V(1).Info("Increase active requests with getValue", "function", function.String(), "address", addr, "activeRequests", funcSvcGroup.svcs[addr].activeRequests)
+				otelUtils.LoggerWithTraceID(ctx, c.logger).V(1).Info("Increase active requests with getValue", "function", function.String(), "address", addr, "activeRequests", info.activeRequests)
 			}
-			svc := funcSvcGroup.svcs[addr].val
+			svc := info.val
 			svc.Atime = time.Now()
 			return new(*svc), nil, nil
 		}
@@ -422,7 +441,7 @@ func (c *PoolCache) SetCPUUtilization(function crd.CacheKeyUG, address string, c
 
 	if group := c.cache[function]; group != nil {
 		if svc := group.svcs[address]; svc != nil {
-			svc.currentCPUUsage = cpuUsage
+			svc.recordCPU(cpuUsage, time.Time{})
 		}
 	}
 }

@@ -329,7 +329,7 @@ func (fsc *FunctionServiceCache) UpdatePodCPUAt(env types.UID, namespace, name s
 		}
 		info.cpuSampleAt = at
 	}
-	info.currentCPUUsage = usage
+	info.recordCPU(usage, at)
 }
 
 // RetirePoolPod removes the queued incarnation, even if the informer has

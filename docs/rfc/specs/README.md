@@ -142,6 +142,7 @@ The text after the colon names the expected violation.
 | [`executorha.tla`](executorha.tla) · [checks](executorha.checks) | Executor rollout readiness and leader endpoint ownership | Executor |
 | [`warmhandoff.tla`](warmhandoff.tla) · [checks](warmhandoff.checks) | Provisioner shutdown and timer callbacks during an executor handoff | RFC-0026 |
 | [`warmup.tla`](warmup.tla) · [checks](warmup.checks) | Provisioner workers across disable and re-enable | RFC-0026 |
+| [`cpuadmission.tla`](cpuadmission.tla) · [checks](cpuadmission.checks) | CPU admission during a metrics outage | Pool manager |
 | [`cpuscope.tla`](cpuscope.tla) · [checks](cpuscope.checks) | Pool CPU measurements after pod replacement | Pool manager |
 | [`podcleanup.tla`](podcleanup.tla) · [checks](podcleanup.checks) | Delayed deletion of specialized pods | Pool manager |
 | [`poolselector.tla`](poolselector.tla) · [checks](poolselector.checks) | Immutable selectors for plain and per-image pools | Pool manager |
@@ -1644,6 +1645,17 @@ It does not model clock skew, multiple replicas or the interval between separate
 `TestProvisionerWarmupLifecycle` and `TestProvisionerStaleStatus` cover the worker and status paths.
 `TestProvisionerCleanupRetry` also injects a failed pod patch and repeats reconciliation.
 
+## CPU admission during a metrics outage
+
+`cpuadmission` models one pod with one request slot over six collection intervals.
+Without a CPU limit, a positive measurement must leave the slot available.
+With a limit, a high reading prevents admission for three polling intervals (90 seconds).
+A repeated timestamp cannot extend that period.
+After expiry the executor applies the same request limit as it does before the first measurement.
+A new high reading starts another exclusion period.
+The model assumes comparable clocks and covers busy readings, repeated samples and missed polls.
+`TestCPUAdmissionRecovery` checks the expiry boundary with a synthetic clock.
+
 ## CPU measurements for pool pods
 
 `cpuscope` checks two pods with the same name in different namespaces.
@@ -2348,6 +2360,9 @@ are **expected to fail** — each documents why a guard exists:
 - `warmup-cache.cfg` misses a recent label during cleanup and violates `CurrentLabel`.
 - `warmup-pod.cfg` labels a replacement pod and violates `KeepReplacement`.
 - `warmup-status.cfg` reports readiness for another function revision and violates `CurrentStatus`.
+- `cpuadmission-zero.cfg` treats a missing CPU limit as zero capacity and violates `Unlimited`.
+- `cpuadmission-stale.cfg` holds a busy sample indefinitely and violates `Recovery`.
+- `cpuadmission-repeat.cfg` renews a stale sample on duplicate delivery and violates `Recovery`.
 - `cpuscope-name.cfg` routes samples by pod name alone and violates `LatestCPU`.
 - `cpuscope-remove.cfg` lets old cleanup remove the new metrics binding and violates `LatestCPU`.
 - `cpuscope-birth.cfg` accepts a measurement from before cache admission and violates `LatestCPU`.
