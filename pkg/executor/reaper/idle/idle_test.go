@@ -319,11 +319,13 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		conflict bool
+		writeErr error
 		executor fv1.ExecutorType
 	}{
-		{"container scales to zero", false, fv1.ExecutorTypeContainer},
-		{"newdeploy scales to zero", false, fv1.ExecutorTypeNewdeploy},
-		{"scale conflict retains address", true, fv1.ExecutorTypeContainer},
+		{"lost scale response", false, context.DeadlineExceeded, fv1.ExecutorTypeContainer},
+		{"container scales to zero", false, nil, fv1.ExecutorTypeContainer},
+		{"newdeploy scales to zero", false, nil, fv1.ExecutorTypeNewdeploy},
+		{"scale conflict retains address", true, nil, fv1.ExecutorTypeContainer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -348,14 +350,14 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 					if tc.conflict {
 						return true, nil, k8sErrs.NewConflict(action.GetResource().GroupResource(), deplName, assert.AnError)
 					}
-					return true, &autoscalingv1.Scale{}, nil
+					return true, &autoscalingv1.Scale{}, tc.writeErr
 				})
 				strategy := NewScaleDownStrategy(logr.Discard(), tc.executor, fissionfake.NewClientset(makeFn(0)), fc, kc, 2*time.Minute, 5*time.Second, false)
 				synctest.Sleep(time.Hour)
 				listed, err := strategy.ListIdle()
 				require.NoError(t, err)
 				require.Len(t, listed, 1)
-				require.NoError(t, strategy.Reap(t.Context(), listed[0]))
+				require.ErrorIs(t, strategy.Reap(t.Context(), listed[0]), tc.writeErr)
 				synctest.Wait()
 				require.Len(t, result, 1)
 				if tc.conflict {
@@ -363,6 +365,60 @@ func TestScaleDownStrategy_Reap(t *testing.T) {
 				} else {
 					require.Error(t, <-result, "a stale informer can still report a ready replica")
 				}
+			})
+		})
+	}
+
+	for _, name := range []string{"already at zero", "different UID", "terminating", "new cache entry during GET", "missing deployment"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			depl := deployWithReplicas(1)
+			switch name {
+			case "already at zero", "new cache entry during GET":
+				depl = deployWithReplicas(0)
+			case "different UID":
+				depl.UID = "replacement"
+			case "terminating":
+				now := metav1.Now()
+				depl.DeletionTimestamp = &now
+			}
+			kc := k8sfake.NewSimpleClientset(depl)
+			fc := fscache.MakeFunctionServiceCache(logr.Discard())
+			svc := makeFsvc()
+			svc.Address = "service:8888"
+			if name == "new cache entry during GET" {
+				kc.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+					fc.DeleteEntry(svc)
+					_, err := fc.Add(*svc)
+					return true, depl, err
+				})
+			}
+			if name == "missing deployment" {
+				kc = k8sfake.NewSimpleClientset()
+			}
+			s := NewScaleDownStrategy(logr.Discard(), svc.Executor, fissionfake.NewClientset(makeFn(0)), fc, kc, 2*time.Minute, 5*time.Second, false)
+			synctest.Test(t, func(t *testing.T) {
+				_, err := fc.Add(*svc)
+				require.NoError(t, err)
+				synctest.Sleep(time.Hour)
+				listed, err := s.ListIdle()
+				require.NoError(t, err)
+				require.Len(t, listed, 1)
+				err = s.Reap(t.Context(), listed[0])
+				if name == "missing deployment" {
+					require.True(t, k8sErrs.IsNotFound(err))
+				} else {
+					require.NoError(t, err)
+				}
+				require.Len(t, fc.ListByFunctionUID(svc.Function.UID), 1, "retain the teardown index")
+				_, err = fc.GetByFunction(svc.Function)
+				if name == "new cache entry during GET" {
+					require.NoError(t, err)
+				} else {
+					require.True(t, fscache.IsNotFoundError(err))
+				}
+				require.Len(t, kc.Actions(), 1)
+				assert.Equal(t, "get", kc.Actions()[0].GetVerb())
 			})
 		})
 	}

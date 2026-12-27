@@ -1,3 +1,4 @@
 scalelookup-early:Wait
 scalelookup-stale:NoOldHit
 scalelookup-late:ReplacementSurvives
+scalelookup-lost:NoOldHit

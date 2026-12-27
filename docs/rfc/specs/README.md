@@ -1784,7 +1784,9 @@ A local executor lookup waits until the write finishes.
 A successful write forces a cache miss for the old entries even if the informer still reports a ready replica.
 A conflict preserves the entries for normal validation.
 The write must leave a later insertion available.
-The model excludes requests already routed, other executor replicas, and ambiguous API failures.
+A lost reply can hide either a committed write or a failed attempt.
+Both cases force a miss because the executor cannot distinguish them.
+The model excludes requests already routed and other executor replicas.
 Run `go test -race -run TestScaleZeroSharedAddress ./pkg/executor/fscache` to check shared addresses and cancellation.
 
 Run `go test -race -run TestScaleDownStrategy_Reap ./pkg/executor/reaper/idle` for the fake-client checks.
@@ -2020,6 +2022,7 @@ are **expected to fail** — each documents why a guard exists:
 - `scalestart-safeexit.cfg` allows cleanup by name after the deployment disappears and violates `NoCleanup`.
 - `scalelookup-early.cfg` permits a lookup before the write finishes and violates `Wait`.
 - `scalelookup-stale.cfg` ignores a successful scale write and violates `NoOldHit`.
+- `scalelookup-lost.cfg` reuses the address after a lost reply and violates `NoOldHit` if the write committed.
 - `scalelookup-late.cfg` includes a replacement in the completed write and violates `ReplacementSurvives`.
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
