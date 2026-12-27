@@ -85,44 +85,44 @@ func UploadArchiveFile(ctx context.Context, client cmd.Client, fileName, namespa
 	return &archive, nil
 }
 
-// GetArchiveURL checks that an archive exists and returns the URL for the configured backend.
-func GetArchiveURL(ctx context.Context, client cmd.Client, archiveID string, serverURL *url.URL) (archiveURL string, err error) {
-	hmacSecret, err := storageSvcClient.HMACSecretFromCluster(ctx, client.KubernetesClient, util.GetFissionNamespace())
+// GetArchiveURL verifies an upload before publishing its in-cluster address.
+// Fetchers must use StorageSvc even for S3. A bucket name alone does not
+// identify the endpoint or give readers access to private objects.
+func GetArchiveURL(ctx context.Context, client cmd.Client, archiveID string, serverURL *url.URL) (string, error) {
+	if err := CheckArchive(ctx, client, archiveID, serverURL); err != nil {
+		return "", err
+	}
+	if client.KubernetesClient == nil {
+		return "", errors.New("cannot discover StorageSvc without a Kubernetes client")
+	}
+	service, err := util.GetSvcName(ctx, client.KubernetesClient, "fission-storage")
 	if err != nil {
 		return "", err
+	}
+	return storageSvcClient.MakeClient("http://"+service, nil).GetUrl(archiveID), nil
+}
+
+// CheckArchive confirms that the configured service can find the object.
+func CheckArchive(ctx context.Context, client cmd.Client, archiveID string, serverURL *url.URL) error {
+	hmacSecret, err := storageSvcClient.HMACSecretFromCluster(ctx, client.KubernetesClient, util.GetFissionNamespace())
+	if err != nil {
+		return err
 	}
 	infoClient := storageSvcClient.MakeClient(serverURL.String(), hmacSecret)
 	resp, err := infoClient.Info(ctx, archiveID)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("error getting URL. Exited with Status:  %s", resp.Status)
+		return fmt.Errorf("error getting archive URL: %s", resp.Status)
 	}
-
-	storageType := resp.Header.Get("X-FISSION-STORAGETYPE")
-
-	switch storageType {
-	case "local":
-		storageSvc, err := util.GetSvcName(ctx, client.KubernetesClient, "fission-storage")
-		if err != nil {
-			return "", err
-		}
-		storagesvcURL := "http://" + storageSvc
-		// GetUrl is a string formatter; HMAC secret not needed here.
-		ssClient := storageSvcClient.MakeClient(storagesvcURL, nil)
-		return ssClient.GetUrl(archiveID), nil
-	case "s3":
-		storageBucket := resp.Header.Get("X-FISSION-BUCKET")
-		if storageBucket == "" {
-			return "", errors.New("storage response missing S3 bucket")
-		}
-		s3url := storageSvcClient.S3ArchiveURL(storageBucket, archiveID)
-		return s3url, nil
+	switch backend := resp.Header.Get("X-FISSION-STORAGETYPE"); backend {
+	case "local", "s3":
+		return nil
+	default:
+		return fmt.Errorf("unknown storage type %q", backend)
 	}
-	return "", fmt.Errorf("unknown storage type %q", storageType)
 }
 
 func GetContents(filePath string) ([]byte, error) {

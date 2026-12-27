@@ -528,15 +528,15 @@ func ConfigMapExists(ctx context.Context, m *metav1.ObjectMeta, kClient kubernet
 func GetSvcName(ctx context.Context, kClient kubernetes.Interface, application string) (string, error) {
 	appLabelSelector := "application=" + application
 
-	services, err := kClient.CoreV1().Services("").List(ctx, metav1.ListOptions{
+	services, err := kClient.CoreV1().Services(GetFissionNamespace()).List(ctx, metav1.ListOptions{
 		LabelSelector: appLabelSelector,
 	})
 	if err != nil {
 		return "", err
 	}
 
-	if len(services.Items) > 1 || len(services.Items) == 0 {
-		return "", fmt.Errorf("more than one service found for application=%s", application)
+	if len(services.Items) != 1 {
+		return "", fmt.Errorf("expected one service for application=%s, found %d", application, len(services.Items))
 	}
 	service := services.Items[0]
 	return service.Name + "." + service.Namespace, nil
