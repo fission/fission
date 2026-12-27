@@ -168,6 +168,7 @@ The text after the colon names the expected violation.
 | [`poolrelease.tla`](poolrelease.tla) · [checks](poolrelease.checks) | Pool admission IDs, UnTap replay and address reuse | Executor and router |
 | [`routerprefix.tla`](routerprefix.tla) · [checks](routerprefix.checks) | Matched trigger prefixes and subtree separators | Router |
 | [`routerescape.tla`](routerescape.tla) · [checks](routerescape.checks) | Escaped path boundaries across retries | Router |
+| [`servicerefusal.tla`](servicerefusal.tla) · [checks](servicerefusal.checks) | Cached Service refusal during scale-to-zero | Router |
 | [`routerretry.tla`](routerretry.tla) · [checks](routerretry.checks) | Router retry, stream drain and UnTap ownership | Router |
 | [`addressdelivery.tla`](addressdelivery.tla) · [checks](addressdelivery.checks) | Local pool slot release and router handoff | Pool manager |
 | [`leaderreserve.tla`](leaderreserve.tla) · [checks](leaderreserve.checks) | Reservation ownership and rejection during leadership changes | Pool manager |
@@ -1516,6 +1517,17 @@ See `TestRewriteEscapedSuffix`, `FuzzBackendSuffix` and `TestRetryPreservesFunct
 - The retry variant starts at the prior suffix and violates `PreserveEscapes`.
 
 ## Router retry accounting
+
+`servicerefusal` follows a cached Service dial through the next resolution.
+A refusal on a scale-to-zero Service must force a fresh lookup unless another request has already refreshed the address.
+The same DNS name can identify both cache publications.
+The model isolates the extra eviction on refusal.
+It excludes the separate endpoint quarantine and timeout retry policies.
+Run `go test -race -run "TestRoundTripRefusedIdleService|TestServiceRefusal" ./pkg/router` to check the cache behavior.
+
+- `servicerefusal-keep.cfg` retains a refused address and violates `NoStaleRetry`.
+- `servicerefusal-race.cfg` drops a fresh publication and violates `KeepRefresh`.
+- `servicerefusal-scope.cfg` extends the eviction to other failures and violates `Scope`.
 
 `routerretry` models two address lookups for a classic or streaming request.
 Each lookup can take a router slot or request an executor slot for a refreshed Function.

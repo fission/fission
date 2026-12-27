@@ -203,7 +203,7 @@ func (f *fallbackResolver) resolveDeployBacked(ctx context.Context, fn *fv1.Func
 // (one bad pod among many) is otherwise invisible — the aggregate fallback
 // metric only fires when every endpoint of a function is out.
 func (f *fallbackResolver) Invalidate(fn *fv1.Function, addr *url.URL, reason InvalidateReason) {
-	if addr != nil {
+	if addr != nil && reason != InvalidateRefusedService {
 		version := backendVersion(fn)
 		if reason == InvalidateSoft {
 			if f.index.ReportDialTimeout(fn.Namespace, fn.Name, version, addr.Host) {

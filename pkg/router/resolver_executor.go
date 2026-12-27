@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/cache"
 	ferror "github.com/fission/fission/pkg/error"
 	eclient "github.com/fission/fission/pkg/executor/client"
 	"github.com/fission/fission/pkg/throttler"
@@ -73,7 +74,12 @@ func (r *executorResolver) Resolve(ctx context.Context, fn *fv1.Function, _ stri
 }
 
 // Invalidate removes the function's service url entry from the cache.
-func (r *executorResolver) Invalidate(fn *fv1.Function, _ *url.URL, _ InvalidateReason) {
+func (r *executorResolver) Invalidate(fn *fv1.Function, addr *url.URL, reason InvalidateReason) {
+	if reason == InvalidateRefusedService {
+		// A new RPC parses a new URL even if the Service DNS name is unchanged.
+		cache.CompareAndDelete(r.fmap.cache, *keyFromMetadata(&fn.ObjectMeta), addr)
+		return
+	}
 	r.fmap.remove(&fn.ObjectMeta)
 }
 

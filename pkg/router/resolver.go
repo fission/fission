@@ -59,6 +59,9 @@ const (
 	// one of these turns saturation into an executor-fallback specialization
 	// storm, so soft failures only quarantine after repeated strikes.
 	InvalidateSoft
+	// InvalidateRefusedService evicts only the cached Service publication
+	// that refused a dial. A Service failure cannot identify a specific pod.
+	InvalidateRefusedService
 )
 
 // AddressResolver resolves a function to a dialable service URL. It is the
@@ -76,7 +79,8 @@ type AddressResolver interface {
 	// Invalidate drops any cached state for fn's address. The transport calls
 	// it on dial failure of an index-admitted endpoint (hard -> immediate
 	// quarantine, soft -> strike-counted) and after the retry ladder for
-	// cached executor-resolved addresses (hard). addr may be nil when no
+	// cached executor-resolved addresses (hard). A refused scale-to-zero
+	// Service is evicted before retrying. addr may be nil when no
 	// address had been resolved.
 	Invalidate(fn *fv1.Function, addr *url.URL, reason InvalidateReason)
 }

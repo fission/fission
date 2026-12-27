@@ -322,6 +322,11 @@ type ContainerFunctionOptions struct {
 	// ConfigMaps attaches configmaps by name (CLI `--configmap`, repeatable).
 	// Their keys are injected as env vars into the container.
 	ConfigMaps []string
+	// MinScale and GracePeriod use pointers because zero overrides the CLI defaults.
+	MinScale    *int
+	GracePeriod *int
+	MaxScale    int
+	IdleTimeout int
 }
 
 // CreateContainerFunction creates a container-executor function via
@@ -336,6 +341,18 @@ func (ns *TestNamespace) CreateContainerFunction(t *testing.T, ctx context.Conte
 	args := []string{"fn", "run-container", "--name", opts.Name, "--image", opts.Image}
 	if opts.Port > 0 {
 		args = append(args, "--port", strconv.Itoa(opts.Port))
+	}
+	if opts.MinScale != nil {
+		args = append(args, "--minscale", strconv.Itoa(*opts.MinScale))
+	}
+	if opts.MaxScale > 0 {
+		args = append(args, "--maxscale", strconv.Itoa(opts.MaxScale))
+	}
+	if opts.IdleTimeout > 0 {
+		args = append(args, "--idletimeout", strconv.Itoa(opts.IdleTimeout))
+	}
+	if opts.GracePeriod != nil {
+		args = append(args, "--graceperiod", strconv.Itoa(*opts.GracePeriod))
 	}
 	for _, cm := range opts.ConfigMaps {
 		args = append(args, "--configmap", cm)

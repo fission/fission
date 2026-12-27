@@ -582,3 +582,73 @@ func TestSoftStrikeOncePerRequest(t *testing.T) {
 	assert.Equal(t, int64(1), resolver.soft.Load(), "one soft strike per endpoint per request")
 	assert.Zero(t, resolver.hard.Load(), "ladder exhaustion must not hard-invalidate index-admitted endpoints")
 }
+
+// A cached Service can outlive its last pod. Use the real address cache so
+// re-resolving without evicting the refused entry cannot pass this test.
+func TestRoundTripRefusedIdleService(t *testing.T) {
+	t.Parallel()
+	for _, backend := range []fv1.ExecutorType{fv1.ExecutorTypeContainer, fv1.ExecutorTypeNewdeploy} {
+		t.Run(string(backend), func(t *testing.T) {
+			t.Parallel()
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(upstream.Close)
+			exec := &stubExecutor{addr: strings.TrimPrefix(upstream.URL, "http://")}
+			resolver := newIdentityResolver()
+			resolver.executor = exec
+			rrt := newTestRRT(resolver, &nopTapper{}, 2, 5)
+			rrt.fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = backend
+			resolver.fmap.assign(&rrt.fn.ObjectMeta, mustParseURL(t, "http://127.0.0.1:1"))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://router.example/fission-function/fn", nil)
+			resp, err := rrt.RoundTrip(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, 1, exec.calls)
+		})
+	}
+}
+
+func TestServiceRefusalKeepsRefresh(t *testing.T) {
+	t.Parallel()
+	r := newIdentityResolver()
+	fn := newdeployFn("refresh")
+	old := mustParseURL(t, "http://fn.default")
+	fresh := mustParseURL(t, old.String())
+	r.fmap.assign(&fn.ObjectMeta, old)
+	r.fmap.assign(&fn.ObjectMeta, fresh)
+	r.Invalidate(fn, old, InvalidateRefusedService)
+	got, err := r.fromCache(fn)
+	require.NoError(t, err)
+	require.Same(t, fresh, got)
+}
+
+func TestServiceRefusalLastAttempt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		minScale int
+		cached   bool
+		want     int64
+	}{
+		{"idle", 0, true, 1},
+		{"fixed", 1, true, 0},
+		{"fresh", 0, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resolver := &scriptedResolver{answers: []*url.URL{mustParseURL(t, "http://127.0.0.1:1")}, fromCache: tc.cached}
+			rrt := newTestRRT(resolver, &nopTapper{}, 1, 5)
+			rrt.fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypeContainer
+			rrt.fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale = tc.minScale
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://router.example/fission-function/fn", nil)
+			resp, err := rrt.RoundTrip(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			require.Error(t, err)
+			assert.Equal(t, tc.want, resolver.invalidated.Load())
+		})
+	}
+}
