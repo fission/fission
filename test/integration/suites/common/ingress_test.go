@@ -50,7 +50,7 @@ func TestIngress(t *testing.T) {
 	// Use raw CLI since RouteOptions doesn't expose the ingress flags
 	// (and they're trigger-update specific).
 	ns.CLI(t, ctx, "route", "create",
-		"--name", routeName, "--url", relativeURL, "--method", "GET",
+		"--name", routeName, "--url", relativeURL, "--method", "POST",
 		"--function", fnName, "--createingress")
 	t.Cleanup(func() {
 		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -107,13 +107,9 @@ func TestIngress(t *testing.T) {
 	requireIngress(t, relativeURL, "", "")
 
 	// Phase 2 — update with host, custom path, annotation, TLS.
-	// `route update` validates ingress flags against the *current* CLI
-	// invocation rather than the existing trigger, so we have to pass
-	// --url too even though it's unchanged (otherwise parseIngressRule
-	// rejects with "fallback url cannot be empty").
+	// Keep the original trigger path and method through both edits.
 	hostName := "test-" + ns.ID + ".com"
 	ns.CLI(t, ctx, "route", "update", "--name", routeName,
-		"--function", fnName, "--url", relativeURL,
 		"--ingressannotation", "foo=bar",
 		"--ingressrule", hostName+"=/foo/bar",
 		"--ingresstls", "dummy")
@@ -121,9 +117,13 @@ func TestIngress(t *testing.T) {
 
 	// Phase 3 — clear all the optional fields with `-`.
 	ns.CLI(t, ctx, "route", "update", "--name", routeName,
-		"--function", fnName, "--url", relativeURL,
 		"--ingressannotation", "-",
 		"--ingressrule", "-",
 		"--ingresstls", "-")
 	requireIngress(t, relativeURL, "", "")
+	trigger, err := f.FissionClient().CoreV1().HTTPTriggers(ns.Name).Get(ctx, routeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, relativeURL, trigger.Spec.RelativeURL)
+	assert.Equal(t, []string{"POST"}, trigger.Spec.Methods)
+	assert.Equal(t, fnName, trigger.Spec.FunctionReference.Name)
 }

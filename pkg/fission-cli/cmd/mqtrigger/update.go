@@ -5,9 +5,8 @@
 package mqtrigger
 
 import (
-	"fmt"
-
 	"errors"
+	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -48,6 +47,11 @@ func (opts *UpdateSubCommand) complete(input cli.Input) (err error) {
 		return fmt.Errorf("error getting message queue trigger: %w", err)
 	}
 
+	return opts.apply(input, mqt)
+}
+
+func (opts *UpdateSubCommand) apply(input cli.Input, mqt *fv1.MessageQueueTrigger) error {
+	namespace := mqt.Namespace
 	topic := input.String(flagkey.MqtTopic)
 	respTopic := input.String(flagkey.MqtRespTopic)
 	errorTopic := input.String(flagkey.MqtErrorTopic)
@@ -63,8 +67,10 @@ func (opts *UpdateSubCommand) complete(input cli.Input) (err error) {
 	mqtKind := input.String(flagkey.MqtKind)
 	// TODO : Find out if we can make a call to checkIfFunctionExists, in the same ns more importantly.
 
-	err = checkMQTopicAvailability(mqt.Spec.MessageQueueType, topic, respTopic)
-	if err != nil {
+	if !input.IsSet(flagkey.MqtKind) {
+		mqtKind = mqt.Spec.MqtKind
+	}
+	if err := checkMQTopicAvailability(mqt.Spec.MessageQueueType, mqtKind, topic, respTopic, errorTopic); err != nil {
 		return err
 	}
 
@@ -151,9 +157,9 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 		}
 		return nil
 	}
-	_, err := util.UpdateOnConflict(input.Context(),
+	_, err := util.UpdatePrepared(input.Context(),
 		opts.Client().FissionClientSet.CoreV1().MessageQueueTriggers(opts.trigger.Namespace),
-		opts.trigger.Name, func(cur *fv1.MessageQueueTrigger) { cur.Spec = opts.trigger.Spec })
+		opts.trigger, func(cur *fv1.MessageQueueTrigger) error { return opts.apply(input, cur) })
 	if err != nil {
 		return fmt.Errorf("error updating message queue trigger: %w", err)
 	}

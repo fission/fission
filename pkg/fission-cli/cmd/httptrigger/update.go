@@ -5,10 +5,9 @@
 package httptrigger
 
 import (
+	"errors"
 	"fmt"
 	"strings"
-
-	"errors"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -51,6 +50,11 @@ func (opts *UpdateSubCommand) complete(input cli.Input) (err error) {
 		return fmt.Errorf("error getting HTTP trigger: %w", err)
 	}
 
+	return opts.apply(input, ht)
+}
+
+func (opts *UpdateSubCommand) apply(input cli.Input, ht *fv1.HTTPTrigger) error {
+	triggerNamespace := ht.Namespace
 	triggerUrl := input.String(flagkey.HtUrl)
 	prefix := input.String(flagkey.HtPrefix)
 
@@ -68,8 +72,11 @@ func (opts *UpdateSubCommand) complete(input cli.Input) (err error) {
 		prefix = "/" + prefix
 	}
 
-	ht.Spec.RelativeURL = triggerUrl
-	ht.Spec.Prefix = &prefix
+	// An explicit path switches route shape. A partial edit keeps both fields.
+	if input.IsSet(flagkey.HtUrl) || input.IsSet(flagkey.HtPrefix) {
+		ht.Spec.RelativeURL = triggerUrl
+		ht.Spec.Prefix = &prefix
+	}
 
 	if input.IsSet(flagkey.HtKeepPrefix) {
 		ht.Spec.KeepPrefix = input.Bool(flagkey.HtKeepPrefix)
@@ -80,7 +87,7 @@ func (opts *UpdateSubCommand) complete(input cli.Input) (err error) {
 	}
 
 	methods := input.StringSlice(flagkey.HtMethod)
-	if len(methods) > 0 {
+	if input.IsSet(flagkey.HtMethod) && len(methods) > 0 {
 		for _, method := range methods {
 			_, err := GetMethod(method)
 			if err != nil {
@@ -228,14 +235,17 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 		}
 		return nil
 	}
-	err := util.CheckHTTPTriggerDuplicates(input.Context(), opts.Client(), opts.trigger)
-	if err != nil {
-		return fmt.Errorf("error while creating HTTP Trigger: %w", err)
+	if err := util.CheckHTTPTriggerDuplicates(input.Context(), opts.Client(), opts.trigger); err != nil {
+		return fmt.Errorf("error checking HTTP trigger: %w", err)
 	}
-
-	_, err = util.UpdateOnConflict(input.Context(),
+	_, err := util.UpdatePrepared(input.Context(),
 		opts.Client().FissionClientSet.CoreV1().HTTPTriggers(opts.trigger.Namespace),
-		opts.trigger.Name, func(cur *fv1.HTTPTrigger) { cur.Spec = opts.trigger.Spec })
+		opts.trigger, func(cur *fv1.HTTPTrigger) error {
+			if err := opts.apply(input, cur); err != nil {
+				return err
+			}
+			return util.CheckHTTPTriggerDuplicates(input.Context(), opts.Client(), cur)
+		})
 	if err != nil {
 		return fmt.Errorf("error updating the HTTP trigger: %w", err)
 	}
