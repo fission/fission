@@ -5,15 +5,23 @@
 package environment
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	ktesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/driver/dummy"
+	"github.com/fission/fission/pkg/fission-cli/cmd"
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
+	fissionfake "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 )
 
 func baseEnv() *fv1.Environment {
@@ -165,4 +173,93 @@ func TestUpdateExistingEnvironmentWithCmd(t *testing.T) {
 		require.NotNil(t, got.Spec.RuntimeClassName)
 		assert.Equal(t, "gvisor", *got.Spec.RuntimeClassName)
 	})
+}
+
+func TestEnvironmentUpdateResources(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		flag      dummy.Flag
+		wantCPU   string
+		wantError bool
+	}{
+		{"image only", dummy.String(flagkey.EnvImage, "new-image"), "100m", false},
+		{"raise request", dummy.Int(flagkey.RuntimeMincpu, 200), "200m", false},
+		{"above existing limit", dummy.Int(flagkey.RuntimeMincpu, 600), "", true},
+		{"below existing request", dummy.Int(flagkey.RuntimeMaxcpu, 50), "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := baseEnv()
+			env.Spec.Resources.Requests = v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m"), v1.ResourceMemory: resource.MustParse("128Mi")}
+			env.Spec.Resources.Limits = v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceEphemeralStorage: resource.MustParse("1Gi")}
+			want := env.Spec.Resources.DeepCopy()
+			got, err := updateExistingEnvironmentWithCmd(env, dummy.TestFlagSetWith(tc.flag))
+			if tc.wantError {
+				require.Error(t, err)
+				assert.Equal(t, *want, env.Spec.Resources)
+				return
+			}
+			require.NoError(t, err)
+			want.Requests[v1.ResourceCPU] = resource.MustParse(tc.wantCPU)
+			assert.Equal(t, *want, got.Spec.Resources)
+		})
+	}
+}
+
+func TestEnvironmentConflict(t *testing.T) {
+	// The CLI clientset is process-wide.
+	for _, tc := range []struct {
+		name       string
+		replace    bool
+		lowerLimit bool
+		wantErr    string
+	}{
+		{name: "concurrent pool size"},
+		{name: "same name replacement", replace: true, wantErr: "was replaced"},
+		{name: "lowered limit", lowerLimit: true, wantErr: "minCPU"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := baseEnv()
+			env.UID = "original"
+			client := fissionfake.NewClientset(env)
+			cmd.ResetClientsetForTest()
+			t.Cleanup(cmd.ResetClientsetForTest)
+			cmd.SetClientset(cmd.Client{FissionClientSet: client, Namespace: env.Namespace})
+			attempts := 0
+			client.PrependReactor("update", "environments", func(action ktesting.Action) (bool, runtime.Object, error) {
+				attempts++
+				if attempts > 1 {
+					return false, nil, nil
+				}
+				next := env.DeepCopy()
+				next.Spec.Poolsize = 7
+				next.ResourceVersion = "2"
+				if tc.replace {
+					next.UID = "replacement"
+				}
+				if tc.lowerLimit {
+					next.Spec.Resources.Limits = v1.ResourceList{v1.ResourceCPU: resource.MustParse("50m")}
+				}
+				gvr := action.GetResource()
+				require.NoError(t, client.Tracker().Update(gvr, next, env.Namespace))
+				return true, nil, apierrors.NewConflict(gvr.GroupResource(), env.Name, errors.New("changed"))
+			})
+			in := dummy.TestFlagSetWith(dummy.String(flagkey.EnvName, env.Name), dummy.String(flagkey.Namespace, env.Namespace), dummy.String(flagkey.EnvImage, "new-image"))
+			in.SetInt(flagkey.RuntimeMincpu, 100)
+			err := Update(in)
+			got, getErr := client.CoreV1().Environments(env.Namespace).Get(t.Context(), env.Name, metav1.GetOptions{})
+			require.NoError(t, getErr)
+			assert.Equal(t, 7, got.Spec.Poolsize)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, 1, attempts)
+				assert.Equal(t, "old-image", got.Spec.Runtime.Image)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, 2, attempts)
+				assert.Equal(t, "new-image", got.Spec.Runtime.Image)
+			}
+		})
+	}
 }
