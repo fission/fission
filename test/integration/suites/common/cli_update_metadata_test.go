@@ -18,17 +18,12 @@ import (
 	"github.com/fission/fission/test/integration/framework"
 )
 
-// TestEnvUpdatePreservesLabels guards the metadata contract of `fission env
-// update`, which does a re-fetch-and-reapply through util.UpdateOnConflict: a
-// `--labels` update must persist, and an update that does NOT pass --labels must
-// leave existing labels untouched (the mutate only overwrites metadata the
-// command was given, not a stale whole-object snapshot). `fn update` and
-// `fn update-container` share the same code path. The conflict-retry mechanics
-// themselves are covered by util.TestUpdateOnConflict* unit tests.
+// TestEnvUpdatePreservesLabels verifies that partial updates preserve
+// unrelated labels and resource bounds on the stored Environment.
 func TestEnvUpdatePreservesLabels(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -37,7 +32,7 @@ func TestEnvUpdatePreservesLabels(t *testing.T) {
 	envName := "env-labels-" + ns.ID
 	// The image is only stored on the CR (no pull happens until a function uses
 	// the env), so a placeholder keeps this test image-independent and fast.
-	ns.CreateEnv(t, ctx, framework.EnvOptions{Name: envName, Image: "fission/python-env"})
+	ns.CreateEnv(t, ctx, framework.EnvOptions{Name: envName, Image: "fission/python-env", MinCPU: 50, MaxCPU: 250, MinMemory: 64, MaxMemory: 128})
 	envs := f.FissionClient().CoreV1().Environments(ns.Name)
 
 	// A --labels update must persist on the CR.
@@ -49,9 +44,13 @@ func TestEnvUpdatePreservesLabels(t *testing.T) {
 
 	// A later update that does not mention labels must leave them intact —
 	// proving the mutate doesn't clobber metadata it wasn't asked to change.
-	ns.CLI(t, ctx, "env", "update", "--name", envName, "--graceperiod", "30")
+	ns.CLI(t, ctx, "env", "update", "--name", envName, "--graceperiod", "30", "--mincpu", "100")
 	env, err = envs.Get(ctx, envName, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, "retry", env.Labels["rfc"], "a non-label update must preserve existing labels")
 	assert.Equal(t, "fission", env.Labels["team"], "a non-label update must preserve existing labels")
+	assert.Equal(t, int64(100), env.Spec.Resources.Requests.Cpu().MilliValue())
+	assert.Equal(t, int64(250), env.Spec.Resources.Limits.Cpu().MilliValue())
+	assert.Equal(t, int64(64<<20), env.Spec.Resources.Requests.Memory().Value())
+	assert.Equal(t, int64(128<<20), env.Spec.Resources.Limits.Memory().Value())
 }

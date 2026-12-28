@@ -257,8 +257,7 @@ func GetResourceReqs(input cli.Input, resReqs *v1.ResourceRequirements) (*v1.Res
 	r := &v1.ResourceRequirements{}
 
 	if resReqs != nil {
-		r.Requests = resReqs.Requests
-		r.Limits = resReqs.Limits
+		r = resReqs.DeepCopy()
 	}
 
 	if len(r.Requests) == 0 {
@@ -307,32 +306,33 @@ func GetResourceReqs(input cli.Input, resReqs *v1.ResourceRequirements) (*v1.Res
 		r.Limits[v1.ResourceMemory] = memLimit
 	}
 
-	limitCPU := r.Limits[v1.ResourceCPU]
-	requestCPU := r.Requests[v1.ResourceCPU]
+	// Only default and compare a resource the caller edits. A request
+	// without a limit is valid and must survive an unrelated update.
+	if input.IsSet(flagkey.RuntimeMincpu) || input.IsSet(flagkey.RuntimeMaxcpu) {
+		limitCPU := r.Limits[v1.ResourceCPU]
+		requestCPU := r.Requests[v1.ResourceCPU]
 
-	if limitCPU.IsZero() && !requestCPU.IsZero() {
-		r.Limits[v1.ResourceCPU] = requestCPU
-	} else if limitCPU.Cmp(requestCPU) < 0 {
-		errs = errors.Join(errs, fmt.Errorf("minCPU (%v) cannot be greater than MaxCPU (%v)", requestCPU.String(), limitCPU.String()))
+		if limitCPU.IsZero() && !requestCPU.IsZero() {
+			r.Limits[v1.ResourceCPU] = requestCPU
+		} else if limitCPU.Cmp(requestCPU) < 0 {
+			errs = errors.Join(errs, fmt.Errorf("minCPU (%v) cannot be greater than MaxCPU (%v)", requestCPU.String(), limitCPU.String()))
+		}
 	}
+	if input.IsSet(flagkey.RuntimeMinmemory) || input.IsSet(flagkey.RuntimeMaxmemory) {
+		limitMem := r.Limits[v1.ResourceMemory]
+		requestMem := r.Requests[v1.ResourceMemory]
 
-	limitMem := r.Limits[v1.ResourceMemory]
-	requestMem := r.Requests[v1.ResourceMemory]
-
-	if limitMem.IsZero() && !requestMem.IsZero() {
-		r.Limits[v1.ResourceMemory] = requestMem
-	} else if limitMem.Cmp(requestMem) < 0 {
-		errs = errors.Join(errs, fmt.Errorf("minMemory (%v) cannot be greater than MaxMemory (%v)", requestMem.String(), limitMem.String()))
+		if limitMem.IsZero() && !requestMem.IsZero() {
+			r.Limits[v1.ResourceMemory] = requestMem
+		} else if limitMem.Cmp(requestMem) < 0 {
+			errs = errors.Join(errs, fmt.Errorf("minMemory (%v) cannot be greater than MaxMemory (%v)", requestMem.String(), limitMem.String()))
+		}
 	}
-
 	if errs != nil {
 		return nil, errs
 	}
 
-	return &v1.ResourceRequirements{
-		Requests: r.Requests,
-		Limits:   r.Limits,
-	}, nil
+	return r, nil
 }
 
 func GetSpecDir(input cli.Input) string {
