@@ -34,6 +34,24 @@ cd test/benchmark
 go build -o fission-benchmark ./cmd/fission-benchmark
 ```
 
+## Time limits and interrupted runs
+
+Use `--scenario-timeout` to limit one scenario, including all repetitions.
+The default is zero, which leaves the limit disabled.
+The scheduled workflow uses 12 minutes per scenario.
+The longest configured sweep has five 70-second levels.
+Timeouts cancel work through the Go context.
+A driver must observe cancellation, and detached cleanup has its own deadline.
+
+The runner logs each scenario as it starts and finishes.
+A timeout marks that scenario as failed and excludes its samples from trends.
+The next scenario gets a fresh deadline.
+Cancelling the parent stops the run.
+
+With `--artifact-dir`, the runner saves completed results in `results.partial.json` before starting the next scenario.
+After an interruption, check this file and the last start message in the job log.
+The workflow uses only the final `results.json` for the report and trends.
+
 ## Scenarios
 
 ```

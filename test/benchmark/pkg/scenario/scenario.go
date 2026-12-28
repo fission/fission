@@ -302,30 +302,40 @@ func Names(all []Scenario) []string {
 // folds the results via report.Aggregate. A scenario error or skip is recorded
 // in the result and the run continues (failure budget).
 func Run(ctx context.Context, env *harness.Env, scenarios []Scenario, repetitions int) report.Run {
-	if repetitions < 1 {
-		repetitions = 1
-	}
 	run := report.Run{RunID: env.RunID, StartedAt: time.Now()}
 	for _, s := range scenarios {
-		reps := make([]report.ScenarioResult, 0, repetitions)
-		for rep := range repetitions {
-			label := s.Name()
-			if repetitions > 1 {
-				// The rep index keeps resource names distinct across reps: the
-				// previous rep's cleanup is detached and may still be deleting
-				// same-named resources when the next rep provisions.
-				label = fmt.Sprintf("%s-r%d", s.Name(), rep)
-			}
-			res := runOne(ctx, env, s, label)
-			reps = append(reps, res)
-			if res.Skipped || res.Error != "" {
-				break // a skip is deterministic; an error already fails the gate
-			}
-		}
-		run.Scenarios = append(run.Scenarios, report.Aggregate(reps))
+		run.Scenarios = append(run.Scenarios, RunScenario(ctx, env, s, repetitions))
 	}
 	run.FinishedAt = time.Now()
 	return run
+}
+
+// RunScenario aggregates one scenario, including its repeated measurements.
+// Cancellation invalidates the measurement even if the driver returned samples.
+func RunScenario(ctx context.Context, env *harness.Env, s Scenario, repetitions int) report.ScenarioResult {
+	repetitions = max(1, repetitions)
+	reps := make([]report.ScenarioResult, 0, repetitions)
+	for rep := range repetitions {
+		label := s.Name()
+		if repetitions > 1 {
+			// The rep index keeps resource names distinct across reps: the
+			// previous rep's cleanup is detached and may still be deleting
+			// same-named resources when the next rep provisions.
+			label = fmt.Sprintf("%s-r%d", s.Name(), rep)
+		}
+		if err := ctx.Err(); err != nil {
+			return report.ScenarioResult{Name: s.Name(), Tags: s.Tags(), Error: err.Error()}
+		}
+		res := runOne(ctx, env, s, label)
+		if err := ctx.Err(); err != nil {
+			res = report.ScenarioResult{Name: s.Name(), Tags: s.Tags(), Error: err.Error()}
+		}
+		reps = append(reps, res)
+		if res.Skipped || res.Error != "" {
+			break // a skip is deterministic; an error already fails the gate
+		}
+	}
+	return report.Aggregate(reps)
 }
 
 func runOne(ctx context.Context, env *harness.Env, s Scenario, scopeLabel string) (res report.ScenarioResult) {

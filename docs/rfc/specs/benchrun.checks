@@ -1,0 +1,3 @@
+benchrun-truncate:KeepPrevious
+benchrun-late:ExcludeExpired
+benchrun-cancel:StopOnCancel
