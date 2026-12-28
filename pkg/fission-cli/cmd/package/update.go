@@ -75,6 +75,10 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 		return fmt.Errorf("error updating package: %w", err)
 	}
 
+	if input.Bool(flagkey.SpecSave) {
+		return nil
+	}
+
 	if pkg.ResourceVersion != newPkgMeta.ResourceVersion {
 		err = UpdateFunctionPackageResourceVersion(input.Context(), opts.Client(), newPkgMeta, fnList...)
 		if err != nil {
@@ -293,7 +297,9 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 			return &existing.ObjectMeta, nil
 		}
 
-		err = spec.SpecSave(pkg, specFile, true)
+		// SpecSave rejects duplicates. Append this new document so we
+		// can create the file or preserve other resources in it.
+		err = spec.SpecSave(pkg, specFile, false)
 		if err != nil {
 			return nil, fmt.Errorf("error saving package spec: %w", err)
 		}

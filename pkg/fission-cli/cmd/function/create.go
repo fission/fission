@@ -935,18 +935,20 @@ func updateExecutionStrategy(input cli.Input, existingExecutionStrategy *fv1.Exe
 
 		// Right now a simple single case strategy implementation
 		// This will potentially get more sophisticated once we have more strategies in place
-		strategy = &fv1.ExecutionStrategy{
-			ExecutorType:          fnExecutor,
-			MinScale:              minScale,
-			MaxScale:              maxScale,
-			SpecializationTimeout: specializationTimeout,
-		}
+		strategy = existingExecutionStrategy.DeepCopy()
+		strategy.ExecutorType = fnExecutor
+		strategy.MinScale = minScale
+		strategy.MaxScale = maxScale
+		strategy.SpecializationTimeout = specializationTimeout
 
 		if input.IsSet(flagkey.RuntimeTargetcpu) {
 			targetCPU, err := getTargetCPU(input)
 			if err != nil {
 				return nil, err
 			}
+			// The HPA controller reads both representations. Avoid adding
+			// a second CPU target when migrating a legacy function.
+			strategy.TargetCPUPercent = 0 //nolint:staticcheck
 			strategy.Metrics = []asv2.MetricSpec{hpa.ConvertTargetCPUToCustomMetric(int32(targetCPU))}
 		}
 

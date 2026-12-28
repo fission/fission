@@ -49,6 +49,7 @@ The text after the colon names the expected violation.
 | [`poollookup.tla`](poollookup.tla) · [checks](poollookup.checks) | Cancelled pool requests and late replies | Pool manager |
 | [`poollifecycle.tla`](poollifecycle.tla) · [checks](poollifecycle.checks) | Pool size zero, runtime updates and delayed requests | Pool manager |
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
+| [`functionedit.tla`](functionedit.tla) · [checks](functionedit.checks) | Function edits after a conflict with an optional Package write | CLI |
 | [`routeedit.tla`](routeedit.tla) · [checks](routeedit.checks) | Partial HTTP trigger edits and duplicate checks on retry | CLI |
 | [`envedit.tla`](envedit.tla) · [checks](envedit.checks) | Partial Environment updates and conflicting writes | CLI |
 | [`envdispatch.tla`](envdispatch.tla) · [checks](envdispatch.checks) | Environment cache misses, update retries and name reuse | Executor |
@@ -230,6 +231,15 @@ See `TestFunctionCacheMiss`, `TestFunctionCleanupRetry`, `TestFunctionDeleteAfte
 `TestFunctionFinalizerReplacement` and `TestFunctionFinalizerDrain`.
 
 ## Environment reconciliation
+
+The `functionedit` model checks a timeout edit with up to one Function conflict.
+It covers concurrent scaling, a builder stamp, a new Package binding and a replacement Function in any combination.
+The five negative checks each remove one guard.
+They show lost scaling changes, writes to a replacement or a different binding, a lost builder stamp and a repeated Package write.
+`TestFunctionEditConflict` exercises the CLI retry path.
+Package and Function writes are separate.
+Stopping the Function edit does not undo a completed Package write.
+The model excludes upload failures and controller reconciliation.
 
 The `routeedit` model checks a host-only edit to a POST route.
 One writer can move the route, create a potential collision or replace the trigger.

@@ -21,8 +21,10 @@ import (
 
 type UpdateSubCommand struct {
 	cmd.CommandActioner
-	function *fv1.Function
-	specFile string
+	function    *fv1.Function
+	specFile    string
+	originalRef fv1.PackageRef
+	originalEnv fv1.EnvironmentReference
 }
 
 func Update(input cli.Input) error {
@@ -52,15 +54,23 @@ func (opts *UpdateSubCommand) complete(input cli.Input) error {
 		return fmt.Errorf("read function '%v': %w", fnName, err)
 	}
 
-	envName := input.String(flagkey.FnEnvironmentName)
-	// if the new env specified is the same as the old one, no need to update package
-	// same is true for all update parameters, but, for now, we don't check all of them - because, its ok to
-	// re-write the object with same old values, we just end up getting a new resource version for the object.
-	if len(envName) > 0 && envName == function.Spec.Environment.Name {
-		envName = ""
+	opts.originalRef = function.Spec.Package.PackageRef
+	opts.originalEnv = function.Spec.Environment
+	if err := opts.applyFlags(input, function); err != nil {
+		return err
 	}
 
-	pkgName := input.String(flagkey.FnPackageName)
+	return opts.preparePackage(input, function)
+}
+
+// applyFlags can run again on a fresh Function. Keep archive uploads,
+// builds and updates to other functions outside this retry path.
+func (opts *UpdateSubCommand) applyFlags(input cli.Input, function *fv1.Function) error {
+	if function.DeletionTimestamp != nil {
+		return fmt.Errorf("function %s is being deleted", function.Name)
+	}
+	fnNamespace := function.Namespace
+	var err error
 	entrypoint := input.String(flagkey.FnEntrypoint)
 
 	secretNames := input.StringSlice(flagkey.FnSecret)
@@ -87,10 +97,6 @@ func (opts *UpdateSubCommand) complete(input cli.Input) error {
 
 	if err := applyFunctionEnvFlags(input, function); err != nil {
 		return err
-	}
-
-	if len(envName) > 0 {
-		function.Spec.Environment.Name = envName
 	}
 
 	if len(entrypoint) > 0 {
@@ -183,10 +189,6 @@ func (opts *UpdateSubCommand) complete(input cli.Input) error {
 	if input.IsSet(flagkey.FnOnceOnly) {
 		function.Spec.OnceOnly = input.Bool(flagkey.FnOnceOnly)
 	}
-	if len(pkgName) == 0 {
-		pkgName = function.Spec.Package.PackageRef.Name
-	}
-
 	strategy, err := getInvokeStrategy(input, &function.Spec.InvokeStrategy)
 	if err != nil {
 		return err
@@ -199,6 +201,16 @@ func (opts *UpdateSubCommand) complete(input cli.Input) error {
 	}
 
 	function.Spec.Resources = *resReqs
+
+	return util.ApplyLabelsAndAnnotations(input, &function.ObjectMeta)
+}
+
+func (opts *UpdateSubCommand) preparePackage(input cli.Input, function *fv1.Function) error {
+	fnNamespace := function.Namespace
+	pkgName := input.String(flagkey.FnPackageName)
+	if len(pkgName) == 0 {
+		pkgName = function.Spec.Package.PackageRef.Name
+	}
 
 	pkg, err := opts.Client().FissionClientSet.CoreV1().Packages(fnNamespace).Get(input.Context(), pkgName, metav1.GetOptions{})
 	if err != nil {
@@ -224,7 +236,7 @@ func (opts *UpdateSubCommand) complete(input cli.Input) error {
 	// the package resource version of function has been changed,
 	// we need to update function resource version to prevent conflict.
 	// TODO: remove this block when deprecating pkg flags of function command.
-	if pkg.ResourceVersion != newPkgMeta.ResourceVersion {
+	if !input.Bool(flagkey.SpecSave) && pkg.ResourceVersion != newPkgMeta.ResourceVersion {
 		var fns []fv1.Function
 		// don't update the package resource version of the function we are currently
 		// updating to prevent update conflict.
@@ -276,46 +288,63 @@ func (opts *UpdateSubCommand) complete(input cli.Input) error {
 	}
 
 	opts.function = function
+	return nil
+}
 
-	err = util.ApplyLabelsAndAnnotations(input, &opts.function.ObjectMeta)
-	if err != nil {
+func (opts *UpdateSubCommand) reapply(input cli.Input, cur *fv1.Function) error {
+	if cur.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType == fv1.ExecutorTypeContainer {
+		return fmt.Errorf("function %s now uses a container executor", cur.Name)
+	}
+	if err := opts.applyFlags(input, cur); err != nil {
 		return err
 	}
+	desired := opts.function.Spec
+	ref := cur.Spec.Package.PackageRef
+	if desired.Package.PackageRef == opts.originalRef && desired.Environment == opts.originalEnv {
+		return nil
+	}
 
+	// A prepared package edit belongs to the original binding. A builder
+	// can refresh its stamp during this command. Resource versions are
+	// opaque, so never replace a concurrent stamp on the same binding.
+	original := opts.originalRef.WithDefaultNamespace(cur.Namespace)
+	current := cur.ResolvedPackageRef()
+	target := opts.function.ResolvedPackageRef()
+	if current.Name != original.Name || current.Namespace != original.Namespace ||
+		(cur.Spec.Environment != opts.originalEnv && cur.Spec.Environment != desired.Environment) {
+		return fmt.Errorf("function %s changed package or environment during update", cur.Name)
+	}
+	if ref.ResourceVersion == original.ResourceVersion || target.Name != original.Name || target.Namespace != original.Namespace {
+		cur.Spec.Package.PackageRef = desired.Package.PackageRef
+	}
+	cur.Spec.Environment = desired.Environment
+	return nil
+}
+
+func saveUpdatedFunction(fn *fv1.Function, filename string) error {
+	if err := fn.Validate(); err != nil {
+		return fv1.AggregateValidationErrors("Function", err)
+	}
+	if err := spec.SpecSave(fn, filename, false); err != nil {
+		return fmt.Errorf("error saving function spec: %w", err)
+	}
 	return nil
 }
 
 func (opts *UpdateSubCommand) run(input cli.Input) error {
 	if input.Bool(flagkey.SpecSave) {
-		err := opts.function.Validate()
-		if err != nil {
-			return fv1.AggregateValidationErrors("Function", err)
-		}
-		err = spec.SpecSave(opts.function, opts.specFile, false)
-		if err != nil {
-			return fmt.Errorf("error saving function spec: %w", err)
-		}
-		return nil
+		return saveUpdatedFunction(opts.function, opts.specFile)
 	}
 	// The package update already ran in complete(); only the function write is retried here.
-	_, err := util.UpdateOnConflict(input.Context(),
+	saved, err := util.UpdatePrepared(input.Context(),
 		opts.Client().FissionClientSet.CoreV1().Functions(opts.function.Namespace),
-		opts.function.Name, func(cur *fv1.Function) {
-			cur.Spec = opts.function.Spec
-			// Only overwrite metadata the command was actually given (see env update).
-			if input.IsSet(flagkey.Labels) {
-				cur.Labels = opts.function.Labels
-			}
-			if input.IsSet(flagkey.Annotation) {
-				cur.Annotations = opts.function.Annotations
-			}
-		})
+		opts.function, func(cur *fv1.Function) error { return opts.reapply(input, cur) })
 	if err != nil {
 		return fmt.Errorf("error updating function: %w", err)
 	}
 
 	fmt.Printf("Function '%v' updated\n", opts.function.Name)
-	if hint := versioningAutoHint(opts.function); hint != "" {
+	if hint := versioningAutoHint(saved); hint != "" {
 		fmt.Print(hint)
 	}
 	return nil

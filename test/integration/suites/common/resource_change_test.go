@@ -25,7 +25,7 @@ import (
 func TestResourceChange(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -45,18 +45,22 @@ func TestResourceChange(t *testing.T) {
 	// Function overrides env defaults: 40/140 CPU, 256/512 MiB.
 	ns.CreateFunction(t, ctx, framework.FunctionOptions{
 		Name: fnName, Env: envName, Code: codePath,
-		ExecutorType: "newdeploy", MinScale: 1, MaxScale: 4,
+		ExecutorType: "newdeploy", MinScale: 1, MaxScale: 4, TargetCPU: 35,
 		MinCPU: 40, MaxCPU: 140, MinMemory: 256, MaxMemory: 512,
 	})
 	ns.CreateRoute(t, ctx, framework.RouteOptions{Function: fnName, URL: "/" + fnName, Method: "GET"})
 	assertResources(t, ctx, ns, fnName, 40, 140, 256, 512)
 	f.Router(t).GetEventually(t, ctx, "/"+fnName, framework.BodyContains("world"))
 
+	// A code and resource edit must preserve the custom HPA target.
+	metrics := ns.GetFunction(t, ctx, fnName).Spec.InvokeStrategy.ExecutionStrategy.Metrics
+	require.NotEmpty(t, metrics)
 	// Bump again: 80/200 CPU, 512/768 MiB.
 	ns.CLI(t, ctx, "fn", "update", "--name", fnName, "--code", codePath,
 		"--executortype", "newdeploy", "--minscale", "1", "--maxscale", "4",
 		"--mincpu", "80", "--maxcpu", "200", "--minmemory", "512", "--maxmemory", "768")
 	assertResources(t, ctx, ns, fnName, 80, 200, 512, 768)
+	assert.Equal(t, metrics, ns.GetFunction(t, ctx, fnName).Spec.InvokeStrategy.ExecutionStrategy.Metrics)
 	f.Router(t).GetEventually(t, ctx, "/"+fnName, framework.BodyContains("world"))
 }
 
