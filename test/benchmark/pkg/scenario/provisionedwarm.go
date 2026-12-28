@@ -68,6 +68,9 @@ func (p *provisionedWarm) Run(ctx context.Context, sc *harness.Scope) (report.Sc
 	// against.
 	var baselineSamples []time.Duration
 	for i := range p.iterations {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		if d, ok := measureColdStart(ctx, sc, envName, "baseline-i", i, harness.FunctionOptions{
 			Code: []byte(pythonHello), Entrypoint: "main", ExecutorType: fv1.ExecutorTypePoolmgr,
 		}); ok {
@@ -101,19 +104,23 @@ func (p *provisionedWarm) Run(ctx context.Context, sc *harness.Scope) (report.Sc
 	overlapCount := 0
 	failures := 0
 	for i := range p.iterations {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		// Check A's status BEFORE measuring this B sample: if A hasn't reached
 		// its target yet, this sample lands inside the contention window and
 		// counts toward overlapCount. If the burst finishes before B ever
 		// measures during it, overlapCount stays 0 and the run below fails
 		// loudly instead of silently reporting a meaningless "no regression".
 		fn, err := env.Clients.Fission.CoreV1().Functions(env.Namespace).Get(ctx, aName, metav1.GetOptions{})
-		if err == nil && fn.Status.ProvisionedReady < fn.Status.ProvisionedTarget {
-			overlapCount++
-		}
+		overlapped := err == nil && fn.Status.ProvisionedReady < fn.Status.ProvisionedTarget
 		if d, ok := measureColdStart(ctx, sc, envName, "treatment-i", i, harness.FunctionOptions{
 			Code: []byte(pythonHello), Entrypoint: "main", ExecutorType: fv1.ExecutorTypePoolmgr,
 		}); ok {
 			treatedSamples = append(treatedSamples, d)
+			if overlapped {
+				overlapCount++
+			}
 		} else {
 			failures++
 		}

@@ -191,6 +191,9 @@ jobs:
           set -euo pipefail
           case "${{ github.event_name }}" in
             schedule)
+              # The longest configured sweep has five 70s levels. Bound stalled probes
+              # before the 60m job step can discard the report.
+              echo "BM_SCENARIO_TIMEOUT=12m" >> "$GITHUB_ENV"
               echo "BM_TAGS=" >> "$GITHUB_ENV"
               echo "BM_SCENARIOS=" >> "$GITHUB_ENV"
               echo "BM_DURATION=" >> "$GITHUB_ENV"
@@ -291,6 +294,12 @@ jobs:
             kubectl -n fission rollout status "$d" --timeout=5m
           done
 
+      # The nested module is outside the root Go test suite.
+      - name: Test benchmark harness
+        if: ${{ matrix.fission_version == 'HEAD' }}
+        working-directory: test/benchmark
+        run: go test ./...
+
       - name: Run benchmark
         timeout-minutes: 60
         env:
@@ -343,6 +352,7 @@ jobs:
             --out "$GITHUB_WORKSPACE/results.json" \
             ${BM_SCENARIOS:+--scenarios "$BM_SCENARIOS"} \
             ${BM_TAGS:+--tags "$BM_TAGS"} \
+            ${BM_SCENARIO_TIMEOUT:+--scenario-timeout "$BM_SCENARIO_TIMEOUT"} \
             ${BM_DURATION:+--duration "$BM_DURATION"} \
             ${BM_CONCURRENCY:+--concurrency "$BM_CONCURRENCY"} \
             ${BM_COLD_ITERATIONS:+--cold-iterations "$BM_COLD_ITERATIONS"} \

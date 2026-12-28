@@ -9,6 +9,7 @@ The text after the colon names the expected violation.
 
 | Spec | Models | For |
 |------|--------|-----|
+| [`benchrun.tla`](benchrun.tla) · [checks](benchrun.checks) | Scenario deadlines, cancellation and checkpoint replacement | RFC-0020 benchmarks |
 | [`webhookcert.tla`](webhookcert.tla) · [checks](webhookcert.checks) | Webhook certificate reuse and independent reloads | RFC-0028 Helm upgrades |
 | [`queue.tla`](queue.tla) · [checks](queue.checks) | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
 | [`workflowfold.tla`](workflowfold.tla) · [checks](workflowfold.checks) | CAS-append event-log fold: racing reconcilers, crash/replan, retries, cancel, terminal stability | RFC-0021 `EventLog`, RFC-0022 engine |
@@ -229,6 +230,13 @@ The model checks decisions within one executor lifetime.
 It treats backend success as complete cleanup and excludes individual Kubernetes writes and eventual retry scheduling.
 See `TestFunctionCacheMiss`, `TestFunctionCleanupRetry`, `TestFunctionDeleteAfterSwitch`,
 `TestFunctionFinalizerReplacement` and `TestFunctionFinalizerDrain`.
+
+## Benchmark progress
+
+`benchrun` models three scenarios so a crash can interrupt replacement of the first checkpoint.
+The negative checks truncate the previous snapshot, accept a late sample or start work after observing parent cancellation.
+`TestScenarioTimeout` and `TestRunCancellation` exercise the corresponding Go paths.
+The model assumes atomic same-directory rename and excludes storage failure and drivers that ignore cancellation.
 
 ## Environment reconciliation
 

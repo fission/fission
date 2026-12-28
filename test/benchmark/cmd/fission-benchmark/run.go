@@ -5,8 +5,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -23,7 +26,7 @@ func runCmd() *cobra.Command {
 		routerURL, routerInternalURL, prometheusURL string
 		pprofCSV, artifactDir, configPath, outPath  string
 		runID, fissionVersion, k8sVersion, gitSHA   string
-		duration, warmup                            time.Duration
+		duration, warmup, scenarioTimeout           time.Duration
 		concurrency, coldIterations, poolsize       int
 		repetitions                                 int
 		upgradeCmd                                  string
@@ -35,6 +38,9 @@ func runCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			if scenarioTimeout < 0 {
+				return fmt.Errorf("--scenario-timeout must be nonnegative")
+			}
 
 			params, err := loadParams(configPath)
 			if err != nil {
@@ -90,10 +96,10 @@ func runCmd() *cobra.Command {
 			}
 
 			fmt.Fprintf(os.Stderr, "running %d scenario(s): %v\n", len(selected), scenario.Names(selected))
-			run := scenario.Run(ctx, env, selected, params.Repetitions)
-			run.FissionVersion = fissionVersion
-			run.K8sVersion = k8sVersion
-			run.GitSHA = gitSHA
+			run := report.Run{RunID: env.RunID, StartedAt: time.Now(), FissionVersion: fissionVersion, K8sVersion: k8sVersion, GitSHA: gitSHA}
+			if err := runSelected(ctx, cmd.ErrOrStderr(), env, selected, params.Repetitions, scenarioTimeout, &run); err != nil {
+				return err
+			}
 
 			if outPath == "" {
 				outPath = "results.json"
@@ -123,6 +129,7 @@ func runCmd() *cobra.Command {
 	f.StringVar(&fissionVersion, "fission-version", "", "Fission version label for the results")
 	f.StringVar(&k8sVersion, "k8s-version", "", "Kubernetes version label (default: discovered)")
 	f.StringVar(&gitSHA, "git-sha", "", "git commit label for the results")
+	f.DurationVar(&scenarioTimeout, "scenario-timeout", 0, "time limit per scenario including repetitions (0 disables the limit)")
 	f.DurationVar(&duration, "duration", 0, "measured window for load scenarios (overrides config)")
 	f.DurationVar(&warmup, "warmup", 0, "warm-up window discarded before measuring (overrides config)")
 	f.IntVar(&concurrency, "concurrency", 0, "warm-path concurrency (overrides config)")
@@ -131,4 +138,49 @@ func runCmd() *cobra.Command {
 	f.IntVar(&poolsize, "poolsize", 0, "environment pool size (overrides config)")
 	f.StringVar(&upgradeCmd, "upgrade-cmd", "", "shell command upgrade-under-load executes mid-load (the scenario exists only when set)")
 	return cmd
+}
+
+// Save completed scenarios separately from the report used for gating and trends.
+// A hard CI timeout can interrupt a later scenario or its cleanup.
+func runSelected(ctx context.Context, log io.Writer, env *harness.Env, selected []scenario.Scenario, repetitions int, timeout time.Duration, run *report.Run) error {
+	for i, s := range selected {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		fmt.Fprintf(log, "starting %d/%d %s\n", i+1, len(selected), s.Name())
+		start := time.Now()
+		child := ctx
+		var cancel context.CancelFunc
+		if timeout > 0 {
+			child, cancel = context.WithTimeout(ctx, timeout)
+		}
+		result := scenario.RunScenario(child, env, s, repetitions)
+		if cancel != nil {
+			cancel()
+		}
+		run.Scenarios = append(run.Scenarios, result)
+		fmt.Fprintf(log, "finished %s in %s (skipped=%t error=%q)\n", s.Name(), time.Since(start).Round(time.Millisecond), result.Skipped, result.Error)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if env.ArtifactDir != "" && i+1 < len(selected) {
+			if err := checkpoint(env.ArtifactDir, *run); err != nil {
+				return fmt.Errorf("save benchmark progress: %w", err)
+			}
+		}
+	}
+	run.FinishedAt = time.Now()
+	return nil
+}
+
+func checkpoint(dir string, run report.Run) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "results.partial.json")
+	tmp := path + ".tmp"
+	if err := report.WriteRun(tmp, run); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

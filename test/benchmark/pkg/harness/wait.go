@@ -6,7 +6,6 @@ package harness
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -82,17 +81,18 @@ func podReady(pod *apiv1.Pod) bool {
 // timeout elapses. It is the single polling primitive shared by every wait in
 // the suite (pod readiness, routability, package build, cold-start probing).
 func Poll(ctx context.Context, timeout, interval time.Duration, fn func(context.Context) (bool, error)) error {
-	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ok, err := fn(ctx)
 		if err != nil {
 			return err
 		}
 		if ok {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out after %s", timeout)
+			return ctx.Err()
 		}
 		select {
 		case <-ctx.Done():
