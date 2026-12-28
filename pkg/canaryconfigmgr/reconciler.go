@@ -21,7 +21,7 @@ import (
 // reconcile, rescheduling itself with RequeueAfter(WeightIncrementDuration).
 // It replaces the per-config time.Ticker + cancel-func map the old
 // informer-based manager kept: controller-runtime's workqueue owns scheduling,
-// the GenerationChangedPredicate (in controller.Register) drops the
+// rolloutEvents drops the
 // reconciler's own status writes, and a deleted CanaryConfig simply stops being
 // requeued — there is no in-memory state to tear down.
 //
@@ -32,6 +32,14 @@ type CanaryConfigReconciler struct {
 	logger logr.Logger
 	client client.Client
 	mgr    *canaryConfigMgr
+}
+
+func terminalRollout(status string) bool {
+	switch status {
+	case fv1.CanaryConfigStatusSucceeded, fv1.CanaryConfigStatusFailed, fv1.CanaryConfigStatusAborted:
+		return true
+	}
+	return false
 }
 
 func (r *CanaryConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -49,8 +57,7 @@ func (r *CanaryConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// terminal. An empty status is treated as pending: with the /status
 	// subresource enabled the API server drops the status set at create time,
 	// so a freshly created CanaryConfig first reaches us with an empty status.
-	switch cfg.Status.Status {
-	case fv1.CanaryConfigStatusSucceeded, fv1.CanaryConfigStatusFailed, fv1.CanaryConfigStatusAborted:
+	if terminalRollout(cfg.Status.Status) {
 		return ctrl.Result{}, nil
 	}
 
@@ -85,11 +92,8 @@ func (r *CanaryConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 	if out.terminalStatus != "" {
-		// The weights are already at their terminal split. If the status write
-		// fails the GenerationChangedPredicate would drop the resulting
-		// status-only event, leaving the config stranded in Pending with no
-		// reschedule — so surface the error and let the workqueue requeue until
-		// the terminal status sticks.
+		// A failed terminal write leaves the rollout pending without a
+		// scheduled step. Return the error so the queue retries it.
 		if err := r.writeStatus(ctx, cfg, out.terminalStatus, out.message); err != nil {
 			r.logger.Error(err, "failed to write terminal canary status; requeuing",
 				"name", cfg.Name, "namespace", cfg.Namespace, "status", out.terminalStatus)

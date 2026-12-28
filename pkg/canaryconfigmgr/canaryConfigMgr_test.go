@@ -19,6 +19,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
@@ -767,4 +768,37 @@ func TestStepAlias(t *testing.T) {
 		assert.Equal(t, fv1.CanaryConfigStatusFailed, out.terminalStatus)
 		assert.Contains(t, out.message, "orders-v1")
 	})
+}
+
+func TestCanaryRearmAfterSpecEvent(t *testing.T) {
+	t.Parallel()
+	trigger, cfg := canaryFixtures(map[string]int{"old": 100, "new": 0}, 20)
+	cfg.Status.Status = fv1.CanaryConfigStatusFailed
+	_, r, c := newTestEnv(&fakeFailureClient{}, trigger, cfg)
+	// The spec watch fires before the CLI can reset the status.
+	res, err := reconcileCC(t, r)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, res)
+	old := &fv1.CanaryConfig{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(cfg), old))
+	pending := old.DeepCopy()
+	pending.Status.Status = fv1.CanaryConfigStatusPending
+	require.NoError(t, c.Status().Update(t.Context(), pending))
+	watch := rolloutEvents()
+	previous := old.DeepCopy()
+	previous.Generation--
+	assert.False(t, watch.Update(event.UpdateEvent{ObjectOld: previous, ObjectNew: old}), "terminal spec update must not queue a second step")
+	assert.True(t, watch.Update(event.UpdateEvent{ObjectOld: previous, ObjectNew: pending}), "coalesced spec and reset must enqueue")
+	require.True(t, watch.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: pending}), "terminal to pending must enqueue")
+	res, err = reconcileCC(t, r)
+	require.NoError(t, err)
+	assert.Equal(t, time.Minute, res.RequeueAfter)
+	assert.Equal(t, 20, getTrigger(t, c).Spec.FunctionReference.FunctionWeights["new"])
+	// The controller's own progressing status must not bypass the interval.
+	progressed := &fv1.CanaryConfig{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(cfg), progressed))
+	assert.False(t, watch.Update(event.UpdateEvent{ObjectOld: pending, ObjectNew: progressed}))
+	fresh := pending.DeepCopy()
+	fresh.Status.Status = ""
+	assert.False(t, watch.Update(event.UpdateEvent{ObjectOld: fresh, ObjectNew: pending}))
 }

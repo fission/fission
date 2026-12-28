@@ -11,6 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/test/integration/framework"
 )
 
@@ -31,7 +37,7 @@ import (
 func TestCanary(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -85,6 +91,32 @@ func TestCanary(t *testing.T) {
 
 		startBackgroundLoad(t, ctx, f, routePath)
 		ns.WaitForFunctionWeight(t, ctx, routeName, fnV2, 100, 5*time.Minute)
+
+		// Wait for the first terminal status, then edit only the failure
+		// threshold. The completed rollout must observe the new generation.
+		configs := f.FissionClient().CoreV1().CanaryConfigs(ns.Name)
+		waitReady := func(after int64) int64 {
+			t.Helper()
+			var generation int64
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				cfg, err := configs.Get(ctx, canaryName, metav1.GetOptions{})
+				if !assert.NoError(c, err) {
+					return
+				}
+				ready := apimeta.FindStatusCondition(cfg.Status.Conditions, fv1.CanaryConfigConditionReady)
+				if !assert.NotNil(c, ready) {
+					return
+				}
+				assert.Greater(c, cfg.Generation, after)
+				assert.Equal(c, cfg.Generation, ready.ObservedGeneration)
+				assert.Equal(c, metav1.ConditionTrue, ready.Status)
+				generation = cfg.Generation
+			}, 90*time.Second, time.Second)
+			return generation
+		}
+		first := waitReady(0)
+		ns.CLI(t, ctx, "canary-config", "update", "--name", canaryName, "--failure-threshold", "15")
+		waitReady(first)
 	})
 
 	t.Run("rollback", func(t *testing.T) {
