@@ -393,11 +393,14 @@ jobs:
 
       # github-action-benchmark stores each run on gh-pages and draws a chart;
       # one direction per file, one series per fission version.
+      # The action resolves refs/heads/main at publish time by default.
+      # Pin both series to the SHA recorded by --git-sha, even if main moves.
       - name: Publish latency trend (lower is better)
         if: ${{ env.BM_PUBLISH_TREND == 'true' }}
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: "Fission latency (${{ matrix.fission_version }})"
+          ref: ${{ github.sha }}
           tool: customSmallerIsBetter
           output-file-path: trend-smaller.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -413,6 +416,7 @@ jobs:
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: "Fission throughput (${{ matrix.fission_version }})"
+          ref: ${{ github.sha }}
           tool: customBiggerIsBetter
           output-file-path: trend-bigger.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
