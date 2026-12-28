@@ -29,6 +29,18 @@ func baseEnv() *fv1.Environment {
 func TestUpdateExistingEnvironmentWithCmd(t *testing.T) {
 	t.Parallel()
 
+	t.Run("set variables without a runtime container", func(t *testing.T) {
+		t.Parallel()
+		env := baseEnv()
+		env.Spec.Runtime.Container = nil
+		in := dummy.TestFlagSet()
+		in.SetStringSlice(flagkey.EnvRuntime, []string{"A=1"})
+		got, err := updateExistingEnvironmentWithCmd(env, in)
+		require.NoError(t, err)
+		require.NotNil(t, got.Spec.Runtime.Container)
+		assert.Equal(t, []v1.EnvVar{{Name: "A", Value: "1"}}, got.Spec.Runtime.Container.Env)
+	})
+
 	t.Run("updates scalar fields", func(t *testing.T) {
 		t.Parallel()
 		in := dummy.TestFlagSet()

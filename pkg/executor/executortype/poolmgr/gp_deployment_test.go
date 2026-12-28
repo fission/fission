@@ -667,3 +667,44 @@ func TestPodGraceOverride(t *testing.T) {
 		assert.Equal(t, int64(3), c.Lifecycle.PreStop.Sleep.Seconds, c.Name)
 	}
 }
+
+func TestRuntimeContainerSelection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		withPod bool
+	}{
+		{"container only", false},
+		{"matching pod and node selector", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := newTestEnv()
+			env.Spec.Version = 3
+			env.Spec.Runtime.Container = &apiv1.Container{Name: "custom-runtime"}
+			env.Spec.TerminationGracePeriod = new(int64(30))
+			if tc.withPod {
+				env.Spec.Runtime.PodSpec = &apiv1.PodSpec{
+					Containers:   []apiv1.Container{{Name: "custom-runtime"}},
+					NodeSelector: map[string]string{"test": "ok"},
+				}
+			}
+			spec, err := newTestGenericPool(t).genDeploymentSpec(env)
+			require.NoError(t, err)
+			pod := spec.Template.Spec
+			require.Len(t, pod.Containers, 2)
+			if tc.withPod {
+				assert.Equal(t, "ok", pod.NodeSelector["test"])
+			}
+			for _, c := range pod.Containers {
+				if c.Name == "custom-runtime" {
+					assert.Equal(t, env.Spec.Runtime.Image, c.Image)
+					assert.NotEmpty(t, c.VolumeMounts)
+					assert.NotNil(t, c.Lifecycle)
+					return
+				}
+			}
+			t.Fatal("custom runtime missing")
+		})
+	}
+}

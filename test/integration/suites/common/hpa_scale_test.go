@@ -14,7 +14,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/test/integration/framework"
 )
 
@@ -38,9 +42,18 @@ func TestHPAScaleUnderLoad(t *testing.T) {
 	fnName := "fn-hpa-" + ns.ID
 	routePath := "/" + fnName
 
-	ns.CreateEnv(t, ctx, framework.EnvOptions{
-		Name: envName, Image: image,
-		MinCPU: 20, MaxCPU: 100, MinMemory: 128, MaxMemory: 256,
+	// A container override renames the runtime even without a PodSpec.
+	const runtimeName = "python-runtime"
+	ns.CreateEnvObject(t, ctx, &fv1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: envName},
+		Spec: fv1.EnvironmentSpec{
+			Version: 3,
+			Runtime: fv1.Runtime{Image: image, Container: &corev1.Container{Name: runtimeName}},
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+		},
 	})
 
 	// cpuburn burns ~50ms of CPU per request, so cpu consumption under load is
@@ -64,13 +77,13 @@ func TestHPAScaleUnderLoad(t *testing.T) {
 	f.Router(t).GetEventually(t, ctx, routePath, framework.BodyContains("burned"))
 
 	// Metric-shape assertion: the executor must emit a ContainerResource cpu
-	// metric scoped to the function container (named after the env), not a
+	// metric scoped to the renamed function container, not a
 	// pod-wide Resource metric. This fails fast on a regression of the
 	// ContainerResource rewrite, before we depend on actual scaling behavior.
 	hpa := ns.WaitForFunctionHPA(t, ctx, fnName, func(h *autoscalingv2.HorizontalPodAutoscaler) bool {
 		for _, m := range h.Spec.Metrics {
 			if m.Type == autoscalingv2.ContainerResourceMetricSourceType &&
-				m.ContainerResource != nil && m.ContainerResource.Container == envName {
+				m.ContainerResource != nil && m.ContainerResource.Container == runtimeName {
 				return true
 			}
 		}

@@ -3,51 +3,56 @@
    function labels stay constant when kubelet replaces the runtime.
    Container identity is the identity visible at each executor read.
    Stale informer snapshots and EndpointSlice propagation are out of scope. *)
-CONSTANTS CheckCache, CheckList, CheckPatch
+CONSTANTS CheckCache, CheckList, CheckPatch, HonorOverride
+(* The status contains the running container ID. A lookup under the
+   Environment name misses a renamed runtime without a PodSpec. *)
+VARIABLE layout
+Recorded == layout # "containerOnly" \/ HonorOverride
 VARIABLES runtime, ready, cached, stage, decision, removed
-vars == <<runtime, ready, cached, stage, decision, removed>>
+vars == <<layout, runtime, ready, cached, stage, decision, removed>>
 
 Init ==
+    /\ layout \in {"default", "containerOnly", "matchingPod"}
     /\ runtime = "loaded" /\ ready = TRUE /\ cached = TRUE
     /\ stage = "idle" /\ decision = "none" /\ removed = FALSE
 
 Replace ==
     /\ ~removed /\ runtime = "loaded"
     /\ runtime' = "generic" /\ ready' = FALSE
-    /\ UNCHANGED <<cached, stage, decision, removed>>
+    /\ UNCHANGED <<layout, cached, stage, decision, removed>>
 
 Readiness ==
     /\ ~removed /\ ready' = ~ready
-    /\ UNCHANGED <<runtime, cached, stage, decision, removed>>
+    /\ UNCHANGED <<layout, runtime, cached, stage, decision, removed>>
 
 Lookup ==
     /\ ~removed /\ cached /\ ready
-    /\ decision' = IF CheckCache /\ runtime # "loaded" THEN "reject"
+    /\ decision' = IF CheckCache /\ Recorded /\ runtime # "loaded" THEN "reject"
                    ELSE IF runtime = "loaded" THEN "serve" ELSE "serveGeneric"
-    /\ UNCHANGED <<runtime, ready, cached, stage, removed>>
+    /\ UNCHANGED <<layout, runtime, ready, cached, stage, removed>>
 
 RestartExecutor ==
     /\ stage = "idle" /\ ~removed
     /\ stage' = "listing" /\ cached' = FALSE
-    /\ UNCHANGED <<runtime, ready, decision, removed>>
+    /\ UNCHANGED <<layout, runtime, ready, decision, removed>>
 
 ListPod ==
     /\ stage = "listing" /\ ~removed
-    /\ stage' = IF CheckList /\ runtime # "loaded" THEN "skip"
+    /\ stage' = IF CheckList /\ Recorded /\ runtime # "loaded" THEN "skip"
                 ELSE IF runtime = "loaded" THEN "candidate" ELSE "staleCandidate"
-    /\ UNCHANGED <<runtime, ready, cached, decision, removed>>
+    /\ UNCHANGED <<layout, runtime, ready, cached, decision, removed>>
 
 Claim ==
     /\ stage \in {"candidate", "staleCandidate"} /\ ~removed
-    /\ cached' = (~CheckPatch \/ runtime = "loaded")
+    /\ cached' = (~CheckPatch \/ ~Recorded \/ runtime = "loaded")
     /\ stage' = IF ~cached' THEN "skip"
                 ELSE IF runtime = "loaded" THEN "adopted" ELSE "adoptedGeneric"
-    /\ UNCHANGED <<runtime, ready, decision, removed>>
+    /\ UNCHANGED <<layout, runtime, ready, decision, removed>>
 
 Cleanup ==
-    /\ runtime = "generic" /\ ~removed
+    /\ Recorded /\ runtime = "generic" /\ ~removed
     /\ removed' = TRUE /\ cached' = FALSE
-    /\ UNCHANGED <<runtime, ready, stage, decision>>
+    /\ UNCHANGED <<layout, runtime, ready, stage, decision>>
 
 Next == Replace \/ Readiness \/ Lookup \/ RestartExecutor \/ ListPod \/ Claim \/ Cleanup
 

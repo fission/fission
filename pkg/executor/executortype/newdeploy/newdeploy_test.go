@@ -85,7 +85,7 @@ func newTestNewDeployFunction() *fv1.Function {
 	}
 }
 
-// TestMainContainerName covers mainContainerName, the helper shared by the
+// TestMainContainerName covers RuntimeContainerName, the helper shared by the
 // deployment-spec builder and the HPA call site. The updateFunction path relies
 // on its error branch to refuse rewriting the ContainerResource metric to a
 // container that does not exist in the pod spec.
@@ -102,6 +102,14 @@ func TestMainContainerName(t *testing.T) {
 			name:   "defaults to env name when no custom runtime container",
 			mutate: func(*fv1.Environment) {},
 			want:   envCName,
+		},
+		{
+			name: "uses custom runtime container without pod spec",
+			mutate: func(env *fv1.Environment) {
+				env.Spec.Runtime.Container = &apiv1.Container{Name: "custom-runtime"}
+				env.Spec.Runtime.PodSpec = nil
+			},
+			want: "custom-runtime",
 		},
 		{
 			name: "uses custom runtime container name present in pod spec",
@@ -128,11 +136,10 @@ func TestMainContainerName(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			deploy := newTestNewDeploy(t)
 			env := newTestNewDeployEnv()
 			tc.mutate(env)
 
-			got, err := deploy.mainContainerName(env)
+			got, err := util.RuntimeContainerName(env)
 			if tc.wantErr {
 				require.Error(t, err)
 				assert.Empty(t, got)

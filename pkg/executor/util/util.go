@@ -203,6 +203,21 @@ func CreateDumpFile(logger logr.Logger) (*os.File, error) {
 	return os.Create(fmt.Sprintf("%s/%s-%d.txt", dumpPath, dumpFileName, time.Now().Unix()))
 }
 
+// RuntimeContainerName follows MergeContainer when a runtime override renames
+// the user container. Fetcher mounts, lifecycle hooks and HPA metrics must all
+// target that same name. A supplied pod spec must contain the named override.
+func RuntimeContainerName(env *fv1.Environment) (string, error) {
+	rt := env.Spec.Runtime
+	if rt.Container == nil || rt.Container.Name == "" {
+		return env.Name, nil
+	}
+	name := rt.Container.Name
+	if rt.PodSpec != nil && !DoesContainerExistInPodSpec(name, rt.PodSpec) {
+		return "", fmt.Errorf("runtime container %s not found in pod spec", name)
+	}
+	return name, nil
+}
+
 // DoesContainerExistInPodSpec checks if the container with the given name exists in the pod spec
 func DoesContainerExistInPodSpec(containerName string, podSpec *apiv1.PodSpec) bool {
 	for _, container := range podSpec.Containers {

@@ -203,14 +203,9 @@ func (gp *GenericPool) genDeploymentSpec(env *fv1.Environment) (*appsv1.Deployme
 		Template: pod,
 	}
 
-	// If custom runtime container name - default env name
-	mainContainerName := env.Name
-	if env.Spec.Runtime.Container != nil && env.Spec.Runtime.Container.Name != "" && env.Spec.Runtime.PodSpec != nil {
-		if util.DoesContainerExistInPodSpec(env.Spec.Runtime.Container.Name, env.Spec.Runtime.PodSpec) {
-			mainContainerName = env.Spec.Runtime.Container.Name
-		} else {
-			return nil, fmt.Errorf("runtime container %s not found in pod spec", env.Spec.Runtime.Container.Name)
-		}
+	mainContainerName, err := util.RuntimeContainerName(env)
+	if err != nil {
+		return nil, err
 	}
 
 	util.ApplyGracePeriodOverride(&deploymentSpec.Template.Spec, env.Spec.Runtime.PodSpec)

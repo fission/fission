@@ -32,7 +32,7 @@ import (
 func TestEnvVars(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -41,6 +41,7 @@ func TestEnvVars(t *testing.T) {
 
 	ns := f.NewTestNamespace(t)
 	envName := "py-envvars-" + ns.ID
+	const runtimeName = "python-runtime"
 	const runtimeKey, runtimeVal = "TEST_RUNTIME_ENV_KEY", "TEST_RUNTIME_ENV_VAR"
 	const builderKey, builderVal = "TEST_BUILDER_ENV_KEY", "TEST_BUILDER_ENV_VAR"
 
@@ -52,7 +53,8 @@ func TestEnvVars(t *testing.T) {
 			Runtime: fv1.Runtime{
 				Image: runtime,
 				Container: &corev1.Container{
-					Env: []corev1.EnvVar{{Name: runtimeKey, Value: runtimeVal}},
+					Name: runtimeName,
+					Env:  []corev1.EnvVar{{Name: runtimeKey, Value: runtimeVal}},
 				},
 			},
 			Builder: fv1.Builder{
@@ -82,7 +84,7 @@ func TestEnvVars(t *testing.T) {
 		if !assert.NotEmptyf(c, pods.Items, "no runtime pods for env %q", envName) {
 			return
 		}
-		assert.Truef(c, podHasEnv(&pods.Items[0], envName, runtimeKey, runtimeVal),
+		assert.Truef(c, podHasEnv(&pods.Items[0], runtimeName, runtimeKey, runtimeVal),
 			"runtime container missing env var %s=%s in pod %s",
 			runtimeKey, runtimeVal, pods.Items[0].Name)
 	}, 60*time.Second, 2*time.Second)

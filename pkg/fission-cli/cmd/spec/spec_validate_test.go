@@ -335,3 +335,20 @@ func TestSpecImplicitEnvironment(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, warnings, "Environment env is referenced in function fn but not declared in specs")
 }
+
+func TestValidateBuilderOverridesWithoutRuntimeContainer(t *testing.T) {
+	t.Parallel()
+	env := fv1.Environment{Name: "go4", Namespace: "ff"}
+	env.Spec.Version = 3
+	env.Spec.Runtime.Image = "runtime"
+	env.Spec.Builder.Image = "builder"
+	env.Spec.Builder.Container = &apiv1.Container{Name: "builder"}
+	env.Spec.Builder.PodSpec = &apiv1.PodSpec{
+		Containers:   []apiv1.Container{{Name: "builder"}},
+		NodeSelector: map[string]string{"test": "ok"},
+	}
+	warnings, err := validateWith(t, &FissionResources{Environments: []fv1.Environment{env}})
+	require.NoError(t, err)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "pod spec")
+}
