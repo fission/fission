@@ -28,6 +28,14 @@ func (opts *DisableSubCommand) do(input cli.Input) error {
 		return fmt.Errorf("--%s is required: the tenant namespace", flagkey.Namespace)
 	}
 	ctx := input.Context()
+	tenants := opts.Client().FissionClientSet.CoreV1().FissionTenants()
+	ft, err := lookupTenant(ctx, tenants, namespace)
+	if err != nil {
+		return err
+	}
+	if ft == nil {
+		return fmt.Errorf("no tenant manages namespace %q", namespace)
+	}
 	force := input.Bool(flagkey.TenantForce)
 
 	// Safe by default: refuse to stop managing a namespace that still has
@@ -46,7 +54,7 @@ func (opts *DisableSubCommand) do(input cli.Input) error {
 		}
 	}
 
-	if err := opts.Client().FissionClientSet.CoreV1().FissionTenants().Delete(ctx, namespace, metav1.DeleteOptions{}); err != nil {
+	if err := tenants.Delete(ctx, ft.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &ft.UID}}); err != nil {
 		return fmt.Errorf("error disabling tenant %q: %w", namespace, err)
 	}
 	fmt.Printf("tenant %q disabled\n", namespace)

@@ -120,14 +120,8 @@ def main():
 	ns.EnableTenant(t, ctx)
 	f.WaitForTenantReady(t, ctx, tenantNS)
 
-	// Re-enabling is idempotent: `tenant enable` matches on spec.namespace and
-	// updates the existing tenant instead of creating a duplicate. The enable does
-	// a full-object update, which can briefly 409 against the controller's status
-	// writer, so retry; then prove exactly one FissionTenant exists for the namespace.
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		_, eerr := ns.CLICaptureStdoutBestEffort(t, ctx, "tenant", "enable", "--namespace", tenantNS)
-		assert.NoError(c, eerr, "re-enable tenant (idempotent)")
-	}, 30*time.Second, 2*time.Second)
+	// Re-enabling with no changes only needs a lookup.
+	ns.CLI(t, ctx, "tenant", "enable", "--namespace", tenantNS)
 	tenants, err := f.FissionClient().CoreV1().FissionTenants().List(ctx, metav1.ListOptions{})
 	require.NoError(t, err, "list FissionTenants")
 	count := 0

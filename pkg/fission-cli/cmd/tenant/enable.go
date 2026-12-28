@@ -35,24 +35,33 @@ func (opts *EnableSubCommand) do(input cli.Input) error {
 	fnNS := input.String(flagkey.TenantFunctionNamespace)
 	builderNS := input.String(flagkey.TenantBuilderNamespace)
 
-	// Idempotent, and consistent with the controller's own dedup: match on
-	// spec.namespace (a tenant may be named differently from the namespace it
-	// manages) rather than the CR name, so we never create a second tenant for
-	// an already-onboarded namespace.
-	list, err := tenants.List(ctx, metav1.ListOptions{})
+	existing, err := lookupTenant(ctx, tenants, namespace)
 	if err != nil {
-		return fmt.Errorf("error listing tenants: %w", err)
+		return err
 	}
-	for i := range list.Items {
-		if list.Items[i].Spec.Namespace != namespace {
-			continue
+	if existing != nil {
+		apply := func(cur *v1.FissionTenant) error {
+			if cur.DeletionTimestamp != nil || cur.Spec.Namespace != namespace {
+				return fmt.Errorf("tenant %q is being deleted or changed namespace", cur.Name)
+			}
+			if input.IsSet(flagkey.TenantFunctionNamespace) {
+				cur.Spec.FunctionNamespace = fnNS
+			}
+			if input.IsSet(flagkey.TenantBuilderNamespace) {
+				cur.Spec.BuilderNamespace = builderNS
+			}
+			return nil
 		}
-		name := list.Items[i].Name
-		if _, err := util.UpdateOnConflict(ctx, tenants, name, func(cur *v1.FissionTenant) {
-			cur.Spec.FunctionNamespace = fnNS
-			cur.Spec.BuilderNamespace = builderNS
-		}); err != nil {
-			return fmt.Errorf("error updating tenant %q: %w", name, err)
+		before := existing.Spec
+		if err := apply(existing); err != nil {
+			return err
+		}
+		if before == existing.Spec {
+			fmt.Printf("tenant for namespace %q already enabled\n", namespace)
+			return nil
+		}
+		if _, err := util.UpdatePrepared(ctx, tenants, existing, apply); err != nil {
+			return fmt.Errorf("error updating tenant %q: %w", existing.Name, err)
 		}
 		fmt.Printf("tenant for namespace %q updated\n", namespace)
 		return nil
