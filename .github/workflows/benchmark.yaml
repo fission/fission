@@ -322,26 +322,29 @@ jobs:
           done
 
           forward() { while true; do kubectl port-forward "$@" || true; sleep 1; done; }
-          forward svc/router 8888:80 -n fission >/tmp/pf.log 2>&1 &
           forward svc/router-internal 8889:8889 -n fission >/tmp/pf-int.log 2>&1 &
           forward svc/prometheus-operated 9090:9090 -n monitoring >/tmp/pf-prom.log 2>&1 &
           rpod=$(kubectl get pods -n fission -l svc=router -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
           epod=$(kubectl get pods -n fission -l svc=executor -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
           [ -n "$rpod" ] && forward pod/$rpod 6060:6060 -n fission >/tmp/pf-rpprof.log 2>&1 &
           [ -n "$epod" ] && forward pod/$epod 6061:6060 -n fission >/tmp/pf-epprof.log 2>&1 &
-          trap "kill %1 %2 %3 %4 %5 2>/dev/null || true" EXIT
+          trap "kill %1 %2 %3 %4 2>/dev/null || true" EXIT
 
-          for i in $(seq 1 30); do
-            curl -sS --connect-timeout 1 --max-time 2 -o /dev/null "http://127.0.0.1:8888/" 2>/dev/null && break
-            [ "$i" -eq 30 ] && { echo "router port-forward not ready"; cat /tmp/pf.log; exit 1; }
-            sleep 1
-          done
+          # Public load via the existing NodePort, as in the upgrade job.
+          # Thousands of concurrent kubectl port-forward streams exhausted
+          # containerd's thread limit during the scheduled RPS sweep.
+          node_ip=$(kubectl get node "${KIND_CLUSTER_NAME}-control-plane" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          port=$(kubectl -n fission get svc router -o jsonpath='{.spec.ports[?(@.name=="http")].nodePort}')
+          router_url="http://${node_ip:?missing kind node IP}:${port:?missing public router NodePort}"
+          echo "Benchmark public router via NodePort $router_url"
+          curl -fsS --noproxy '*' --connect-timeout 1 --max-time 2 --retry 30 --retry-connrefused --retry-delay 1 \
+            -o /dev/null "$router_url/router-healthz"
 
           cd test/benchmark
           go build -o fission-benchmark ./cmd/fission-benchmark
           ./fission-benchmark run \
             --config config/scenarios.default.yaml \
-            --router-url http://127.0.0.1:8888 \
+            --router-url "$router_url" \
             --router-internal-url http://127.0.0.1:8889 \
             --prometheus-url http://127.0.0.1:9090 \
             --pprof "router=http://127.0.0.1:6060,executor=http://127.0.0.1:6061" \

@@ -120,6 +120,11 @@ Tune the scale counts (`indexScaleCount`, `routeChurnCount`, `concurrencyLevels`
 
 `.github/workflows/benchmark.yaml` runs the suite on manual dispatch, a weekly schedule, and a smoke subset on pushes to `main`.
 The weekly run also benchmarks released chart versions for baselining and publishes the gh-pages trend.
+CI sends public requests to the router NodePort on the kind node.
+The internal router and diagnostic endpoints still use local port forwards.
+For high concurrency tests, use a reachable public service address with `--router-url`.
+A separate port-forward stream per connection can exhaust containerd threads.
+Compare latency and throughput across runs that use the same network path.
 
 ## Interpreting results
 
