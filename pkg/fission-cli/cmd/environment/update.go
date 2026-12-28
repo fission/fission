@@ -10,7 +10,6 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/util/retry"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/cli"
@@ -41,37 +40,21 @@ func (opts *UpdateSubCommand) do(input cli.Input) error {
 	if err != nil {
 		return fmt.Errorf("error finding environment: %w", err)
 	}
+	apply := func(cur *fv1.Environment) error {
+		_, err := updateExistingEnvironmentWithCmd(cur, input)
+		return err
+	}
+	if err := apply(env); err != nil {
+		return err
+	}
 	if input.Bool(flagkey.SpecSave) {
-		if _, err := updateExistingEnvironmentWithCmd(env, input); err != nil {
-			return err
-		}
 		if err := env.Validate(); err != nil {
 			return fv1.AggregateValidationErrors("Environment", err)
 		}
 		return spec.SpecSave(env, fmt.Sprintf("env-%s.yaml", name), true)
 	}
 
-	// Apply only the requested fields to each fresh version. A replacement
-	// with the same name is a different Environment, even on the first retry.
-	uid := env.UID
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if env == nil {
-			current, err := envs.Get(ctx, name, metav1.GetOptions{})
-			if err != nil {
-				return err
-			}
-			if current.UID != uid {
-				return fmt.Errorf("environment %s/%s was replaced", namespace, name)
-			}
-			env = current
-		}
-		if _, err := updateExistingEnvironmentWithCmd(env, input); err != nil {
-			return err
-		}
-		_, err := envs.Update(ctx, env, metav1.UpdateOptions{})
-		env = nil
-		return err
-	})
+	_, err = util.UpdatePrepared(ctx, envs, env, apply)
 	if err != nil {
 		return fmt.Errorf("error updating environment: %w", err)
 	}

@@ -5,9 +5,8 @@
 package timetrigger
 
 import (
-	"fmt"
-
 	"errors"
+	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -48,6 +47,11 @@ func (opts *UpdateSubCommand) complete(input cli.Input) error {
 		return fmt.Errorf("error getting time trigger: %w", err)
 	}
 
+	return opts.apply(input, tt)
+}
+
+func (opts *UpdateSubCommand) apply(input cli.Input, tt *fv1.TimeTrigger) error {
+	namespace := tt.Namespace
 	updated := false
 	newCron := input.String("cron")
 	if len(newCron) != 0 {
@@ -98,9 +102,9 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 		}
 		return nil
 	}
-	_, err := util.UpdateOnConflict(input.Context(),
+	saved, err := util.UpdatePrepared(input.Context(),
 		opts.Client().FissionClientSet.CoreV1().TimeTriggers(opts.trigger.Namespace),
-		opts.trigger.Name, func(cur *fv1.TimeTrigger) { cur.Spec = opts.trigger.Spec })
+		opts.trigger, func(cur *fv1.TimeTrigger) error { return opts.apply(input, cur) })
 	if err != nil {
 		return fmt.Errorf("error updating Time trigger: %w", err)
 	}
@@ -109,7 +113,7 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 
 	t := util.GetServerInfo(input, opts.Client()).ServerTime.CurrentTime.UTC()
 
-	err = getCronNextNActivationTime(opts.trigger.Spec.Cron, t, 1)
+	err = getCronNextNActivationTime(saved.Spec.Cron, t, 1)
 	if err != nil {
 		return fmt.Errorf("error passing cron spec examination: %w", err)
 	}

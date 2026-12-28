@@ -1,0 +1,5 @@
+routeedit-path:HasPath
+routeedit-method:HasMethod
+routeedit-fresh:KeepMove
+routeedit-uid:KeepReplacement
+routeedit-check:Unique

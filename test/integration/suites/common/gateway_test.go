@@ -147,7 +147,6 @@ func TestGatewayRoute(t *testing.T) {
 	// Update path + host.
 	newHost := "gw2-" + ns.ID + ".example.com"
 	ns.CLI(t, ctx, "route", "update", "--name", routeName,
-		"--function", fnName, "--url", relativeURL,
 		"--route-path", "/v2",
 		"--route-host", newHost,
 		"--gateway", parentRef)
@@ -155,7 +154,6 @@ func TestGatewayRoute(t *testing.T) {
 
 	// Switch provider off (back to no external route) -> HTTPRoute removed.
 	ns.CLI(t, ctx, "route", "update", "--name", routeName,
-		"--function", fnName, "--url", relativeURL,
 		"--route-provider", "ingress")
 	requireHTTPRoute(t, "", "", false)
 }

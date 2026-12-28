@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -390,6 +391,9 @@ func UpdateMapFromStringSlice(dataMap *map[string]string, params []string) bool 
 		if len(keyValue) == 2 {
 			key := keyValue[0]
 			value := keyValue[1]
+			if *dataMap == nil {
+				*dataMap = make(map[string]string)
+			}
 			(*dataMap)[key] = value
 			updated = true
 		}
@@ -494,18 +498,12 @@ func CheckHTTPTriggerDuplicates(ctx context.Context, client cmd.Client, t *fv1.H
 		if (ht.Spec.RelativeURL != "" && ht.Spec.RelativeURL == t.Spec.RelativeURL) || (ht.Spec.Prefix != nil && t.Spec.Prefix != nil && *ht.Spec.Prefix != "" && *ht.Spec.Prefix == *t.Spec.Prefix) {
 			urlMatch = true
 		}
-		methodMatch := false
-		if ht.Spec.Method == t.Spec.Method && len(ht.Spec.Methods) == len(t.Spec.Methods) {
-			methodMatch = true
-			sort.Strings(ht.Spec.Methods)
-			sort.Strings(t.Spec.Methods)
-			for i, m1 := range ht.Spec.Methods {
-				if m1 != t.Spec.Methods[i] {
-					methodMatch = false
-				}
-			}
+		if !urlMatch || ht.Spec.Host != t.Spec.Host || ht.Spec.Method != t.Spec.Method {
+			continue
 		}
-		if urlMatch && methodMatch && ht.Spec.Method == t.Spec.Method && ht.Spec.Host == t.Spec.Host {
+		// Method order is immaterial for comparison. Do not reorder a route
+		// that the caller is about to persist.
+		if slices.Equal(slices.Sorted(slices.Values(ht.Spec.Methods)), slices.Sorted(slices.Values(t.Spec.Methods))) {
 			return fmt.Errorf("HTTPTrigger with same Host, URL & method already exists (%v)",
 				ht.Name)
 		}

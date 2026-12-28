@@ -6,6 +6,7 @@ package util
 
 import (
 	"context"
+	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
@@ -41,6 +42,35 @@ func UpdateOnConflict[T any](ctx context.Context, c updatableClient[T], name str
 		}
 		mutate(cur)
 		out, err = c.Update(ctx, cur, metav1.UpdateOptions{})
+		return err
+	})
+	return out, err
+}
+
+// UpdatePrepared submits an object already edited by the CLI. On conflict,
+// reapply the requested fields and checks to a fresh copy of the same object.
+// Never transfer an edit to a replacement with the same name.
+func UpdatePrepared[T metav1.Object](ctx context.Context, c updatableClient[T], initial T, reapply func(T) error) (T, error) {
+	var out T
+	first := true
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		cur := initial
+		if !first {
+			fresh, err := c.Get(ctx, initial.GetName(), metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if fresh.GetUID() != initial.GetUID() {
+				return fmt.Errorf("resource %s/%s was replaced", initial.GetNamespace(), initial.GetName())
+			}
+			if err := reapply(fresh); err != nil {
+				return err
+			}
+			cur = fresh
+		}
+		first = false
+		updated, err := c.Update(ctx, cur, metav1.UpdateOptions{})
+		out = updated
 		return err
 	})
 	return out, err

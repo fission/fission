@@ -274,6 +274,18 @@ func TestCheckHTTPTriggerDuplicates(t *testing.T) {
 		require.NoError(t, CheckHTTPTriggerDuplicates(t.Context(), client, ok))
 	})
 
+	t.Run("compare methods without reordering the candidate", func(t *testing.T) {
+		t.Parallel()
+		first := existing.DeepCopy()
+		first.Spec.Methods = []string{"GET", "POST"}
+		candidate := first.DeepCopy()
+		candidate.Name = "candidate"
+		candidate.Spec.Methods = []string{"POST", "GET"}
+		client := cmd.Client{FissionClientSet: fissionfake.NewClientset(first)}
+		require.Error(t, CheckHTTPTriggerDuplicates(t.Context(), client, candidate))
+		assert.Equal(t, []string{"POST", "GET"}, candidate.Spec.Methods)
+	})
+
 	t.Run("same resource is skipped", func(t *testing.T) {
 		require.NoError(t, CheckHTTPTriggerDuplicates(t.Context(), client, existing))
 	})

@@ -49,6 +49,7 @@ The text after the colon names the expected violation.
 | [`poollookup.tla`](poollookup.tla) · [checks](poollookup.checks) | Cancelled pool requests and late replies | Pool manager |
 | [`poollifecycle.tla`](poollifecycle.tla) · [checks](poollifecycle.checks) | Pool size zero, runtime updates and delayed requests | Pool manager |
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
+| [`routeedit.tla`](routeedit.tla) · [checks](routeedit.checks) | Partial HTTP trigger edits and duplicate checks on retry | CLI |
 | [`envedit.tla`](envedit.tla) · [checks](envedit.checks) | Partial Environment updates and conflicting writes | CLI |
 | [`envdispatch.tla`](envdispatch.tla) · [checks](envdispatch.checks) | Environment cache misses, update retries and name reuse | Executor |
 | [`imageadoption.tla`](imageadoption.tla) · [checks](imageadoption.checks) | Idle image Deployments after executor restart | RFC-0012 pool manager |
@@ -228,6 +229,13 @@ See `TestFunctionCacheMiss`, `TestFunctionCleanupRetry`, `TestFunctionDeleteAfte
 `TestFunctionFinalizerReplacement` and `TestFunctionFinalizerDrain`.
 
 ## Environment reconciliation
+
+The `routeedit` model checks a host-only edit to a POST route.
+One writer can move the route, create a potential collision or replace the trigger.
+A retry must preserve a move, reject the collision and leave a replacement alone.
+The other trigger is fixed during the check.
+The model excludes changes to other triggers between list and write.
+See `TestPartialRouteUpdate` and `TestRecheckRouteAfterConflict`.
 
 The `envedit` model checks an Environment CPU request update against one competing write.
 The client must retain the stored limit and any concurrent pool resize.
@@ -2101,6 +2109,11 @@ are **expected to fail** — each documents why a guard exists:
 - `funcdispatch-switch.cfg` skips the previous backend and violates `ReleasedClean`.
 - `funcdispatch-uid.cfg` removes a replacement's finalizer and violates `ReplacementProtected`.
 - `funcdispatch-drain.cfg` ignores a concurrent deletion and violates `DrainSafe`.
+- `routeedit-path.cfg` clears an omitted path and violates `HasPath`.
+- `routeedit-method.cfg` applies the GET default and violates `HasMethod`.
+- `routeedit-fresh.cfg` restores an old path and violates `KeepMove`.
+- `routeedit-uid.cfg` edits a replacement and violates `KeepReplacement`.
+- `routeedit-check.cfg` skips the duplicate check after a move and violates `Unique`.
 - `envedit-uid.cfg` writes to a replacement and violates `SameTarget`.
 - `envedit-fresh.cfg` restores the original pool size and violates `KeepResize`.
 - `envedit-limit.cfg` replaces an existing limit with the request and violates `KeepBound`.
