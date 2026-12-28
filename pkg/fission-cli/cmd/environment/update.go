@@ -194,6 +194,9 @@ func updateExistingEnvironmentWithCmd(env *fv1.Environment, input cli.Input) (*f
 	if input.IsSet(flagkey.EnvRuntime) {
 		runtimeEnvParams := input.StringSlice(flagkey.EnvRuntime)
 		runtimeEnvList := util.GetEnvVarFromStringSlice(runtimeEnvParams)
+		if env.Spec.Runtime.Container == nil {
+			env.Spec.Runtime.Container = &v1.Container{}
+		}
 		env.Spec.Runtime.Container.Env = runtimeEnvList
 	}
 

@@ -529,7 +529,9 @@ The model assumes a successful refresh trigger and covers shared references.
 
 ## Runtime replacement during adoption
 
-`poolruntime` starts with one specialized pod whose runtime container ID was recorded at claim time.
+`poolruntime` starts with one specialized pod whose runtime container ID is available at claim time.
+The claim must record the correct ID for the default name and for a custom name with or without a runtime PodSpec.
+The model assumes that a supplied PodSpec contains the named runtime.
 The pod UID and address remain stable when the runtime restarts.
 The replacement can become ready before the cleanup worker removes the pod.
 A cache lookup must reject the replacement even when the pod is ready.
@@ -2202,6 +2204,7 @@ are **expected to fail** — each documents why a guard exists:
 - `poolrotate-matchenvironment.cfg` leaves a pinned pod on the old configuration and violates `Fresh`.
 - `poolrotate-matchuid.cfg` recycles a different Function with the same name and violates `Isolated`.
 - `poolrotate-checkpoduid.cfg` deletes a replacement pod and violates `Preserved`.
+- `poolruntime-name.cfg` misses a renamed runtime without a PodSpec and violates `NoStaleLookup`.
 - `poolruntime-cache.cfg` accepts a ready replacement before cleanup and violates `NoStaleLookup`.
 - `poolruntime-list.cfg` tries to claim an already replaced runtime and violates `NoStaleClaim`.
 - `poolruntime-patch.cfg` adopts a runtime replaced after listing and violates `NoStaleAdoption`.

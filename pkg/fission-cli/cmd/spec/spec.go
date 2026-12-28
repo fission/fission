@@ -572,13 +572,12 @@ func (fr *FissionResources) Validate(input cli.Input, client cmd.Client) ([]stri
 	environments := make(map[string]struct{})
 	for _, e := range fr.Environments {
 		environments[fmt.Sprintf("%s:%s", e.Name, e.Namespace)] = struct{}{}
-		if ((e.Spec.Runtime.Container != nil) && (e.Spec.Runtime.PodSpec != nil)) || ((e.Spec.Builder.Container != nil) && (e.Spec.Builder.PodSpec != nil)) {
+		runtime, builder := e.Spec.Runtime, e.Spec.Builder
+		if (runtime.Container != nil && runtime.PodSpec != nil) || (builder.Container != nil && builder.PodSpec != nil) {
 			warnings = append(warnings, "You have provided both - container spec and pod spec and while merging the pod spec will take precedence.")
-			if e.Spec.Runtime.Container.Name != "" && e.Spec.Runtime.PodSpec != nil {
-				if !executorUtil.DoesContainerExistInPodSpec(e.Spec.Runtime.Container.Name, e.Spec.Runtime.PodSpec) {
-					errs = errors.Join(errs, fmt.Errorf("runtime container %s does not exist in the pod spec", e.Spec.Runtime.Container.Name))
-				}
-			}
+		}
+		if _, err := executorUtil.RuntimeContainerName(&e); err != nil {
+			errs = errors.Join(errs, err)
 		}
 		// Unlike CLI can change the environment version silently,
 		// we have to warn the user to modify spec file when this takes place.

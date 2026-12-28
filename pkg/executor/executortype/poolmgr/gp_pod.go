@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/executor/util"
 	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/maps"
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
@@ -291,9 +292,9 @@ const (
 // Record the running container in the same resource-version guarded patch
 // as the claim. A warm pod may already have restarted before specialization.
 func stampRuntime(annotations map[string]string, pod *apiv1.Pod, env *fv1.Environment) {
-	name := env.Name
-	if c := env.Spec.Runtime.Container; c != nil && c.Name != "" && env.Spec.Runtime.PodSpec != nil {
-		name = c.Name
+	name, err := util.RuntimeContainerName(env)
+	if err != nil {
+		return
 	}
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name == name && status.ContainerID != "" {

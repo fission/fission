@@ -223,7 +223,7 @@ func (deploy *NewDeploy) RefreshFuncPods(ctx context.Context, logger logr.Logger
 		return err
 	}
 
-	main, err := deploy.mainContainerName(env)
+	main, err := executorUtils.RuntimeContainerName(env)
 	if err != nil {
 		return err
 	}
@@ -463,7 +463,7 @@ func (deploy *NewDeploy) fnCreate(ctx context.Context, fn *fv1.Function) (*fscac
 
 	// env was already validated by createOrGetDeployment above, so the
 	// container name resolves without error here.
-	mainContainerName, err := deploy.mainContainerName(env)
+	mainContainerName, err := executorUtils.RuntimeContainerName(env)
 	if err != nil {
 		if destroyOnCreateError(err) {
 			go executorUtils.RollbackCreate(ctx, deploy.kubernetesClient, deploy.logger, ns, objName, serviceUID, deploymentUID)
@@ -608,7 +608,7 @@ func (deploy *NewDeploy) updateFunction(ctx context.Context, oldFn *fv1.Function
 				deploy.updateStatus(oldFn, err, "failed to get environment while updating HPA metrics")
 				return err
 			}
-			mainContainerName, err := deploy.mainContainerName(env)
+			mainContainerName, err := executorUtils.RuntimeContainerName(env)
 			if err != nil {
 				deploy.updateStatus(oldFn, err, "failed to resolve main container while updating HPA metrics")
 				return err
@@ -761,7 +761,7 @@ func (deploy *NewDeploy) updateFuncDeployment(ctx context.Context, fn *fv1.Funct
 
 	if imageOnly {
 		// Compare the effective image after applying custom runtime overrides.
-		main, err := deploy.mainContainerName(env)
+		main, err := executorUtils.RuntimeContainerName(env)
 		if err != nil {
 			return err
 		}

@@ -280,8 +280,10 @@ func TestRetireReplacedRuntime(t *testing.T) {
 		{Name: "fetcher", ContainerID: "containerd://sidecar"},
 		{Name: "python", ContainerID: "containerd://original", RestartCount: 2},
 	}
-	env := &fv1.Environment{Name: "python"}
+	env := &fv1.Environment{Name: "python-env"}
+	env.Spec.Runtime.Container = &corev1.Container{Name: "python"}
 	stampRuntime(pod.Annotations, pod, env)
+	require.Equal(t, "python", pod.Annotations[claimedRuntimeName])
 	pod.Status.ContainerStatuses[0].ContainerID = "containerd://other"
 	assert.False(t, lostRuntime(pod))
 	pod.Status.ContainerStatuses[1].ContainerID = ""

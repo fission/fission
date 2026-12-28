@@ -1,3 +1,4 @@
 poolruntime-cache:NoStaleLookup
 poolruntime-list:NoStaleClaim
 poolruntime-patch:NoStaleAdoption
+poolruntime-name:NoStaleLookup
