@@ -50,6 +50,14 @@ func (opts *UpdateContainerSubCommand) complete(input cli.Input) error {
 	if err != nil {
 		return fmt.Errorf("read function '%v': %w", fnName, err)
 	}
+	return opts.apply(input, function)
+}
+
+func (opts *UpdateContainerSubCommand) apply(input cli.Input, function *fv1.Function) error {
+	fnName, fnNamespace := function.Name, function.Namespace
+	if function.DeletionTimestamp != nil {
+		return fmt.Errorf("function %s is being deleted", fnName)
+	}
 	if fv1.ExecutorTypeContainer != function.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType {
 		return fmt.Errorf("executor type for function is not %s", fv1.ExecutorTypeContainer)
 	}
@@ -136,6 +144,9 @@ func (opts *UpdateContainerSubCommand) complete(input cli.Input) error {
 
 	function.Spec.Resources = *resReqs
 
+	if function.Spec.PodSpec == nil || len(function.Spec.PodSpec.Containers) == 0 {
+		return fmt.Errorf("function %s has no container", fnName)
+	}
 	if len(function.Spec.PodSpec.Containers) > 1 {
 		return fmt.Errorf("function %s has more than one container, only one container is supported", fnName)
 	}
@@ -143,7 +154,7 @@ func (opts *UpdateContainerSubCommand) complete(input cli.Input) error {
 	if imageName != "" {
 		container.Image = imageName
 	}
-	if port != 0 {
+	if input.IsSet(flagkey.FnPort) && port != 0 {
 		if len(container.Ports) > 1 {
 			return fmt.Errorf("function %s has more than one port, only one port is supported", fnName)
 		}
@@ -175,18 +186,12 @@ func (opts *UpdateContainerSubCommand) complete(input cli.Input) error {
 }
 
 func (opts *UpdateContainerSubCommand) run(input cli.Input) error {
-	_, err := util.UpdateOnConflict(input.Context(),
+	if input.Bool(flagkey.SpecSave) {
+		return saveUpdatedFunction(opts.function, fmt.Sprintf("function-%s.yaml", opts.function.Name))
+	}
+	_, err := util.UpdatePrepared(input.Context(),
 		opts.Client().FissionClientSet.CoreV1().Functions(opts.function.Namespace),
-		opts.function.Name, func(cur *fv1.Function) {
-			cur.Spec = opts.function.Spec
-			// Only overwrite metadata the command was actually given (see env update).
-			if input.IsSet(flagkey.Labels) {
-				cur.Labels = opts.function.Labels
-			}
-			if input.IsSet(flagkey.Annotation) {
-				cur.Annotations = opts.function.Annotations
-			}
-		})
+		opts.function, func(cur *fv1.Function) error { return opts.apply(input, cur) })
 	if err != nil {
 		return fmt.Errorf("error updating function: %w", err)
 	}
