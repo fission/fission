@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797842983429,
+  "lastUpdate": 1798447497105,
   "repoUrl": "https://github.com/fission/fission",
   "entries": {
     "Fission throughput (v1.26.0)": [
@@ -988,6 +988,153 @@ window.BENCHMARK_DATA = {
           {
             "name": "payload-sweep/1MiB_throughput",
             "value": 66.65,
+            "unit": "rps"
+          },
+          {
+            "name": "autoscale-newdeploy/max_replicas",
+            "value": 5,
+            "unit": "count"
+          },
+          {
+            "name": "autoscale-newdeploy/scaled",
+            "value": 1,
+            "unit": "ratio"
+          },
+          {
+            "name": "router-index-scale/objects",
+            "value": 1000,
+            "unit": "count"
+          },
+          {
+            "name": "route-churn/routes",
+            "value": 500,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Sanket Sudake",
+            "username": "sanketsudake",
+            "email": "sanketsudake@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "b744921482d9f05dbfbb2811e44281ced0206889",
+          "message": "cli: resolve tenants by namespace and guard writes by UID (#3848)\n\nSigned-off-by: Sanket Sudake <sanketsudake@gmail.com>",
+          "timestamp": "2026-12-28T08:35:36Z",
+          "url": "https://github.com/fission/fission/commit/b744921482d9f05dbfbb2811e44281ced0206889"
+        },
+        "date": 1798447496832,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "cold-start-poolmgr/samples",
+            "value": 20,
+            "unit": "count"
+          },
+          {
+            "name": "cold-start-newdeploy/samples",
+            "value": 20,
+            "unit": "count"
+          },
+          {
+            "name": "cold-start-poolmgr-configdeps/samples",
+            "value": 20,
+            "unit": "count"
+          },
+          {
+            "name": "cold-burst-same-fn/samples",
+            "value": 10,
+            "unit": "count"
+          },
+          {
+            "name": "cold-burst-distinct-fn/samples",
+            "value": 10,
+            "unit": "count"
+          },
+          {
+            "name": "warm-path/throughput",
+            "value": 4517.183333333333,
+            "unit": "rps"
+          },
+          {
+            "name": "warm-path/endpointcache_hit_ratio",
+            "value": 1,
+            "unit": "ratio"
+          },
+          {
+            "name": "warm-path-newdeploy/throughput",
+            "value": 3701.4,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c10_throughput",
+            "value": 3281.4333333333334,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c50_throughput",
+            "value": 4138.166666666667,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c100_throughput",
+            "value": 4173.233333333334,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c250_throughput",
+            "value": 1243.2833333333333,
+            "unit": "rps"
+          },
+          {
+            "name": "concurrency-sweep/c500_throughput",
+            "value": 790.55,
+            "unit": "rps"
+          },
+          {
+            "name": "rps-sweep/rps100_throughput",
+            "value": 99.28333333333333,
+            "unit": "rps"
+          },
+          {
+            "name": "rps-sweep/rps250_throughput",
+            "value": 250,
+            "unit": "rps"
+          },
+          {
+            "name": "rps-sweep/rps500_throughput",
+            "value": 499.85,
+            "unit": "rps"
+          },
+          {
+            "name": "rps-sweep/rps1000_throughput",
+            "value": 914.45,
+            "unit": "rps"
+          },
+          {
+            "name": "payload-sweep/1KiB_throughput",
+            "value": 3665.8166666666666,
+            "unit": "rps"
+          },
+          {
+            "name": "payload-sweep/10KiB_throughput",
+            "value": 3158.15,
+            "unit": "rps"
+          },
+          {
+            "name": "payload-sweep/100KiB_throughput",
+            "value": 1597.5833333333333,
+            "unit": "rps"
+          },
+          {
+            "name": "payload-sweep/1MiB_throughput",
+            "value": 138.26666666666668,
             "unit": "rps"
           },
           {
