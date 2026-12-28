@@ -9,6 +9,8 @@ import (
 	"fmt"
 
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/go-logr/logr"
 
@@ -55,8 +57,27 @@ func ConfigureFeatures(ctx context.Context, restConfig *rest.Config, logger logr
 		client: crMgr.GetClient(),
 		mgr:    canaryCfgMgr,
 	}
-	if err := controller.RegisterTenantScoped(crMgr, &fv1.CanaryConfig{}, r, "canaryconfig"); err != nil {
+	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.CanaryConfig{}, r, "canaryconfig", 0, rolloutEvents()); err != nil {
 		return fmt.Errorf("error registering canaryconfig reconciler: %w", err)
 	}
 	return crMgr.Start(ctx)
+}
+
+// The CLI writes the spec and then resets terminal status to pending.
+// Enqueue only the reset in that case. Otherwise a worker could read the
+// reset from cache for the spec event and step again for the status event.
+// Initial and recurring progress writes must also respect the step timer.
+func rolloutEvents() predicate.Predicate {
+	changed := controller.GenerationOrUIDChanged()
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		old, ok := e.ObjectOld.(*fv1.CanaryConfig)
+		if !ok {
+			return false
+		}
+		next, ok := e.ObjectNew.(*fv1.CanaryConfig)
+		if !ok || terminalRollout(next.Status.Status) {
+			return false
+		}
+		return changed.Update(e) || (terminalRollout(old.Status.Status) && next.Status.Status == fv1.CanaryConfigStatusPending)
+	}}
 }

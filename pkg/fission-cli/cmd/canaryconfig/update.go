@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 
@@ -49,6 +50,10 @@ func (opts *UpdateSubCommand) complete(input cli.Input) (err error) {
 		return fmt.Errorf("error getting canary config: %w", err)
 	}
 
+	return opts.apply(input, canaryCfg)
+}
+
+func (opts *UpdateSubCommand) apply(input cli.Input, canaryCfg *fv1.CanaryConfig) error {
 	// Only flags the user actually set should mutate the resource; these flags
 	// have non-zero defaults, so comparing the raw value would clobber stored
 	// fields (and reset status) on an update that never mentioned them.
@@ -90,8 +95,8 @@ func (opts *UpdateSubCommand) complete(input cli.Input) (err error) {
 
 func (opts *UpdateSubCommand) run(input cli.Input) error {
 	canaries := opts.Client().FissionClientSet.CoreV1().CanaryConfigs(opts.canary.Namespace)
-	_, err := util.UpdateOnConflict(input.Context(), canaries, opts.canary.Name,
-		func(cur *fv1.CanaryConfig) { cur.Spec = opts.canary.Spec })
+	saved, err := util.UpdatePrepared(input.Context(), canaries, opts.canary,
+		func(cur *fv1.CanaryConfig) error { return opts.apply(input, cur) })
 	if err != nil {
 		return fmt.Errorf("error updating canary config: %w", err)
 	}
@@ -99,13 +104,31 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 	// Re-arm the rollout when a spec field changed: CanaryConfig has a /status
 	// subresource, so the spec Update above ignores .status — the reset must go
 	// through UpdateStatus (also conflict-retried).
-	if opts.rearm {
+	// Empty and pending configs already run on the spec event. A delayed
+	// reset could otherwise overwrite a result for the new generation.
+	if opts.rearm && saved.Status.Status != "" && saved.Status.Status != fv1.CanaryConfigStatusPending {
 		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			cur, gerr := canaries.Get(input.Context(), opts.canary.Name, metav1.GetOptions{})
 			if gerr != nil {
 				return gerr
 			}
+			if cur.UID != saved.UID || cur.Generation != saved.Generation || cur.DeletionTimestamp != nil {
+				return fmt.Errorf("canary %s changed after the spec update", saved.Name)
+			}
+			if cur.Status.Status == fv1.CanaryConfigStatusPending {
+				return nil
+			}
+			if cur.Status.Status != saved.Status.Status {
+				return fmt.Errorf("canary %s status changed to %s after the spec update", saved.Name, cur.Status.Status)
+			}
+			// Do not reset a result already recorded for this generation.
+			ready := apimeta.FindStatusCondition(cur.Status.Conditions, fv1.CanaryConfigConditionReady)
+			if ready != nil && ready.ObservedGeneration == saved.Generation {
+				return nil
+			}
 			cur.Status.Status = fv1.CanaryConfigStatusPending
+			apimeta.RemoveStatusCondition(&cur.Status.Conditions, fv1.CanaryConfigConditionReady)
+			apimeta.RemoveStatusCondition(&cur.Status.Conditions, fv1.CanaryConfigConditionProgressing)
 			_, uerr := canaries.UpdateStatus(input.Context(), cur, metav1.UpdateOptions{})
 			return uerr
 		}); err != nil {

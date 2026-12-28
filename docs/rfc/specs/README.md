@@ -119,6 +119,7 @@ The text after the colon names the expected violation.
 | [`pkgrollback.tla`](pkgrollback.tla) · [checks](pkgrollback.checks) | Interrupted deployment and rollback | Builder manager, RFC-0029 |
 | [`buildresult.tla`](buildresult.tla) · [checks](buildresult.checks) | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
 | [`aliasresult.tla`](aliasresult.tla) · [checks](aliasresult.checks) | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
+| [`canaryreset.tla`](canaryreset.tla) · [checks](canaryreset.checks) | Canary restart scheduling and status conflicts | Canary controller and CLI |
 | [`canarystep.tla`](canarystep.tla) · [checks](canarystep.checks) | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
 | [`addressowner.tla`](addressowner.tla) · [checks](addressowner.checks) | Router address publication and concurrent resolution across Function changes | RFC-0002, RFC-0025 |
 | [`toolstatus.tla`](toolstatus.tla) · [checks](toolstatus.checks) | MCP status retries after ownership changes | RFC-0011 |
@@ -1173,6 +1174,14 @@ It excludes competing rollouts, deliberate annotation edits and weighted HTTPTri
 A new rollout can proceed independently.
 
 ## Canary rollout decisions
+
+`canaryreset` models a terminal rollout when the spec event arrives before or after a status reset.
+A reset must schedule the first step.
+A progress write must leave the next step to the timer.
+A status retry must preserve a replacement, a newer generation, an abort or an already recorded result.
+The model assumes event delivery and an uninterrupted CLI between the two writes.
+It excludes unrelated queue events and covers only the first weight shift.
+See `TestCanaryRearmAfterSpecEvent` and `TestCanaryUpdateConflict`.
 
 `canarystep` starts after a metrics query.
 A writer can replace the target, edit its spec, start deletion, mark an alias as managed, abort a rollout, or update unrelated metadata.
@@ -2361,6 +2370,12 @@ are **expected to fail** — each documents why a guard exists:
 - `aliasresult-record.cfg` loses the terminal decision and violates `Recovered`.
 - `aliasresult-fence.cfg` reuses another rollout's decision and violates `Isolated`.
 - `aliasresult-waitforstatus.cfg` reads pending after alias convergence and violates `Visible`.
+- `canaryreset-double.cfg` queues a terminal spec event before the reset and violates `RespectTimer`.
+- `canaryreset-wake.cfg` drops a terminal reset and violates `Scheduled`.
+- `canaryreset-timer.cfg` enqueues progress writes and violates `RespectTimer`.
+- `canaryreset-uid.cfg` resets a replacement and violates `KeepNewer`.
+- `canaryreset-generation.cfg` resets a newer generation and violates `KeepNewer`.
+- `canaryreset-status.cfg` overwrites a concurrent status change and violates `KeepNewer`.
 - `canarystep-reuse.cfg` accepts a replacement UID and violates `CurrentDecision`.
 - `canarystep-edit.cfg` accepts a new generation and violates `CurrentDecision`.
 - `canarystep-policy.cfg` ignores a change in eligibility and violates `CurrentDecision`.

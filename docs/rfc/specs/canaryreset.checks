@@ -1,0 +1,6 @@
+canaryreset-wake:Scheduled
+canaryreset-timer:RespectTimer
+canaryreset-uid:KeepNewer
+canaryreset-generation:KeepNewer
+canaryreset-status:KeepNewer
+canaryreset-double:RespectTimer
