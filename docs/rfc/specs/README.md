@@ -50,6 +50,7 @@ The text after the colon names the expected violation.
 | [`poollookup.tla`](poollookup.tla) · [checks](poollookup.checks) | Cancelled pool requests and late replies | Pool manager |
 | [`poollifecycle.tla`](poollifecycle.tla) · [checks](poollifecycle.checks) | Pool size zero, runtime updates and delayed requests | Pool manager |
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
+| [`specprune.tla`](specprune.tla) · [checks](specprune.checks) | Spec adoption, prune selection and delete preconditions | CLI |
 | [`pkgwatch.tla`](pkgwatch.tla) · [checks](pkgwatch.checks) | Package identity and build completion during a CLI watch | CLI |
 | [`functionedit.tla`](functionedit.tla) · [checks](functionedit.checks) | Function edits after a conflict with an optional Package write | CLI |
 | [`routeedit.tla`](routeedit.tla) · [checks](routeedit.checks) | Partial HTTP trigger edits and duplicate checks on retry | CLI |
@@ -240,6 +241,14 @@ The negative checks truncate the previous snapshot, accept a late sample or star
 The model assumes atomic same-directory rename and excludes storage failure and drivers that ignore cancellation.
 
 ## Environment reconciliation
+
+The `specprune` model follows one listed resource through planning and deletion.
+Adoption lets a spec update a declared object.
+Only an object owned by this deployment and missing from the spec can be pruned.
+A conflict can require a fresh read before retrying the delete.
+The negative checks broaden adoption, allow an empty deployment UID, accept a replacement or an ownership transfer, or write during a dry run.
+`TestSpecPruneOwnership` and `TestSpecPruneConflict` cover the selection and retry paths.
+The model assumes one competing write and excludes explicit deletion by name.
 
 The `pkgwatch` model checks a terminal Package read before or after the watcher observes a pending build.
 The command can queue a build or attach to an existing one.

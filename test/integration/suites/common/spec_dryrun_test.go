@@ -28,7 +28,7 @@ import (
 func TestSpecApply_DryRun(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
 	f := framework.Connect(t)
@@ -83,6 +83,16 @@ func TestSpecApply_DryRun(t *testing.T) {
 		require.Contains(t, out, "package would be updated")
 		require.Contains(t, out, "function would be updated",
 			"a package change must cascade to a would-be function update in dry-run")
+	})
+
+	// A second deployment can adopt the named environment. Its deletion
+	// preview must leave the first deployment's Function and Package alone.
+	ns.WithCWD(t, t.TempDir(), func() {
+		ns.CLI(t, ctx, "spec", "init")
+		ns.CLI(t, ctx, "env", "create", "--spec", "--name", envName, "--image", "fission/node-env")
+		out := ns.CLICaptureStdout(t, ctx, "spec", "apply", "--dry-run", "--allowconflicts", "--delete")
+		require.Contains(t, out, "would be updated")
+		require.NotContains(t, out, "would be deleted")
 	})
 
 	// And the real apply did create the function; the cascade dry-run changed nothing.
