@@ -1,0 +1,4 @@
+pkgwatch-uid:RejectReplacement
+pkgwatch-delete:RejectDeletion
+pkgwatch-clock:ReportQueued
+pkgwatch-pending:FollowExisting

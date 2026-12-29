@@ -50,6 +50,7 @@ The text after the colon names the expected violation.
 | [`poollookup.tla`](poollookup.tla) · [checks](poollookup.checks) | Cancelled pool requests and late replies | Pool manager |
 | [`poollifecycle.tla`](poollifecycle.tla) · [checks](poollifecycle.checks) | Pool size zero, runtime updates and delayed requests | Pool manager |
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
+| [`pkgwatch.tla`](pkgwatch.tla) · [checks](pkgwatch.checks) | Package identity and build completion during a CLI watch | CLI |
 | [`functionedit.tla`](functionedit.tla) · [checks](functionedit.checks) | Function edits after a conflict with an optional Package write | CLI |
 | [`routeedit.tla`](routeedit.tla) · [checks](routeedit.checks) | Partial HTTP trigger edits and duplicate checks on retry | CLI |
 | [`envedit.tla`](envedit.tla) · [checks](envedit.checks) | Partial Environment updates and conflicting writes | CLI |
@@ -239,6 +240,14 @@ The negative checks truncate the previous snapshot, accept a late sample or star
 The model assumes atomic same-directory rename and excludes storage failure and drivers that ignore cancellation.
 
 ## Environment reconciliation
+
+The `pkgwatch` model checks a terminal Package read before or after the watcher observes a pending build.
+The command can queue a build or attach to an existing one.
+The negative checks accept a replacement, accept a deleting Package, miss a fast failure or forget an earlier pending observation.
+`TestWatchPackageBuildIdentity`, `TestWatchPackageBuildAttachment` and `TestUpdateWatchFastFailure` exercise these cases.
+A UID identifies an object across builder writes.
+It cannot distinguish successive builds of that same object between polls.
+The model excludes the shared builder log stream.
 
 The `functionedit` model checks a timeout edit with up to one Function conflict.
 It covers concurrent scaling, a builder stamp, a new Package binding and a replacement Function in any combination.

@@ -60,7 +60,7 @@ func (opts *RebuildSubCommand) run(input cli.Input) error {
 
 	fmt.Fprintf(input.Stdout(), "Retrying build for pkg %v\n", pkg.Name)
 	if input.Bool(flagkey.PkgWatch) {
-		return WatchPackageBuild(input, opts.Client(), opts.namespace, opts.name)
+		return (BuildWatch{Target: pkg.ObjectMeta}).Wait(input, opts.Client())
 	}
 	fmt.Fprintf(input.Stdout(), "Use \"fission pkg info --name %v\" to view status\n", pkg.Name)
 	return nil

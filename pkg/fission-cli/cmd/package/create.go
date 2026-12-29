@@ -117,7 +117,7 @@ func (opts *CreateSubCommand) run(input cli.Input) error {
 	}
 
 	if input.Bool(flagkey.PkgWatch) {
-		return WatchPackageBuild(input, opts.Client(), pkgMeta.Namespace, pkgMeta.Name)
+		return (BuildWatch{Target: *pkgMeta}).Wait(input, opts.Client())
 	}
 	return nil
 }

@@ -39,8 +39,9 @@ const (
 
 type CreateSubCommand struct {
 	cmd.CommandActioner
-	function *fv1.Function
-	specFile string
+	function    *fv1.Function
+	packageMeta metav1.ObjectMeta
+	specFile    string
 }
 
 func Create(input cli.Input) error {
@@ -599,6 +600,7 @@ func (opts *CreateSubCommand) complete(input cli.Input) error {
 		Name:      envName,
 		Namespace: fnNamespace,
 	}
+	opts.packageMeta = *pkgMetadata
 	opts.function.Spec.Package = fv1.FunctionPackageRef{
 		FunctionName: entrypoint,
 		PackageRef: fv1.PackageRef{
@@ -716,18 +718,8 @@ func (opts *CreateSubCommand) watchBuildIfRequested(input cli.Input) error {
 	if !input.Bool(flagkey.PkgWatch) {
 		return nil
 	}
-	ref := opts.function.ResolvedPackageRef()
-	if usedExistingPackage := len(input.String(flagkey.FnPackageName)) > 0; usedExistingPackage {
-		pkg, err := opts.Client().FissionClientSet.CoreV1().Packages(ref.Namespace).Get(input.Context(), ref.Name, metav1.GetOptions{})
-		if err != nil {
-			return fmt.Errorf("error getting package for --%v: %w", flagkey.PkgWatch, err)
-		}
-		if !_package.IsBuildInFlight(pkg.Status.BuildStatus) {
-			fmt.Fprintf(input.Stdout(), "Package '%v' already exists and no build was triggered; nothing to watch\n", ref.Name)
-			return nil
-		}
-	}
-	return _package.WatchPackageBuild(input, opts.Client(), ref.Namespace, ref.Name)
+	watch := _package.BuildWatch{Target: opts.packageMeta, OnlyInFlight: input.String(flagkey.FnPackageName) != ""}
+	return watch.Wait(input, opts.Client())
 }
 
 func getInvokeStrategy(input cli.Input, existingInvokeStrategy *fv1.InvokeStrategy) (strategy *fv1.InvokeStrategy, err error) {

@@ -36,56 +36,39 @@ const buildWatchPollInterval = time.Second
 // default no-timeout watch would hang forever with zero output.
 const buildWatchMaxConsecutiveGetErrors = 5
 
-// WatchPackageBuild is the cli.Input-facing wrapper around watchPackageBuild:
-// it applies --timeout only when positive (flag.PkgWatchTimeout defaults to 0
-// — a build has no natural upper bound, so the default is to wait
-// indefinitely, like `kubectl logs -f`) and writes to the input's stdout.
+// BuildWatch follows one Package across status and deployment writes.
+// OnlyInFlight skips terminal history when the command did not queue a build.
+type BuildWatch struct {
+	Target       metav1.ObjectMeta
+	OnlyInFlight bool
+}
+
+// WatchPackageBuild binds a name-only watch to the first successful read.
+// Commands that already know the UID use BuildWatch directly.
 func WatchPackageBuild(input cli.Input, client cmd.Client, namespace, name string) error {
+	return (BuildWatch{Target: metav1.ObjectMeta{Namespace: namespace, Name: name}}).Wait(input, client)
+}
+
+// Wait applies the CLI timeout to the entire watch, including its first read.
+func (w BuildWatch) Wait(input cli.Input, client cmd.Client) error {
 	ctx := input.Context()
 	if timeout := input.Duration(flagkey.WaitTimeout); timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	return watchPackageBuild(ctx, client, input.Stdout(), namespace, name)
+	return w.watch(ctx, client, input.Stdout())
 }
 
-// watchPackageBuild follows the build of the package at namespace/name to a
-// terminal state. The guarantee is the status poll: it decides completion,
-// prints the final Status.BuildLog (the source of truth), and returns non-nil
-// on a failed build so the command exits non-zero. Streaming live lines from
-// the environment's builder pod is strictly best-effort decoration on top —
-// any failure there (builder pod not up yet, rolled mid-build, RBAC denying a
-// cross-namespace pod list) silently degrades to "wait and print the final
-// log", never to a hang or a spurious command failure.
-func watchPackageBuild(ctx context.Context, client cmd.Client, out io.Writer, namespace, name string) error {
-	// One startup read fails fast on an environment that can never run this
-	// build (otherwise a source package against a builder-less env stays
-	// pending and a default no-timeout watch would wait forever) and seeds
-	// the log stream's env identity so it needn't re-derive it every tick. A
-	// transient read error here is not terminal — the poll's error budget
-	// below decides.
-	var envName, envNamespace string
-	if initial, err := client.FissionClientSet.CoreV1().Packages(namespace).Get(ctx, name, metav1.GetOptions{}); err == nil {
-		if err := refuseBuilderlessEnv(ctx, client, namespace, initial); err != nil {
-			return err
-		}
-		envName = initial.Spec.Environment.Name
-		envNamespace = initial.Spec.Environment.Namespace
-		if envNamespace == "" {
-			envNamespace = namespace
-		}
-	} else if kerrors.IsNotFound(err) {
-		return fmt.Errorf("package %s/%s not found: %w", namespace, name, err)
-	}
-
+// The status poll owns identity and completion. The shared builder log
+// stream is best effort and starts only after a validated in-flight read.
+func (w BuildWatch) watch(ctx context.Context, client cmd.Client, out io.Writer) error {
+	namespace, name := w.Target.Namespace, w.Target.Name
+	uid := w.Target.UID
 	lw := logdb.NewLockedWriter(out)
 
 	streamCtx, stopStream := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Go(func() {
-		streamBuilderLogs(streamCtx, client, lw, namespace, name, envName, envNamespace)
-	})
 	// Stop the log stream before the final build-log print regardless of how
 	// the poll ends, so stream lines can't interleave into the final report.
 	stopAndWait := sync.OnceFunc(func() {
@@ -117,6 +100,30 @@ func watchPackageBuild(ctx context.Context, client cmd.Client, out io.Writer, na
 			return false, nil
 		}
 		consecutiveGetErrors = 0
+		if uid != "" && uid != p.UID {
+			return false, fmt.Errorf("package %s/%s was replaced while watching the build", namespace, name)
+		}
+		if p.DeletionTimestamp != nil {
+			return false, fmt.Errorf("package %s/%s is being deleted", namespace, name)
+		}
+		if pkg == nil {
+			uid = p.UID
+			inFlight := IsBuildInFlight(p.Status.BuildStatus)
+			if !inFlight && w.OnlyInFlight {
+				fmt.Fprintf(out, "Command for package '%v' did not trigger a build; nothing to watch\n", name)
+				return true, nil
+			}
+			if err := refuseBuilderlessEnv(ctx, client, namespace, p); err != nil {
+				return false, err
+			}
+			if inFlight && p.Spec.Environment.Name != "" {
+				env := p.Spec.Environment
+				if env.Namespace == "" {
+					env.Namespace = namespace
+				}
+				wg.Go(func() { streamBuilderLogs(streamCtx, client, lw, env.Name, env.Namespace) })
+			}
+		}
 		pkg = p
 		// An empty status is a fresh create the buildermgr hasn't classified
 		// yet (the /status subresource strips client-set status); to the user
@@ -151,6 +158,9 @@ func watchPackageBuild(ctx context.Context, client cmd.Client, out io.Writer, na
 
 	// Silence the live stream before printing the authoritative report.
 	stopAndWait()
+	if pkg == nil {
+		return nil
+	}
 
 	switch pkg.Status.BuildStatus {
 	case fv1.BuildStatusNone:
@@ -227,21 +237,10 @@ func refuseBuilderlessEnv(ctx context.Context, client cmd.Client, namespace stri
 // builder pod onto out until ctx is cancelled. Purely best-effort: every
 // failure path retries after a poll interval and nothing is ever reported as
 // an error. SinceTime advances across reconnects so a re-established stream
-// does not re-dump lines already printed. The env identity is normally seeded
-// by the caller's startup read; when that read failed, it is resolved here
-// once (per tick until it succeeds) rather than on every reconnect.
-func streamBuilderLogs(ctx context.Context, client cmd.Client, out io.Writer, pkgNamespace, pkgName, envName, envNamespace string) {
+// does not re-dump lines already printed.
+func streamBuilderLogs(ctx context.Context, client cmd.Client, out io.Writer, envName, envNamespace string) {
 	since := metav1.Now()
 	for {
-		if envName == "" {
-			if pkg, err := client.FissionClientSet.CoreV1().Packages(pkgNamespace).Get(ctx, pkgName, metav1.GetOptions{}); err == nil {
-				envName = pkg.Spec.Environment.Name
-				envNamespace = pkg.Spec.Environment.Namespace
-				if envNamespace == "" {
-					envNamespace = pkgNamespace
-				}
-			}
-		}
 		if pod := findBuilderPod(ctx, client, envName, envNamespace); pod != nil {
 			sinceCopy := since
 			opts := &corev1.PodLogOptions{
