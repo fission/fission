@@ -14,6 +14,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	fcontroller "github.com/fission/fission/pkg/controller"
 )
 
 // A watch registered after election sees a changed object as
@@ -27,7 +29,7 @@ func registerWatch(ctx context.Context, mgr ctrl.Manager, obj client.Object, w *
 	if _, err := informer.AddEventHandler(w); err != nil {
 		return err
 	}
-	c, err := controller.New(name, mgr, controller.Options{Reconciler: r})
+	c, err := controller.New(fcontroller.Name(mgr, name), mgr, controller.Options{Reconciler: r})
 	if err != nil {
 		return err
 	}

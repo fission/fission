@@ -89,7 +89,7 @@ func RegisterAliasReconciler(mgr ctrl.Manager, logger logr.Logger) error {
 	}
 
 	b := builder.ControllerManagedBy(mgr).
-		Named("versioning-alias").
+		Named(controller.Name(mgr, "versioning-alias")).
 		For(&fv1.FunctionAlias{}, builder.WithPredicates(aliasPredicates...)).
 		Watches(&fv1.Function{}, handler.EnqueueRequestsFromMapFunc(r.mapFunctionToAliases), builder.WithPredicates(functionPredicates...)).
 		Watches(&fv1.FunctionVersion{}, handler.EnqueueRequestsFromMapFunc(r.mapVersionToAliases),

@@ -11,9 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/fission/fission/pkg/fetcher/client"
 	storageClient "github.com/fission/fission/pkg/storagesvc/client"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	v1 "k8s.io/api/core/v1"
@@ -34,7 +36,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/fission/fission/pkg/generated/clientset/versioned"
-	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/httpserver"
 	"github.com/fission/fission/pkg/utils/loggerfactory"
 	"github.com/fission/fission/pkg/utils/profile"
@@ -56,7 +57,6 @@ type FetcherTestSuite struct {
 	suite.Suite
 	mgr           *errgroup.Group
 	logger        logr.Logger
-	cancel        context.CancelFunc
 	framework     *framework.Framework
 	ctx           context.Context
 	cfgMapsDir    string
@@ -72,21 +72,35 @@ type FetcherTestSuite struct {
 }
 
 type specializeTestData struct {
-	throwError bool
+	throwError atomic.Bool
 }
 
 func (f *FetcherTestSuite) SetupSuite() {
 
-	var err error
 	f.envName = "test-pythondeploy"
 	const testEnvImage = "fission/python-env:latest"
 	const testBuilderImage = "fission/python-builder:latest"
 
 	f.logger = loggerfactory.GetLogger()
 	f.framework = framework.NewFramework()
-	f.mgr = &errgroup.Group{}
-	ctx, cancel := context.WithCancel(context.Background())
-	f.cancel = cancel
+	t := f.T()
+	f.cfgMapsDir = t.TempDir()
+	f.secretsDir = t.TempDir()
+	f.sharedVolDir = t.TempDir()
+	f.podInfoDir = t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(f.sharedVolDir, "hello.js"), []byte(testFileData), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(f.podInfoDir, "name"), []byte("test"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(f.podInfoDir, "namespace"), []byte("test-ns"), 0600))
+	parent, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	group, ctx := errgroup.WithContext(parent)
+	f.mgr = group
+	require.NoError(t, f.framework.Start(ctx))
+	t.Cleanup(func() {
+		cancel()
+		assert.NoError(t, group.Wait())
+		assert.NoError(t, f.framework.Stop())
+	})
 	f.ctx = ctx
 	f.specTestData = &specializeTestData{}
 
@@ -94,7 +108,7 @@ func (f *FetcherTestSuite) SetupSuite() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/specialize", func(w http.ResponseWriter, r *http.Request) {
 
-		if f.specTestData.throwError {
+		if f.specTestData.throwError.Load() {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -102,7 +116,7 @@ func (f *FetcherTestSuite) SetupSuite() {
 	})
 	mux.HandleFunc("/v2/specialize", func(w http.ResponseWriter, r *http.Request) {
 
-		if f.specTestData.throwError {
+		if f.specTestData.throwError.Load() {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -115,45 +129,18 @@ func (f *FetcherTestSuite) SetupSuite() {
 		return nil
 	})
 
-	err = f.createFetcherTestDirs()
-	require.NoError(f.T(), err, "error creating fetcher test dirs")
+	require.NoError(t, services.StartServices(ctx, f.framework, f.mgr))
 
-	// Mutate os.Args (the fetcher's flag input) BEFORE starting any service
-	// goroutines: controller-runtime managers read os.Args[0] via
-	// rest.DefaultKubernetesUserAgent, and an append here would race with
-	// them once StartServices has run.
-	os.Args = append(os.Args, "-secret-dir", f.secretsDir, "-cfgmap-dir", f.cfgMapsDir)
-	os.Args = append(os.Args, f.sharedVolDir)
-
-	err = f.framework.Start(ctx)
+	listener, err := f.framework.ListenAndRegister("fetcher")
 	require.NoError(f.T(), err)
-
-	err = services.StartServices(ctx, f.framework, f.mgr)
+	fetcherUrl, err := f.framework.GetServiceURL("fetcher")
 	require.NoError(f.T(), err)
-
-	defer func() {
-		if err != nil {
-			f.TearDownSuite()
-		}
-	}()
-
-	err = f.setupPodInfoMountDir()
-	require.NoError(f.T(), err)
-
-	freePort, err := utils.FindFreePort()
-	require.NoError(f.T(), err)
-
-	fetcherPort := strconv.Itoa(freePort)
-
-	fetcherUrl := "http://localhost:" + fetcherPort + "/"
-
 	profile.ProfileIfEnabled(ctx, f.logger, f.mgr)
 	f.mgr.Go(func() error {
-		err := app.Run(ctx, f.framework.ClientGen(), f.logger, f.mgr, fetcherPort, f.podInfoDir)
-		if err != nil {
-			f.logger.Error(err, "fetcher failed")
-		}
-		return nil
+		return app.Start(ctx, f.framework.ClientGen(), f.logger, f.mgr, app.Options{
+			Listener: listener, PodInfoMountDir: f.podInfoDir,
+			SecretDir: f.secretsDir, ConfigDir: f.cfgMapsDir, SharedDir: f.sharedVolDir,
+		})
 	})
 
 	// In-process e2e: server and client are in the same process, so the
@@ -187,6 +174,7 @@ func (f *FetcherTestSuite) SetupSuite() {
 		return false, nil
 	})
 
+	require.NoError(t, err, "waiting for the environment deployment")
 	f.storagesvcURL, err = f.framework.GetServiceURL("storagesvc")
 	require.NoError(f.T(), err, "error getting storage service URL: %w", err)
 
@@ -460,7 +448,7 @@ func (f *FetcherTestSuite) TestFetcherSpecialize() {
 	require.NoError(f.T(), err)
 
 	// set throwError to true to test for error case
-	f.specTestData.throwError = true
+	f.specTestData.throwError.Store(true)
 
 	err = f.fetcherClient.Specialize(f.ctx, &fetcher.FunctionSpecializeRequest{
 		FetchReq: fetcher.FunctionFetchRequest{
@@ -512,90 +500,6 @@ func (f *FetcherTestSuite) TearDownSuite() {
 	})
 	require.NoError(f.T(), err)
 
-	f.cancel()
-
-	_ = f.mgr.Wait()
-	err = f.framework.Stop()
-	require.NoError(f.T(), err, "error stopping framework")
-
-	err = os.RemoveAll(f.sharedVolDir)
-	require.NoError(f.T(), err, "error removing fetcher shared vol directory")
-
-	err = os.RemoveAll(f.cfgMapsDir)
-	require.NoError(f.T(), err, "error removing fetcher cfgMaps directory")
-
-	err = os.RemoveAll(f.secretsDir)
-	require.NoError(f.T(), err, "error removing fetcher secrets vol directory")
-}
-
-func (f *FetcherTestSuite) createFetcherTestDirs() error {
-
-	cfgMapsDir, err := os.MkdirTemp("/tmp", "fetcher-cfgmaps")
-	if err != nil {
-		return fmt.Errorf("error creating temp directory for config maps: %w", err)
-	}
-
-	f.cfgMapsDir = cfgMapsDir
-
-	secretsDir, err := os.MkdirTemp("/tmp", "fetcher-secrets")
-	if err != nil {
-		return fmt.Errorf("error creating temp directory for config maps: %w", err)
-	}
-
-	f.secretsDir = secretsDir
-
-	shareVolDir, err := os.MkdirTemp("/tmp", "fetcher-shared")
-	if err != nil {
-		return fmt.Errorf("error creating temp directory for config maps: %w", err)
-	}
-	f.sharedVolDir = shareVolDir
-
-	file, err := os.Create(shareVolDir + "/hello.js")
-	if err != nil {
-		return fmt.Errorf("error creating test file in shared volume directory: %w", err)
-	}
-	defer file.Close()
-
-	_, err = file.Write([]byte(testFileData))
-	if err != nil {
-		return fmt.Errorf("error writing data to test file in shared volume directory: %w", err)
-	}
-
-	return nil
-}
-
-func (f *FetcherTestSuite) setupPodInfoMountDir() error {
-
-	podInfoDir, err := os.MkdirTemp("/tmp", "fetcher-pod-info")
-	if err != nil {
-		return fmt.Errorf("error creating temp directory for fetcher pod info: %w", err)
-	}
-
-	f.podInfoDir = podInfoDir
-
-	podNameFile, err := os.Create(podInfoDir + "/name")
-	if err != nil {
-		return fmt.Errorf("error creating name file in fetcher pod info directory: %w", err)
-	}
-	defer podNameFile.Close()
-
-	_, err = podNameFile.Write([]byte("test"))
-	if err != nil {
-		return fmt.Errorf("error writing data in name file in fetcher pod info directory: %w", err)
-	}
-
-	podNamespaceFile, err := os.Create(podInfoDir + "/namespace")
-	if err != nil {
-		return fmt.Errorf("error creating namespace file in fetcher pod info directory: %w", err)
-	}
-	defer podNamespaceFile.Close()
-
-	_, err = podNamespaceFile.Write([]byte("test-ns"))
-	if err != nil {
-		return fmt.Errorf("error writing data in namespace file in fetcher pod info directory: %w", err)
-	}
-
-	return nil
 }
 
 func getArchiveIDFromURL(archiveDownloadURL string) (string, error) {

@@ -33,6 +33,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/controller"
 	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/pkg/executor/cms"
 	"github.com/fission/fission/pkg/executor/envreconciler"
@@ -389,7 +390,7 @@ func StartExecutor(ctx context.Context, clientGen crd.ClientGeneratorInterface, 
 
 	metricsBind := httpserver.BindAddrFromEnv("METRICS_ADDR", svcinfo.PortMetrics)
 
-	crMgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+	crMgr, err := controller.NewManager(ctx, restConfig, ctrl.Options{
 		Scheme: executorScheme,
 		// Scope the cache to the executor's watched namespaces (builder +
 		// function + default + resource), matching the informers it replaces.

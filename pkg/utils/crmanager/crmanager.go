@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	"github.com/fission/fission/pkg/controller"
 	"github.com/fission/fission/pkg/crd"
 	"github.com/fission/fission/pkg/generated/clientset/versioned/scheme"
 	"github.com/fission/fission/pkg/tenant"
@@ -47,7 +48,7 @@ func NewTriggerManager(ctx context.Context, clientGen crd.ClientGeneratorInterfa
 	if err := crd.WaitForFunctionCRDs(ctx, logger, fissionClient); err != nil {
 		return nil, fmt.Errorf("error waiting for CRDs: %w", err)
 	}
-	return NewLeaderElected(restConfig, lockName, logger, hooks...)
+	return NewLeaderElectedWithContext(ctx, restConfig, lockName, logger, hooks...)
 }
 
 // NewLeaderElected builds a Manager whose only job is native leader election.
@@ -59,8 +60,13 @@ func NewTriggerManager(ctx context.Context, clientGen crd.ClientGeneratorInterfa
 // subsystem. On losing the lease the Manager stops, so the pod exits and
 // rejoins as a standby.
 func NewLeaderElected(restConfig *rest.Config, lockName string, logger logr.Logger, hooks ...func() bool) (ctrl.Manager, error) {
+	return NewLeaderElectedWithContext(context.Background(), restConfig, lockName, logger, hooks...)
+}
+
+// NewLeaderElectedWithContext passes the control plane's name scope to the manager.
+func NewLeaderElectedWithContext(ctx context.Context, restConfig *rest.Config, lockName string, logger logr.Logger, hooks ...func() bool) (ctrl.Manager, error) {
 	enabled, _ := strconv.ParseBool(os.Getenv("LEADER_ELECTION_ENABLED"))
-	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+	mgr, err := controller.NewManager(ctx, restConfig, ctrl.Options{
 		Scheme:                        scheme.Scheme,
 		Metrics:                       metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress:        "0",

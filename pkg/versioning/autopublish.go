@@ -86,7 +86,7 @@ func RegisterAutoPublishReconciler(mgr ctrl.Manager, logger logr.Logger, clients
 	}
 
 	b := builder.ControllerManagedBy(mgr).
-		Named("versioning-autopublish").
+		Named(controller.Name(mgr, "versioning-autopublish")).
 		For(&fv1.Function{}, builder.WithPredicates(fnPredicates...)).
 		Watches(&fv1.Package{}, handler.EnqueueRequestsFromMapFunc(r.mapPackageToFunctions),
 			builder.WithPredicates(pkgPredicates...))

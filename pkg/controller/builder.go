@@ -50,7 +50,7 @@ func RegisterWithConcurrency(mgr ctrl.Manager, obj client.Object, reconciler rec
 func RegisterWithPredicates(mgr ctrl.Manager, obj client.Object, reconciler reconcile.Reconciler, name string, maxConcurrent int, predicates ...predicate.Predicate) error {
 	b := builder.ControllerManagedBy(mgr).
 		For(obj, builder.WithPredicates(predicates...)).
-		Named(name)
+		Named(Name(mgr, name))
 	if maxConcurrent > 0 {
 		b = b.WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: maxConcurrent})
 	}

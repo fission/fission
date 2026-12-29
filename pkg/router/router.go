@@ -650,7 +650,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	metricsBind := httpserver.BindAddrFromEnv("METRICS_ADDR", svcinfo.PortMetrics)
 
 	shutdownTimeout := routerManagerTimeout()
-	crMgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+	crMgr, err := controller.NewManager(ctx, restConfig, ctrl.Options{
 		GracefulShutdownTimeout: &shutdownTimeout,
 		Scheme:                  routerScheme,
 		// Scope the shared cache to the Fission-watched namespaces. The
