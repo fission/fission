@@ -8,13 +8,16 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/fission/fission/pkg/buildermgr"
+	"github.com/fission/fission/pkg/controller"
 	"github.com/fission/fission/pkg/executor"
 	eclient "github.com/fission/fission/pkg/executor/client"
+	"github.com/fission/fission/pkg/fission-cli/cmd"
 	"github.com/fission/fission/pkg/kubewatcher"
 	"github.com/fission/fission/pkg/mqtrigger"
 	"github.com/fission/fission/pkg/router"
@@ -26,7 +29,12 @@ import (
 	"github.com/fission/fission/test/e2e/framework"
 )
 
+var controlPlanes atomic.Uint64
+
 func StartServices(ctx context.Context, f *framework.Framework, mgr *errgroup.Group) error {
+	ctx = controller.WithNameScope(ctx, fmt.Sprintf("envtest-%d", controlPlanes.Add(1)))
+	// Commands in a new suite must not use the previous API server.
+	cmd.ResetClientsetForTest()
 	// This harness runs several controller-runtime managers (webhook, executor,
 	// router, ...) in ONE process, so set controller-runtime's global logger once
 	// here — the entrypoint — rather than in each subsystem's Start (which would

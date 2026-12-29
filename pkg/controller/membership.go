@@ -88,7 +88,7 @@ func RegisterTenantScopedWithPredicates(mgr ctrl.Manager, obj client.Object, rec
 func RegisterTenantScopedWithRawSources(mgr ctrl.Manager, obj client.Object, reconciler reconcile.Reconciler, name string, maxConcurrent int, srcs []source.TypedSource[reconcile.Request], predicates ...predicate.Predicate) error {
 	b := builder.ControllerManagedBy(mgr).
 		For(obj, builder.WithPredicates(tenantScopedPredicates(predicates)...)).
-		Named(name)
+		Named(Name(mgr, name))
 	for _, src := range srcs {
 		b = b.WatchesRawSource(src)
 	}

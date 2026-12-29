@@ -264,7 +264,7 @@ func RegisterRetentionGCReconciler(mgr ctrl.Manager, logger logr.Logger, clients
 	}
 
 	b := builder.ControllerManagedBy(mgr).
-		Named("versioning-retentiongc").
+		Named(controller.Name(mgr, "versioning-retentiongc")).
 		For(&fv1.Function{}, builder.WithPredicates(fnPredicates...)).
 		Watches(&fv1.FunctionVersion{}, handler.EnqueueRequestsFromMapFunc(r.mapVersionToFunction),
 			builder.WithPredicates(versionPredicates...)).

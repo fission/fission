@@ -100,7 +100,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	metricsBind := httpserver.BindAddrFromEnv("METRICS_ADDR", svcinfo.PortMetrics)
 	healthBind := httpserver.BindAddrFromEnv("HEALTH_PROBE_ADDR", svcinfo.PortHealthProbe)
 
-	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+	mgr, err := controller.NewManager(ctx, restConfig, ctrl.Options{
 		Scheme: scheme.Scheme,
 		// Scope the shared cache to the Fission-watched namespaces. The
 		// Environment/Package reconcilers read through this cache, and the

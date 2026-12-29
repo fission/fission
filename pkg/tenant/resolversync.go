@@ -147,6 +147,6 @@ func AddResolverSync(mgr ctrl.Manager, hooks ...func() (pending bool)) error {
 	r := &ResolverSyncReconciler{client: mgr.GetClient(), resolver: utils.DefaultNSResolver(), hooks: hooks}
 	return builder.ControllerManagedBy(mgr).
 		For(&fv1.FissionTenant{}, builder.WithPredicates(resolverSyncPredicate())).
-		Named("fission-resolver-sync").
+		Named(controller.Name(mgr, "fission-resolver-sync")).
 		Complete(r)
 }

@@ -91,7 +91,7 @@ func StartScalerManager(ctx context.Context, clientGen crd.ClientGeneratorInterf
 	// reproducing the per-namespace informers this subsystem used before and
 	// keeping RBAC unchanged. A distinct lock name keeps this leader election
 	// independent of the --mqt subsystem's ("fission-mqtrigger").
-	crMgr, err := crmanager.NewLeaderElected(restConfig, "fission-mqt-keda-scaler", logger)
+	crMgr, err := crmanager.NewLeaderElectedWithContext(ctx, restConfig, "fission-mqt-keda-scaler", logger)
 	if err != nil {
 		return err
 	}

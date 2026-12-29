@@ -352,7 +352,7 @@ func RegisterReconciler(mgr ctrl.Manager, logger logr.Logger, executorTypes map[
 		r.tenants = utils.DefaultNSResolver()
 	}
 	b := builder.ControllerManagedBy(mgr).
-		Named("executor-function").
+		Named(controller.Name(mgr, "executor-function")).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: funcReconcileConcurrency}).
 		For(&fv1.Function{}, builder.WithPredicates(functionWatch(r.tenants))).
 		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(ownedObjectToFunction),
