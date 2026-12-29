@@ -31,7 +31,7 @@ func TestSpecializationReplay(t *testing.T) {
 		name     string
 		attempts int
 	}{
-		{"dial", 2}, {"prepare", 2}, {"reset", 1}, {"runtime", 1}, {"rate limited", 1}, {"redirect", 1}, {"connected", 1}, {"fetch", 2}, {"upload", 2},
+		{"dial", 2}, {"prepare", 2}, {"reset", 1}, {"runtime", 1}, {"rate limited", 1}, {"redirect", 1}, {"upgrade", 1}, {"accepted", 1}, {"connected", 1}, {"fetch", 2}, {"upload", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -58,7 +58,14 @@ func TestSpecializationReplay(t *testing.T) {
 						resp.Header.Set("X-Fission-Specialize-Retry", "before-load")
 					case "reset":
 						return nil, syscall.ECONNRESET
+					case "upgrade":
+						resp.StatusCode = http.StatusSwitchingProtocols
+						resp.Header.Set(fetcher.SpecializeRetryHeader, fetcher.RetryBeforeLoad)
+					case "accepted":
+						resp.StatusCode = http.StatusAccepted
+						resp.Header.Set(fetcher.SpecializeRetryHeader, fetcher.RetryBeforeLoad)
 					case "redirect":
+						resp.Header.Set(fetcher.SpecializeRetryHeader, fetcher.RetryBeforeLoad)
 						resp.StatusCode = 307
 						resp.Header.Set("Location", "/other")
 					case "rate limited":

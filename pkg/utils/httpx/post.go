@@ -8,8 +8,13 @@ package httpx
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptrace"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -19,30 +24,53 @@ import (
 	"github.com/fission/fission/pkg/error/network"
 )
 
-// PostWithConnRetry POSTs body to url, retrying on connection-refused / dial /
-// connection-reset (or premature-EOF) errors with the same exponential backoff
-// the in-cluster specialize path uses — for talking to a server that may not
-// have finished starting (e.g. an env container's /v2/specialize right after
-// the container turns ready, or one reached through Docker's port-proxy which
-// accepts the connection before the in-container server is listening). It
-// returns nil on a 2xx response and the last error otherwise. The request must
-// be idempotent, since a reset/EOF may occur after the server received it.
-// onAttempt, when non-nil, is called before each attempt (used to emit an OTel
-// span event in-cluster).
+// SpecializationDialFailure identifies failures before a connection was made.
+// HTTP clients wrap the operation in a URL error. A reset or premature EOF
+// can follow a successful POST and must not trigger another load.
+func SpecializationDialFailure(err error) bool {
+	if op, ok := errors.AsType[*net.OpError](err); ok {
+		return op.Op == "dial"
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// LoadResult consumes a runtime response without environment injection.
+// An upgrade does not confirm a load. Accepted means the work may still
+// be pending, and the runtime protocol has no operation to poll for it.
+func LoadResult(resp *http.Response) (int, error) {
+	if resp.StatusCode >= 300 {
+		return resp.StatusCode, ferror.MakeErrorFromHTTP(resp)
+	}
+	resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode == http.StatusAccepted {
+		return http.StatusBadGateway, fmt.Errorf("runtime did not confirm specialization (HTTP %d)", resp.StatusCode)
+	}
+	return resp.StatusCode, nil
+}
+
+// PostWithConnRetry submits a runtime load. Only retry a failed dial.
+// A redirect, reset or lost response can follow a successful load.
+// onAttempt records each attempt in the caller's trace.
 func PostWithConnRetry(ctx context.Context, client *http.Client, url, contentType string, body []byte, logger logr.Logger, maxRetries int, onAttempt func()) error {
-	var err error
+	direct := *client
+	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
 	for i := range maxRetries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if onAttempt != nil {
 			onAttempt()
 		}
-		var resp *http.Response
-		resp, err = ctxhttp.Post(ctx, client, url, contentType, bytes.NewReader(body))
-		if err == nil && resp.StatusCode < 300 {
-			resp.Body.Close()
+		resp, err := ctxhttp.Post(ctx, &direct, url, contentType, bytes.NewReader(body))
+		if err == nil {
+			if _, err := LoadResult(resp); err != nil {
+				return fmt.Errorf("post %s: %w", url, err)
+			}
 			return nil
 		}
-
-		if isStartupConnError(err) && i < maxRetries-1 {
+		if !connected.Load() && SpecializationDialFailure(err) && i < maxRetries-1 {
 			logger.Error(network.Adapter(err), "error connecting, retrying", "url", url)
 			if berr := backoff(ctx, i); berr != nil {
 				return fmt.Errorf("post %s: %w", url, berr)
@@ -50,36 +78,49 @@ func PostWithConnRetry(ctx context.Context, client *http.Client, url, contentTyp
 			continue
 		}
 
-		if err == nil {
-			err = ferror.MakeErrorFromHTTP(resp)
-		}
 		return fmt.Errorf("post %s: %w", url, err)
 	}
-	return fmt.Errorf("post %s after %d retries: %w", url, maxRetries, err)
+	return fmt.Errorf("post %s: no attempts configured", url)
 }
 
-// WaitReady polls url with GET until the server returns any HTTP response (i.e.
-// it is up), retrying the same connection-level failures as PostWithConnRetry
-// while the server starts. Used to gate a server that has no specialize/load call
-// to drive readiness (e.g. a container-executor function's own image).
+// WaitReady polls the container URL until it returns any HTTP response.
 func WaitReady(ctx context.Context, client *http.Client, url string, maxRetries int) error {
-	var err error
+	return waitHTTP(ctx, client, url, http.MethodGet, maxRetries)
+}
+
+// WaitForRuntime probes the server itself before sending a non-idempotent
+// load through Docker's port proxy. The proxy can accept TCP and then reset
+// the connection before the runtime starts. Even a 405 or 501 proves that
+// the HTTP server is listening.
+func WaitForRuntime(ctx context.Context, client *http.Client, url string, maxRetries int) error {
+	direct := *client
+	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return waitHTTP(ctx, &direct, url, http.MethodOptions, maxRetries)
+}
+
+func waitHTTP(ctx context.Context, client *http.Client, url, method string, maxRetries int) error {
 	for i := range maxRetries {
-		var resp *http.Response
-		resp, err = ctxhttp.Get(ctx, client, url)
+		req, err := http.NewRequestWithContext(ctx, method, url, nil)
+		if err != nil {
+			return err
+		}
+		if method == http.MethodOptions {
+			req.URL.Path = "*"
+		}
+		resp, err := client.Do(req)
 		if err == nil {
 			resp.Body.Close()
 			return nil
 		}
 		if isStartupConnError(err) && i < maxRetries-1 {
 			if berr := backoff(ctx, i); berr != nil {
-				return fmt.Errorf("get %s: %w", url, berr)
+				return fmt.Errorf("%s %s: %w", method, url, berr)
 			}
 			continue
 		}
-		return fmt.Errorf("get %s: %w", url, err)
+		return fmt.Errorf("%s %s: %w", method, url, err)
 	}
-	return fmt.Errorf("get %s after %d retries: %w", url, maxRetries, err)
+	return fmt.Errorf("%s %s: no attempts configured", method, url)
 }
 
 // isStartupConnError reports whether err is the kind of connection-level failure

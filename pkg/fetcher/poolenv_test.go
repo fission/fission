@@ -77,3 +77,14 @@ func TestPoolEnv(t *testing.T) {
 	_, err = f.resolvePoolEnv(t.Context(), load, sources)
 	require.Error(t, err)
 }
+
+func TestRejectUpgradeBeforeReading(t *testing.T) {
+	t.Parallel()
+	body := readChunk(func([]byte) (int, error) {
+		t.Fatal("unexpected read from upgraded runtime connection")
+		return 0, io.EOF
+	})
+	status, err := checkEnvAck(&http.Response{StatusCode: http.StatusSwitchingProtocols, Body: io.NopCloser(body)})
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadGateway, status)
+}

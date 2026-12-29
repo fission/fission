@@ -31,7 +31,7 @@ func TestSpecializeRetryProtocol(t *testing.T) {
 		name   string
 		status int
 	}{
-		{"success", 200}, {"runtime unavailable", 503}, {"lost response", 0},
+		{"success", 200}, {"accepted", 202}, {"upgrade", 101}, {"runtime unavailable", 503}, {"lost response", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

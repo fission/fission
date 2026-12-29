@@ -208,10 +208,13 @@ What matched the design, and the two deviations worth recording:
   Importing `pkg/fetcher` (and its `config` subpackage) into the CLI pulls a heavy server-side dependency tree into the `fission` binary for one four-field struct.
   Instead `run_local.go` carries a local `loadRequest` wire struct with the identical JSON tags, and `TestLoadRequestWireContract` asserts byte-for-byte JSON parity against `fetcher.FunctionLoadRequest` (the test file may import `fetcher`; the production code may not).
   This is the contract-regression guard the design called for, realized as a JSON-parity test rather than a direct call.
-- **The shared retry helper had to be broadened for the Docker port-proxy race.**
-  Phase 0 factored `loadOnlySpecialize`'s connect-refused retry into `httpx.PostWithConnRetry`.
-  Against a real container this was insufficient: Docker's userland proxy binds the published host port the instant the container starts, so the specialize dial *connects* (no connection-refused) but the proxy severs it with an `EOF`/reset until the in-container server is actually listening.
-  The retry predicate now also covers connection-reset/premature-EOF (`network.Error.IsConnResetError`), which is a genuine robustness improvement for the in-cluster path too (a freshly-Ready pod can reset early connections the same way); specialize is idempotent, so retrying on a reset is safe.
+- **Probe the Docker port proxy before loading code.**
+  Docker can accept TCP connections on the published port before the runtime starts.
+  A connection can then close with a reset or premature EOF.
+  The CLI retries an `OPTIONS *` probe until the server gives an HTTP response.
+  After the specialization POST reaches the runtime, a reset can also mean that only the response was lost.
+  The CLI and image-volume executor retry only failed dials and reject redirects.
+  An HTTP upgrade or a 202 response does not confirm that the runtime finished loading code.
 
 Files: `pkg/fission-cli/cmd/function/{run.go,run_local.go,run_test.go,run_local_docker_test.go}`, the `httpx.PostWithConnRetry` helper + `network.Error.IsConnResetError`, two new flags (`--env-version`, `--keep`) plus reused `--executor`/`--port`/`--code`/`--env`/`--image`, and the `run-local` command registration.
 The Docker e2e (`run_local_docker_test.go`) is gated behind `FISSION_RUN_DOCKER_TESTS=1` so it never runs in default CI; the unit flow test (`TestRunLocalFlow`) exercises specialize + invoke end-to-end through the real `httpx`/`DoHTTPRequest` code with only the container engine faked.

@@ -1053,11 +1053,11 @@ func (fetcher *Fetcher) loadWithEnv(ctx context.Context, loadReq FunctionLoadReq
 			if values != nil {
 				return checkEnvAck(resp)
 			}
-			if resp.StatusCode < 300 {
-				resp.Body.Close()
-				return resp.StatusCode, nil
+			code, err := httpx.LoadResult(resp)
+			if err != nil {
+				return code, fmt.Errorf("error specializing function pod: %w", err)
 			}
-			return resp.StatusCode, fmt.Errorf("error specializing function pod: %w", ferror.MakeErrorFromHTTP(resp))
+			return code, nil
 		}
 		if cause := context.Cause(ctx); cause != nil {
 			return http.StatusInternalServerError, fmt.Errorf("error specializing function pod: %w", cause)

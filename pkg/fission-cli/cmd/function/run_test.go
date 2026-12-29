@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -979,4 +980,33 @@ func TestParseMountFlagsPathsMatchClusterRules(t *testing.T) {
 	sub, err := fv1.ObjectSubPath("app/creds", "default", "s")
 	require.NoError(t, err)
 	assert.Equal(t, "app/creds", sub)
+}
+
+func TestSpecializeThroughStartingProxy(t *testing.T) {
+	t.Parallel()
+	var probes, loads atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			assert.Equal(t, "*", r.RequestURI)
+			if probes.Add(1) == 1 {
+				panic(http.ErrAbortHandler)
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v2/specialize", r.URL.Path)
+		loads.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Config.DisableGeneralOptionsHandler = true
+	srv.Start()
+	t.Cleanup(srv.Close)
+	addr, ok := srv.Listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, specialize(ctx, runConfig{envVersion: 2}, addr.Port))
+	assert.EqualValues(t, 2, probes.Load())
+	assert.EqualValues(t, 1, loads.Load())
 }
