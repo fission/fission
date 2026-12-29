@@ -35,14 +35,14 @@ func SpecializationDialFailure(err error) bool {
 }
 
 // LoadResult consumes a runtime response without environment injection.
-// An upgrade does not confirm a load. Accepted means the work may still
-// be pending, and the runtime protocol has no operation to poll for it.
+// The Node.js runtime returns 202 after installing the function. Preserve
+// all 2xx replies for this protocol, but reject protocol upgrades.
 func LoadResult(resp *http.Response) (int, error) {
 	if resp.StatusCode >= 300 {
 		return resp.StatusCode, ferror.MakeErrorFromHTTP(resp)
 	}
 	resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode == http.StatusAccepted {
+	if resp.StatusCode < http.StatusOK {
 		return http.StatusBadGateway, fmt.Errorf("runtime did not confirm specialization (HTTP %d)", resp.StatusCode)
 	}
 	return resp.StatusCode, nil

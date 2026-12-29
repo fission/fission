@@ -83,7 +83,7 @@ func TestSpecializePostOutcome(t *testing.T) {
 		{"redirect", http.StatusTemporaryRedirect, false},
 		{"redirect to get", http.StatusFound, false},
 		{"upgrade", http.StatusSwitchingProtocols, false},
-		{"accepted", http.StatusAccepted, false},
+		{"node loaded", http.StatusAccepted, true},
 		{"complete", http.StatusNoContent, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

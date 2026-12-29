@@ -31,7 +31,7 @@ func TestSpecializeRetryProtocol(t *testing.T) {
 		name   string
 		status int
 	}{
-		{"success", 200}, {"accepted", 202}, {"upgrade", 101}, {"runtime unavailable", 503}, {"lost response", 0},
+		{"success", 200}, {"node loaded", 202}, {"upgrade", 101}, {"runtime unavailable", 503}, {"lost response", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -75,7 +75,7 @@ func TestSpecializeRetryProtocol(t *testing.T) {
 			})
 			assert.EqualValues(t, 2, requests.Load())
 			assert.EqualValues(t, 1, loads.Load())
-			if tc.status == 200 {
+			if tc.status == http.StatusOK || tc.status == http.StatusAccepted {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)

@@ -29,18 +29,18 @@ Dial ==
 
 Reply ==
     /\ phase = "sent"
-    /\ outcome' \in {"lost","redirect","upgrade","accepted","complete","error"}
+    /\ outcome' \in {"lost","redirect","upgrade","node202","complete","error"}
     /\ LET replay == (outcome' = "lost" /\ ~DialOnly)
                    \/ (outcome' = "redirect" /\ ~NoRedirect)
        IN phase' = IF replay /\ tries < 2 THEN "dial" ELSE "stop"
-    /\ ready' = (outcome' = "complete" \/
-                 (~RequireCompletion /\ outcome' \in {"upgrade","accepted"}))
+    /\ ready' = (outcome' \in {"complete","node202"} \/
+                 (~RequireCompletion /\ outcome' = "upgrade"))
     /\ UNCHANGED <<path, tries, loads, probed>>
 
 Next == Probe \/ Dial \/ Reply
 AtMostOneLoad == loads <= 1
-Confirmed == ready => outcome = "complete" /\ loads = 1
-AcceptSuccess == outcome = "complete" => ready
+Confirmed == ready => outcome \in {"complete","node202"} /\ loads = 1
+AcceptSuccess == outcome \in {"complete","node202"} => ready
 ProbeBeforeLoad == path = "local" /\ loads > 0 => probed
 RecoverProbe == path = "local" /\ phase = "stop" /\ ~probed => tries = 2
 =========================================================================

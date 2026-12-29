@@ -214,7 +214,9 @@ What matched the design, and the two deviations worth recording:
   The CLI retries an `OPTIONS *` probe until the server gives an HTTP response.
   After the specialization POST reaches the runtime, a reset can also mean that only the response was lost.
   The CLI and image-volume executor retry only failed dials and reject redirects.
-  An HTTP upgrade or a 202 response does not confirm that the runtime finished loading code.
+  The ordinary runtime protocol accepts 2xx, including the Node.js runtime’s 202 after it installs the function.
+  An HTTP upgrade does not confirm a load.
+  Environment injection uses a separate protocol with an explicit acknowledgment.
 
 Files: `pkg/fission-cli/cmd/function/{run.go,run_local.go,run_test.go,run_local_docker_test.go}`, the `httpx.PostWithConnRetry` helper + `network.Error.IsConnResetError`, two new flags (`--env-version`, `--keep`) plus reused `--executor`/`--port`/`--code`/`--env`/`--image`, and the `run-local` command registration.
 The Docker e2e (`run_local_docker_test.go`) is gated behind `FISSION_RUN_DOCKER_TESTS=1` so it never runs in default CI; the unit flow test (`TestRunLocalFlow`) exercises specialize + invoke end-to-end through the real `httpx`/`DoHTTPRequest` code with only the container engine faked.

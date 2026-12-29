@@ -1021,7 +1021,9 @@ A Docker proxy can accept a connection before the runtime listens.
 Only a server-wide OPTIONS probe can retry after a lost reply during that startup window.
 A failed dial can retry a load, but a delivered request can already have taken effect.
 The model checks one invocation with two attempts per stage.
-Negative controls skip the probe, stop after a probe failure, replay a lost or redirected request, or accept an incomplete response.
+Negative controls skip the probe, stop after a probe failure, replay a lost or redirected request, or accept an HTTP upgrade.
+The ordinary Node.js runtime confirms an installed function with 202.
+The model excludes environment injection, which requires a separate acknowledgment.
 Independent callers and retries inside intermediaries are outside this model.
 
 `specializeretry` follows one executor request through at most two fetcher attempts.

@@ -2,4 +2,4 @@ directload-probe:ProbeBeforeLoad
 directload-startup:RecoverProbe
 directload-lost:AtMostOneLoad
 directload-redirect:AtMostOneLoad
-directload-accepted:Confirmed
+directload-upgrade:Confirmed
