@@ -25,9 +25,10 @@ import (
 )
 
 type Framework struct {
-	env    *envtest.Environment
-	config *rest.Config
-	logger logr.Logger
+	env             *envtest.Environment
+	webhookListener net.Listener
+	config          *rest.Config
+	logger          logr.Logger
 	// reg maps service names to their local TCP addresses; dialing a
 	// registered name blocks until the backend accepts, so readiness
 	// waits happen inside the dial instead of in caller poll loops, and
@@ -36,29 +37,7 @@ type Framework struct {
 	reg *portless.Registry
 }
 
-func NewWebhookOptions() (*envtest.WebhookInstallOptions, error) {
-	_, filename, _, _ := runtime.Caller(0) //nolint
-	root := filepath.Dir(filename)
-
-	// LocalServingPort deliberately unset: PrepWithoutInstalling assigns it
-	// via controller-runtime's addr.Suggest, whose lock file coordinates other
-	// envtest processes but does not reserve a socket with the kernel.
-	options := &envtest.WebhookInstallOptions{
-		LocalServingHost: "localhost",
-		Paths:            []string{filepath.Join(root, "webhook-manifest.yaml")},
-	}
-	err := options.PrepWithoutInstalling()
-	if err != nil {
-		return nil, fmt.Errorf("error preparing webhook install options: %w", err)
-	}
-	return options, nil
-}
-
 func NewFramework() *Framework {
-	webhookOptions, err := NewWebhookOptions()
-	if err != nil {
-		panic(err)
-	}
 	_, filename, _, _ := runtime.Caller(0) //nolint
 	root := filepath.Dir(filename)
 	crdPath := filepath.Join(root, "..", "..", "..", "crds", "v1")
@@ -71,7 +50,10 @@ func NewFramework() *Framework {
 			CRDInstallOptions: envtest.CRDInstallOptions{
 				MaxTime: 60 * time.Second,
 			},
-			WebhookInstallOptions: *webhookOptions,
+			WebhookInstallOptions: envtest.WebhookInstallOptions{
+				LocalServingHost: "127.0.0.1",
+				Paths:            []string{filepath.Join(root, "webhook-manifest.yaml")},
+			},
 			BinaryAssetsDirectory: os.Getenv("KUBEBUILDER_ASSETS"),
 		},
 		// Strict (the v0.2 default): only registered service names may be
@@ -86,9 +68,13 @@ func (f *Framework) GetEnv() *envtest.Environment {
 }
 
 func (f *Framework) Start(ctx context.Context) error {
+	if err := f.bindWebhook(ctx); err != nil {
+		return err
+	}
 	var err error
 	f.config, err = f.env.Start()
 	if err != nil {
+		_ = f.webhookListener.Close()
 		return fmt.Errorf("error starting test env: %w", err)
 	}
 	return nil
@@ -108,6 +94,10 @@ func (f *Framework) ClientGen() *crd.ClientGenerator {
 
 func (f *Framework) Stop() error {
 	f.logger.Info("Stopping test env")
+	// Some consumers start envtest without starting the service managers.
+	if f.webhookListener != nil {
+		_ = f.webhookListener.Close()
+	}
 	if err := f.reg.Close(); err != nil {
 		f.logger.Error(err, "error closing portless registry")
 	}
@@ -119,7 +109,7 @@ func (f *Framework) Stop() error {
 }
 
 // RegisterService names a locally-bound service in the portless registry by
-// port (used for the envtest webhook, whose port controller-runtime assigns).
+// port (used for the envtest webhook, whose socket is bound before envtest starts).
 // The service may still be starting: dials through the registry (WaitReady)
 // retry until the port accepts (and any route health check passes).
 func (f *Framework) RegisterService(name string, port int, opts ...portless.RouteOption) error {

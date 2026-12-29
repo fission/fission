@@ -11,7 +11,6 @@ import (
 
 	"golang.org/x/sync/errgroup"
 	ctrl "sigs.k8s.io/controller-runtime"
-	cnwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/fission/fission/pkg/buildermgr"
 	"github.com/fission/fission/pkg/executor"
@@ -60,18 +59,13 @@ func StartServices(ctx context.Context, f *framework.Framework, mgr *errgroup.Gr
 	env := f.GetEnv()
 	webhookPort := env.WebhookInstallOptions.LocalServingPort
 	runService("webhook", func() error {
-		return webhook.Start(ctx, f.ClientGen(), f.Logger(), cnwebhook.Options{
-			Port:    webhookPort,
-			CertDir: env.WebhookInstallOptions.LocalServingCertDir,
-		})
+		return webhook.StartWithServer(ctx, f.ClientGen(), f.Logger(), f.WebhookServer())
 	})
 	// Webhook readiness must prove a completed TLS handshake, not just a TCP
 	// accept — envtest's CRD installs go through this server immediately after.
 	if err := f.RegisterService("webhook", webhookPort, framework.WithTLSReadyCheck()); err != nil {
 		return err
 	}
-	// envtest chose a port before the webhook opened its socket. Wait for
-	// TLS before another service can claim that port with Listen(":0").
 	if err := f.WaitReady(ctx, "webhook"); err != nil {
 		return fmt.Errorf("waiting for webhook TLS readiness: %w", err)
 	}

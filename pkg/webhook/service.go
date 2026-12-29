@@ -32,6 +32,12 @@ type WebhookInjector interface {
 }
 
 func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger logr.Logger, options webhook.Options) (err error) {
+	return StartWithServer(ctx, clientGen, logger, webhook.NewServer(options))
+}
+
+// StartWithServer registers the same admission handlers for production and envtest.
+// The test harness supplies a server with an already bound listener.
+func StartWithServer(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger logr.Logger, server webhook.Server) error {
 	wLogger := logger.WithName("webhook")
 
 	metricsAddr := httpserver.BindAddrFromEnv("METRICS_ADDR", svcinfo.PortMetrics)
@@ -40,7 +46,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		Metrics: metricsserver.Options{
 			BindAddress: metricsAddr,
 		},
-		WebhookServer: webhook.NewServer(options),
+		WebhookServer: server,
 		Logger:        wLogger,
 	}
 	restConfig, err := clientGen.GetRestConfig()
