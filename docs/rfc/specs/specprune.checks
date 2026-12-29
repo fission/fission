@@ -1,0 +1,6 @@
+specprune-adopt:ForeignSafe
+specprune-empty:EmptySafe
+specprune-replace:KeepReplacement
+specprune-transfer:KeepTransferred
+specprune-dry:PreviewOnly
+specprune-refresh:KeepTransferred

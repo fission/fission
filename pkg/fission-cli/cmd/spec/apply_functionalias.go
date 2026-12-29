@@ -102,8 +102,8 @@ func applyFunctionAliases(ctx context.Context, fclient cmd.Client, fr *FissionRe
 			}
 			return &n.ObjectMeta, nil
 		},
-		delete: func(ctx context.Context, ns, name string) error {
-			return aliases(ns).Delete(ctx, name, metav1.DeleteOptions{})
+		delete: func(ctx context.Context, existing *fv1.FunctionAlias) error {
+			return pruneResource(ctx, aliases(existing.Namespace), existing)
 		},
 	}, delete, specAllowConflicts, dryRun)
 }

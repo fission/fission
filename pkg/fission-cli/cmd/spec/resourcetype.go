@@ -8,8 +8,10 @@ import (
 	"context"
 	"fmt"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sCache "k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/fission/fission/pkg/fission-cli/util"
 )
@@ -44,7 +46,7 @@ type resourceOps[T any, PT Object[T]] struct {
 	// object so the Package closure can wait out an in-flight build; the
 	// ResourceVersion is re-read on conflict inside util.UpdateOnConflict.
 	update func(ctx context.Context, existing, desired PT) (*metav1.ObjectMeta, error)
-	delete func(ctx context.Context, namespace, name string) error
+	delete func(ctx context.Context, existing PT) error
 }
 
 // dryRunResourceVersion is the synthetic ResourceVersion recorded for a would-be
@@ -80,8 +82,7 @@ func ownedByDeployment(o metav1.Object, fr *FissionResources) bool {
 	return ok && uid == fr.DeploymentConfig.UID
 }
 
-// applyResourceType reconciles one resource kind: it lists the cluster objects
-// owned by this deployment (or all of them when conflicts are allowed), then for
+// applyResourceType reconciles one resource kind. It lists cluster objects and for
 // each spec resource creates it, updates it when it differs, or leaves it
 // untouched. When deleteStale is set, owned cluster objects absent from the spec
 // are removed. It returns each desired object's metadata keyed by namespace/name
@@ -109,20 +110,12 @@ func applyResourceType[T any, PT Object[T]](
 		return nil, nil, err
 	}
 
-	// Index the cluster objects this deployment owns, by namespace/name. Keep an
-	// ordered slice too so deletions print in a stable (list) order. allByName
-	// holds every cluster object's name (owned or not) so dry-run can detect the
-	// AlreadyExists conflict a real create would hit (see the create branch).
-	ownedByName := make(map[string]PT)
-	allByName := make(map[string]bool)
-	var owned []PT
+	// A declared name can be adopted with --allowconflicts. Only resources
+	// already owned by this deployment are candidates for pruning.
+	byName := make(map[string]PT, len(clusterObjs))
 	for i := range clusterObjs {
 		obj := PT(&clusterObjs[i])
-		allByName[k8sCache.MetaObjectToName(obj).String()] = true
-		if allowConflicts || ownedByDeployment(obj, fr) {
-			ownedByName[k8sCache.MetaObjectToName(obj).String()] = obj
-			owned = append(owned, obj)
-		}
+		byName[k8sCache.MetaObjectToName(obj).String()] = obj
 	}
 
 	metadata := make(map[string]metav1.ObjectMeta)
@@ -138,7 +131,9 @@ func applyResourceType[T any, PT Object[T]](
 		name := k8sCache.MetaObjectToName(ptr).String()
 		desired[name] = true
 
-		switch existing, found := ownedByName[name]; {
+		existing, present := byName[name]
+		found := present && (allowConflicts || ownedByDeployment(existing, fr))
+		switch {
 		case found && ops.equal(existing, ptr):
 			// Already up to date; record existing metadata for cross-refs.
 			metadata[name] = *ops.meta(existing)
@@ -178,7 +173,7 @@ func applyResourceType[T any, PT Object[T]](
 			// and we're not adopting conflicts, the server returns AlreadyExists
 			// and the apply fails. Dry-run skips the call, so surface that conflict
 			// explicitly instead of reporting a would-create that can't happen.
-			if dryRun && !allowConflicts && allByName[name] {
+			if dryRun && present {
 				return nil, nil, fmt.Errorf("%s already exists on the cluster and is not managed by this spec deployment; a real apply would fail with AlreadyExists (use --allowconflicts to adopt it)", name)
 			}
 			newMeta := ops.meta(ptr)
@@ -194,13 +189,17 @@ func applyResourceType[T any, PT Object[T]](
 	}
 
 	if deleteStale {
-		for _, obj := range owned {
+		for i := range clusterObjs {
+			obj := PT(&clusterObjs[i])
+			if !ownedByDeployment(obj, fr) {
+				continue
+			}
 			name := k8sCache.MetaObjectToName(obj).String()
 			if desired[name] {
 				continue
 			}
 			if !dryRun {
-				if err := ops.delete(ctx, obj.GetNamespace(), obj.GetName()); err != nil {
+				if err := ops.delete(ctx, obj); err != nil {
 					return nil, nil, err
 				}
 				fmt.Printf("Deleted %v %v\n", obj.GetObjectKind().GroupVersionKind().Kind, name)
@@ -266,8 +265,39 @@ func standardOps[T any, PT Object[T], L any, C crudClient[T, L]](
 			}
 			return meta(PT(n)), nil
 		},
-		delete: func(ctx context.Context, ns, name string) error {
-			return client(ns).Delete(ctx, name, metav1.DeleteOptions{})
+		delete: func(ctx context.Context, existing PT) error {
+			return pruneResource(ctx, client(existing.GetNamespace()), existing)
 		},
 	}
+}
+
+// The UID protects against name reuse. The resource version also protects
+// against a change of deployment on the same object. Retry status churn only
+// after checking both identities against the original list entry.
+func pruneResource[T any, PT Object[T]](ctx context.Context, client interface {
+	Get(context.Context, string, metav1.GetOptions) (*T, error)
+	Delete(context.Context, string, metav1.DeleteOptions) error
+}, original PT) error {
+	name, uid, version := original.GetName(), original.GetUID(), original.GetResourceVersion()
+	owner := original.GetAnnotations()[FISSION_DEPLOYMENT_UID_KEY]
+	first := true
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if !first {
+			fresh, err := client.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			cur := PT(fresh)
+			if cur.GetUID() != uid || cur.GetAnnotations()[FISSION_DEPLOYMENT_UID_KEY] != owner {
+				return fmt.Errorf("refusing to prune %s: object or deployment changed", k8sCache.MetaObjectToName(original))
+			}
+			version = cur.GetResourceVersion()
+		}
+		first = false
+		return client.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version}})
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }

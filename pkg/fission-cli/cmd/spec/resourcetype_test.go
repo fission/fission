@@ -53,8 +53,8 @@ func (s *fnStore) ops() resourceOps[fv1.Function, *fv1.Function] {
 			s.objs[k8sCache.MetaObjectToName(&d.ObjectMeta).String()] = *d
 			return &d.ObjectMeta, nil
 		},
-		delete: func(_ context.Context, ns, name string) error {
-			delete(s.objs, k8sCache.MetaObjectToName(&metav1.ObjectMeta{Namespace: ns, Name: name}).String())
+		delete: func(_ context.Context, existing *fv1.Function) error {
+			delete(s.objs, k8sCache.MetaObjectToName(existing).String())
 			return nil
 		},
 	}
