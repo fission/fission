@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"sync/atomic"
@@ -28,29 +29,48 @@ import (
 	otelUtils "github.com/fission/fission/pkg/utils/otel"
 )
 
-var (
-	readyToServe atomic.Uint32
-)
+// Options are local to one fetcher. A caller that already owns a socket
+// can provide Listener instead of allocating a port before startup.
+type Options struct {
+	Port              string
+	Listener          net.Listener
+	PodInfoMountDir   string
+	SharedDir         string
+	SecretDir         string
+	ConfigDir         string
+	SpecializeOnStart bool
+	SpecializePayload string
+}
 
 func Run(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger logr.Logger, mgr *errgroup.Group, port string, podInfoMountDir string) error {
-	flag.Usage = fetcherUsage
-	specializeOnStart := flag.Bool("specialize-on-startup", false, "Flag to activate specialize process at pod startup")
-	specializePayload := flag.String("specialize-request", "", "JSON payload for specialize request")
-	secretDir := flag.String("secret-dir", "", "Path to shared secrets directory")
-	configDir := flag.String("cfgmap-dir", "", "Path to shared configmap directory")
-
-	flag.Parse()
-	if flag.NArg() == 0 {
-		flag.Usage()
+	opts := Options{Port: port, PodInfoMountDir: podInfoMountDir}
+	flags := flag.NewFlagSet("fetcher", flag.ExitOnError)
+	flags.Usage = fetcherUsage
+	flags.BoolVar(&opts.SpecializeOnStart, "specialize-on-startup", false, "Flag to activate specialize process at pod startup")
+	flags.StringVar(&opts.SpecializePayload, "specialize-request", "", "JSON payload for specialize request")
+	flags.StringVar(&opts.SecretDir, "secret-dir", "", "Path to shared secrets directory")
+	flags.StringVar(&opts.ConfigDir, "cfgmap-dir", "", "Path to shared configmap directory")
+	if err := flags.Parse(os.Args[1:]); err != nil {
+		return err
+	}
+	opts.SharedDir = flags.Arg(0)
+	if opts.SharedDir == "" {
+		flags.Usage()
 		return errors.New("missing arguments")
 	}
+	return Start(ctx, clientGen, logger, mgr, opts)
+}
+
+// Start runs a fetcher without parsing process arguments.
+func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger logr.Logger, mgr *errgroup.Group, opts Options) error {
+	var readyToServe atomic.Bool
 	// Fail closed on a present-but-empty internal-auth key before the
 	// specialize/fetch verifier is constructed from it.
 	if err := fv1.ValidateInternalAuthEnv(); err != nil {
 		return err
 	}
 
-	dir := flag.Arg(0)
+	dir := opts.SharedDir
 	if _, err := os.Stat(dir); err != nil {
 		if os.IsNotExist(err) {
 			err = os.MkdirAll(dir, os.ModeDir|0700)
@@ -72,17 +92,17 @@ func Run(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger log
 	ctx, span := tracer.Start(ctx, "fetcher/Run")
 	defer span.End()
 
-	f, err := fetcher.MakeFetcher(logger, clientGen, dir, *secretDir, *configDir, podInfoMountDir)
+	f, err := fetcher.MakeFetcher(logger, clientGen, dir, opts.SecretDir, opts.ConfigDir, opts.PodInfoMountDir)
 	if err != nil {
 		return fmt.Errorf("error making fetcher: %w", err)
 	}
 
 	// do specialization in other goroutine to prevent blocking in newdeploy
 	mgr.Go(func() error {
-		if *specializeOnStart {
+		if opts.SpecializeOnStart {
 			var specializeReq fetcher.FunctionSpecializeRequest
 
-			err := json.Unmarshal([]byte(*specializePayload), &specializeReq)
+			err := json.Unmarshal([]byte(opts.SpecializePayload), &specializeReq)
 			if err != nil {
 				logger.Error(err, "error decoding specialize request")
 				return nil
@@ -94,7 +114,7 @@ func Run(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger log
 				return nil
 			}
 		}
-		readyToServe.Store(1)
+		readyToServe.Store(true)
 		return nil
 	})
 
@@ -110,7 +130,7 @@ func Run(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger log
 	mux.HandleFunc("/wsevent/end", f.WsEndHandler)
 
 	readinessHandler := func(w http.ResponseWriter, r *http.Request) {
-		if readyToServe.Load() == 1 {
+		if readyToServe.Load() {
 			w.WriteHeader(http.StatusOK)
 		} else {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -161,7 +181,7 @@ func Run(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger log
 			otelUtils.GetHandlerWithOTEL(verifier(mux), "fission-fetcher", otelUtils.UrlsToIgnore("/healthz", "/readiness-healthz")),
 		),
 	)
-	httpserver.Serve(ctx, logger, mgr, httpserver.ServerOptions{Name: "fetcher", Addr: port, Handler: handler})
+	httpserver.Serve(ctx, logger, mgr, httpserver.ServerOptions{Name: "fetcher", Addr: opts.Port, Listener: opts.Listener, Handler: handler})
 	return nil
 }
 
