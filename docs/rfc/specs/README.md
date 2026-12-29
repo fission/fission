@@ -50,6 +50,7 @@ The text after the colon names the expected violation.
 | [`poollookup.tla`](poollookup.tla) · [checks](poollookup.checks) | Cancelled pool requests and late replies | Pool manager |
 | [`poollifecycle.tla`](poollifecycle.tla) · [checks](poollifecycle.checks) | Pool size zero, runtime updates and delayed requests | Pool manager |
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
+| [`specwrite.tla`](specwrite.tla) · [checks](specwrite.checks) | Spec update and Package build conflicts | CLI |
 | [`specprune.tla`](specprune.tla) · [checks](specprune.checks) | Spec adoption, prune selection and delete preconditions | CLI |
 | [`pkgwatch.tla`](pkgwatch.tla) · [checks](pkgwatch.checks) | Package identity and build completion during a CLI watch | CLI |
 | [`functionedit.tla`](functionedit.tla) · [checks](functionedit.checks) | Function edits after a conflict with an optional Package write | CLI |
@@ -241,6 +242,12 @@ The negative checks truncate the previous snapshot, accept a late sample or star
 The model assumes atomic same-directory rename and excludes storage failure and drivers that ignore cancellation.
 
 ## Environment reconciliation
+
+The `specwrite` model allows one competing write before the spec update or the Package status update.
+It checks that a retry preserves finalizers and cannot overwrite a replacement, ownership transfer, spec edit or running build.
+The five negative checks remove one safeguard each.
+`TestSpecWriteConflict` and `TestSpecWritePackageStatus` exercise the corresponding client retries.
+The model starts after any wait for an earlier build and excludes multiple competing writes.
 
 The `specprune` model follows one listed resource through planning and deletion.
 Adoption lets a spec update a declared object.
