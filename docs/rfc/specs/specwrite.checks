@@ -1,0 +1,5 @@
+specwrite-uid:SameUID
+specwrite-owner:SameOwner
+specwrite-metadata:KeepFinalizer
+specwrite-build:NoRewind
+specwrite-generation:KeepEdit

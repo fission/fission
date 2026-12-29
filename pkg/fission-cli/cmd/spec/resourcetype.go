@@ -7,6 +7,8 @@ package spec
 import (
 	"context"
 	"fmt"
+	"maps"
+	"reflect"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,7 +46,7 @@ type resourceOps[T any, PT Object[T]] struct {
 	create   func(ctx context.Context, desired PT) (*metav1.ObjectMeta, error)
 	// update applies desired to the cluster. It receives the existing (live)
 	// object so the Package closure can wait out an in-flight build; the
-	// ResourceVersion is re-read on conflict inside util.UpdateOnConflict.
+	// ResourceVersion is re-read on conflict inside util.UpdatePrepared.
 	update func(ctx context.Context, existing, desired PT) (*metav1.ObjectMeta, error)
 	delete func(ctx context.Context, existing PT) error
 }
@@ -213,29 +215,22 @@ func applyResourceType[T any, PT Object[T]](
 
 // crudClient is the slice of a generated typed client that standardOps needs
 // to derive the mechanical closures. Every Fission typed client satisfies it
-// with T the resource value type and L its list type.
+// with T the resource pointer type and L its list type.
 type crudClient[T any, L any] interface {
-	Create(ctx context.Context, obj *T, opts metav1.CreateOptions) (*T, error)
-	Update(ctx context.Context, obj *T, opts metav1.UpdateOptions) (*T, error)
-	Get(ctx context.Context, name string, opts metav1.GetOptions) (*T, error)
+	Create(ctx context.Context, obj T, opts metav1.CreateOptions) (T, error)
+	Update(ctx context.Context, obj T, opts metav1.UpdateOptions) (T, error)
+	Get(ctx context.Context, name string, opts metav1.GetOptions) (T, error)
 	Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error
 	List(ctx context.Context, opts metav1.ListOptions) (*L, error)
 }
 
-// standardOps derives the mechanical resourceOps closures — cluster-wide list,
-// create, conflict-retrying update, delete — from the typed-client accessor,
-// so a kind with no quirks declares only what genuinely differs: where its
-// items live in the spec, how to unwrap its list type, its ObjectMeta, and
-// its equality. Kinds with quirks take this as the base and override fields
-// on the returned value (HTTPTrigger adds validate; Package replaces list and
-// update — its build-status-aware equality is its positional argument — see
-// applyPackages).
-func standardOps[T any, PT Object[T], L any, C crudClient[T, L]](
+// standardOps derives equality and writes from the same typed spec accessor.
+func standardOps[T any, PT Object[T], L, S any, C crudClient[PT, L]](
 	client func(ns string) C,
 	items func(*FissionResources) []T,
 	fromList func(*L) []T,
 	meta func(PT) *metav1.ObjectMeta,
-	equal func(existing, desired PT) bool,
+	spec func(PT) *S,
 ) resourceOps[T, PT] {
 	return resourceOps[T, PT]{
 		items: items,
@@ -246,24 +241,26 @@ func standardOps[T any, PT Object[T], L any, C crudClient[T, L]](
 			}
 			return fromList(l), nil
 		},
-		meta:  meta,
-		equal: equal,
+		meta: meta,
+		equal: func(e, d PT) bool {
+			return isObjectMetaEqual(*meta(e), *meta(d)) && reflect.DeepEqual(*spec(e), *spec(d))
+		},
 		create: func(ctx context.Context, desired PT) (*metav1.ObjectMeta, error) {
-			n, err := client(meta(desired).Namespace).Create(ctx, (*T)(desired), metav1.CreateOptions{})
+			n, err := client(meta(desired).Namespace).Create(ctx, desired, metav1.CreateOptions{})
 			if err != nil {
 				return nil, err
 			}
-			return meta(PT(n)), nil
+			return meta(n), nil
 		},
-		update: func(ctx context.Context, _, desired PT) (*metav1.ObjectMeta, error) {
-			n, err := util.UpdateOnConflict(ctx, client(meta(desired).Namespace), meta(desired).Name, func(cur *T) {
-				meta(desired).ResourceVersion = meta(PT(cur)).ResourceVersion
-				*cur = *(*T)(desired)
+		update: func(ctx context.Context, existing, desired PT) (*metav1.ObjectMeta, error) {
+			n, err := updateListed(ctx, client(existing.GetNamespace()), existing, desired, func(cur PT) error {
+				*spec(cur) = *spec(desired)
+				return nil
 			})
 			if err != nil {
 				return nil, err
 			}
-			return meta(PT(n)), nil
+			return meta(n), nil
 		},
 		delete: func(ctx context.Context, existing PT) error {
 			return pruneResource(ctx, client(existing.GetNamespace()), existing)
@@ -271,11 +268,44 @@ func standardOps[T any, PT Object[T], L any, C crudClient[T, L]](
 	}
 }
 
+// The list authorized a write to one revision. A status change can be
+// retried, but a new owner, user edit or replacement requires a new plan.
+func checkSpecTarget(original, live metav1.Object) error {
+	if original.GetUID() != live.GetUID() || live.GetDeletionTimestamp() != nil ||
+		original.GetGeneration() != live.GetGeneration() ||
+		!maps.Equal(original.GetAnnotations(), live.GetAnnotations()) ||
+		!maps.Equal(original.GetLabels(), live.GetLabels()) {
+		return fmt.Errorf("refusing to update %s: resource changed or is being deleted", k8sCache.MetaObjectToName(original))
+	}
+	return nil
+}
+
+// Start with the listed resource version. Replace only the fields managed
+// by spec apply, leaving controller status, finalizers and owner refs intact.
+func updateListed[T any, PT Object[T], L any, C crudClient[PT, L]](ctx context.Context, client C, original, desired PT, setSpec func(PT) error) (PT, error) {
+	apply := func(cur PT) error {
+		if err := checkSpecTarget(original, cur); err != nil {
+			return err
+		}
+		if err := setSpec(cur); err != nil {
+			return err
+		}
+		cur.SetLabels(desired.GetLabels())
+		cur.SetAnnotations(desired.GetAnnotations())
+		return nil
+	}
+	initial := *original
+	if err := apply(PT(&initial)); err != nil {
+		return nil, err
+	}
+	return util.UpdatePrepared(ctx, client, PT(&initial), apply)
+}
+
 // The UID protects against name reuse. The resource version also protects
 // against a change of deployment on the same object. Retry status churn only
 // after checking both identities against the original list entry.
-func pruneResource[T any, PT Object[T]](ctx context.Context, client interface {
-	Get(context.Context, string, metav1.GetOptions) (*T, error)
+func pruneResource[PT metav1.Object](ctx context.Context, client interface {
+	Get(context.Context, string, metav1.GetOptions) (PT, error)
 	Delete(context.Context, string, metav1.DeleteOptions) error
 }, original PT) error {
 	name, uid, version := original.GetName(), original.GetUID(), original.GetResourceVersion()
@@ -283,11 +313,11 @@ func pruneResource[T any, PT Object[T]](ctx context.Context, client interface {
 	first := true
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if !first {
-			fresh, err := client.Get(ctx, name, metav1.GetOptions{})
+			cur, err := client.Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
 				return err
 			}
-			cur := PT(fresh)
+
 			if cur.GetUID() != uid || cur.GetAnnotations()[FISSION_DEPLOYMENT_UID_KEY] != owner {
 				return fmt.Errorf("refusing to prune %s: object or deployment changed", k8sCache.MetaObjectToName(original))
 			}

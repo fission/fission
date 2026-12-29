@@ -642,24 +642,37 @@ func applyResources(input cli.Input, fclient cmd.Client, specDir string, fr *Fis
 }
 
 func waitForPackageBuild(ctx context.Context, fclient cmd.Client, pkg *fv1.Package) (*fv1.Package, error) {
-	start := time.Now()
-	for {
-		if pkg.Status.BuildStatus != fv1.BuildStatusRunning {
-			return pkg, nil
-		}
-		if time.Since(start) > 5*time.Minute {
-			return nil, fmt.Errorf("package %v has been building for a while, giving up on waiting for it", pkg.Name)
-		}
-
-		// TODO watch instead
-		time.Sleep(time.Second)
-
-		var err error
-		pkg, err = fclient.FissionClientSet.CoreV1().Packages(pkg.ObjectMeta.Namespace).Get(ctx, pkg.Name, metav1.GetOptions{})
-		if err != nil {
-			return nil, err
-		}
+	if pkg.Status.BuildStatus != fv1.BuildStatusRunning {
+		return pkg, ctx.Err()
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	var current *fv1.Package
+	err := util.PollUntil(ctx, time.Second, func(ctx context.Context) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		fresh, err := fclient.FissionClientSet.CoreV1().Packages(pkg.Namespace).Get(ctx, pkg.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		// A running builder publishes its deployment before updating status.
+		// Allow that one generation change only when all inputs still match.
+		expected := pkg.ObjectMeta
+		if fresh.Generation == pkg.Generation+1 && !pkg.Spec.Source.IsEmpty() && !fresh.Spec.Deployment.IsEmpty() {
+			spec := pkg.Spec
+			spec.Deployment = fresh.Spec.Deployment
+			if reflect.DeepEqual(spec, fresh.Spec) && !reflect.DeepEqual(pkg.Spec.Deployment, fresh.Spec.Deployment) {
+				expected.Generation = fresh.Generation
+			}
+		}
+		if err := checkSpecTarget(&expected, fresh); err != nil {
+			return false, err
+		}
+		current = fresh
+		return fresh.Status.BuildStatus != fv1.BuildStatusRunning, nil
+	})
+	return current, err
 }
 
 // applyPackages reconciles the spec's Packages against livePkgs, the caller's
@@ -701,8 +714,9 @@ func applyPackages(ctx context.Context, fclient cmd.Client, fr *FissionResources
 		func(fr *FissionResources) []fv1.Package { return fr.Packages },
 		func(l *fv1.PackageList) []fv1.Package { return l.Items },
 		func(o *fv1.Package) *metav1.ObjectMeta { return &o.ObjectMeta },
-		equal,
+		func(o *fv1.Package) *fv1.PackageSpec { return &o.Spec },
 	)
+	ops.equal = equal
 	// The snapshot is already in hand, so this needs no context.
 	ops.list = func(context.Context) ([]fv1.Package, error) { return livePkgs, nil }
 	ops.update = func(ctx context.Context, existing, desired *fv1.Package) (*metav1.ObjectMeta, error) {
@@ -713,53 +727,54 @@ func applyPackages(ctx context.Context, fclient cmd.Client, fr *FissionResources
 		// BuildStatus.
 		current, err := waitForPackageBuild(ctx, fclient, existing)
 		if err != nil {
-			console.Warn(fmt.Sprintf("Error waiting for package '%v' build, ignoring", desired.Name))
-			current = existing
+			return nil, fmt.Errorf("waiting for package %s: %w", desired.Name, err)
 		}
-
-		// Determine whether a build must be (re)triggered after the spec
-		// Update below. With the /status subresource the main-resource
-		// Update cannot touch BuildStatus, so we must issue a separate
-		// UpdateStatus to set it back to "pending".
-		//
-		// A retrigger is needed when:
-		//  1. The previous build failed (existing behaviour), OR
-		//  2. This is a source-build package (has a build command and
-		//     source archive). The spec Update overwrites spec.Deployment
-		//     with the empty value from the spec file, wiping the deploy
-		//     archive URL that the buildermgr wrote on the last successful
-		//     build. Without a retrigger the package would be stuck with
-		//     buildstatus=succeeded but no deploy archive.
-		retrigger := current.Status.BuildStatus == fv1.BuildStatusFailed ||
-			(desired.Spec.BuildCommand != "" && !desired.Spec.Source.IsEmpty())
-
-		// Apply the spec, re-getting on conflict: the buildermgr writes a
-		// package's build status concurrently, which can bump the
-		// ResourceVersion between our read and this Update.
-		n, err := util.UpdateOnConflict(ctx, packages(desired.Namespace), desired.Name, func(cur *fv1.Package) {
-			desired.ResourceVersion = cur.ResourceVersion
-			*cur = *desired
+		client := packages(current.Namespace)
+		var retrigger bool
+		written, err := updateListed(ctx, client, current, desired, func(cur *fv1.Package) error {
+			if cur.Status.BuildStatus == fv1.BuildStatusRunning {
+				return fmt.Errorf("package %s started building during apply", cur.Name)
+			}
+			// A source spec replaces the builder's deployment archive. Queue
+			// a fresh build even when the previous attempt succeeded.
+			retrigger = cur.Status.BuildStatus == fv1.BuildStatusFailed || (desired.Spec.BuildCommand != "" && !desired.Spec.Source.IsEmpty())
+			cur.Spec = desired.Spec
+			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
-		// Re-trigger a build via the /status subresource. This is
-		// separate from the spec Update above because the apiserver
-		// ignores status fields on a main-resource write when the
-		// /status subresource is enabled.
-		if retrigger {
-			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				live, gerr := packages(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
-				if gerr != nil {
-					return gerr
-				}
-				live.Status.BuildStatus = fv1.BuildStatusPending
-				var uerr error
-				n, uerr = packages(desired.Namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
-				return uerr
-			}); err != nil {
-				return nil, err
+		if !retrigger {
+			return &written.ObjectMeta, nil
+		}
+
+		// The status subresource needs its own optimistic write. A builder
+		// may already have picked up this generation between the two writes.
+		n := written
+		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			live, err := client.Get(ctx, written.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
 			}
+			if err := checkSpecTarget(written, live); err != nil {
+				return err
+			}
+			if live.Status.BuildStatus == fv1.BuildStatusRunning || live.Status.BuildStatus == fv1.BuildStatusPending {
+				n = live
+				return nil
+			}
+			if live.Status.BuildStatus != written.Status.BuildStatus ||
+				live.Status.BuildAttemptID != written.Status.BuildAttemptID ||
+				!live.Status.LastUpdateTimestamp.Equal(&written.Status.LastUpdateTimestamp) {
+				return fmt.Errorf("package %s build status changed during apply", live.Name)
+			}
+			live.Status.BuildStatus = fv1.BuildStatusPending
+			live.Status.BuildAttemptID = ""
+			n, err = client.UpdateStatus(ctx, live, metav1.UpdateOptions{})
+			return err
+		})
+		if err != nil {
+			return nil, err
 		}
 		return &n.ObjectMeta, nil
 	}
@@ -796,9 +811,7 @@ func applyFunctions(ctx context.Context, fclient cmd.Client, fr *FissionResource
 		func(fr *FissionResources) []fv1.Function { return fr.Functions },
 		func(l *fv1.FunctionList) []fv1.Function { return l.Items },
 		func(o *fv1.Function) *metav1.ObjectMeta { return &o.ObjectMeta },
-		func(e, d *fv1.Function) bool {
-			return isObjectMetaEqual(e.ObjectMeta, d.ObjectMeta) && reflect.DeepEqual(e.Spec, d.Spec)
-		},
+		func(o *fv1.Function) *fv1.FunctionSpec { return &o.Spec },
 	), delete, specAllowConflicts, dryRun)
 }
 
@@ -808,9 +821,7 @@ func applyEnvironments(ctx context.Context, fclient cmd.Client, fr *FissionResou
 		func(fr *FissionResources) []fv1.Environment { return fr.Environments },
 		func(l *fv1.EnvironmentList) []fv1.Environment { return l.Items },
 		func(o *fv1.Environment) *metav1.ObjectMeta { return &o.ObjectMeta },
-		func(e, d *fv1.Environment) bool {
-			return isObjectMetaEqual(e.ObjectMeta, d.ObjectMeta) && reflect.DeepEqual(e.Spec, d.Spec)
-		},
+		func(o *fv1.Environment) *fv1.EnvironmentSpec { return &o.Spec },
 	), delete, specAllowConflicts, dryRun)
 }
 
@@ -820,9 +831,7 @@ func applyHTTPTriggers(ctx context.Context, fclient cmd.Client, fr *FissionResou
 		func(fr *FissionResources) []fv1.HTTPTrigger { return fr.HttpTriggers },
 		func(l *fv1.HTTPTriggerList) []fv1.HTTPTrigger { return l.Items },
 		func(o *fv1.HTTPTrigger) *metav1.ObjectMeta { return &o.ObjectMeta },
-		func(e, d *fv1.HTTPTrigger) bool {
-			return isObjectMetaEqual(e.ObjectMeta, d.ObjectMeta) && reflect.DeepEqual(e.Spec, d.Spec)
-		},
+		func(o *fv1.HTTPTrigger) *fv1.HTTPTriggerSpec { return &o.Spec },
 	)
 	// read-only duplicate-route check; runs in dry-run too so a preview
 	// surfaces the conflict a real apply would reject.
@@ -838,9 +847,7 @@ func applyKubernetesWatchTriggers(ctx context.Context, fclient cmd.Client, fr *F
 		func(fr *FissionResources) []fv1.KubernetesWatchTrigger { return fr.KubernetesWatchTriggers },
 		func(l *fv1.KubernetesWatchTriggerList) []fv1.KubernetesWatchTrigger { return l.Items },
 		func(o *fv1.KubernetesWatchTrigger) *metav1.ObjectMeta { return &o.ObjectMeta },
-		func(e, d *fv1.KubernetesWatchTrigger) bool {
-			return isObjectMetaEqual(e.ObjectMeta, d.ObjectMeta) && reflect.DeepEqual(e.Spec, d.Spec)
-		},
+		func(o *fv1.KubernetesWatchTrigger) *fv1.KubernetesWatchTriggerSpec { return &o.Spec },
 	), delete, specAllowConflicts, dryRun)
 }
 
@@ -850,9 +857,7 @@ func applyTimeTriggers(ctx context.Context, fclient cmd.Client, fr *FissionResou
 		func(fr *FissionResources) []fv1.TimeTrigger { return fr.TimeTriggers },
 		func(l *fv1.TimeTriggerList) []fv1.TimeTrigger { return l.Items },
 		func(o *fv1.TimeTrigger) *metav1.ObjectMeta { return &o.ObjectMeta },
-		func(e, d *fv1.TimeTrigger) bool {
-			return isObjectMetaEqual(e.ObjectMeta, d.ObjectMeta) && reflect.DeepEqual(e.Spec, d.Spec)
-		},
+		func(o *fv1.TimeTrigger) *fv1.TimeTriggerSpec { return &o.Spec },
 	), delete, specAllowConflicts, dryRun)
 }
 
@@ -862,9 +867,7 @@ func applyWorkflows(ctx context.Context, fclient cmd.Client, fr *FissionResource
 		func(fr *FissionResources) []fv1.Workflow { return fr.Workflows },
 		func(l *fv1.WorkflowList) []fv1.Workflow { return l.Items },
 		func(o *fv1.Workflow) *metav1.ObjectMeta { return &o.ObjectMeta },
-		func(e, d *fv1.Workflow) bool {
-			return isObjectMetaEqual(e.ObjectMeta, d.ObjectMeta) && reflect.DeepEqual(e.Spec, d.Spec)
-		},
+		func(o *fv1.Workflow) *fv1.WorkflowSpec { return &o.Spec },
 	), delete, specAllowConflicts, dryRun)
 }
 
@@ -874,9 +877,7 @@ func applyMessageQueueTriggers(ctx context.Context, fclient cmd.Client, fr *Fiss
 		func(fr *FissionResources) []fv1.MessageQueueTrigger { return fr.MessageQueueTriggers },
 		func(l *fv1.MessageQueueTriggerList) []fv1.MessageQueueTrigger { return l.Items },
 		func(o *fv1.MessageQueueTrigger) *metav1.ObjectMeta { return &o.ObjectMeta },
-		func(e, d *fv1.MessageQueueTrigger) bool {
-			return isObjectMetaEqual(e.ObjectMeta, d.ObjectMeta) && reflect.DeepEqual(e.Spec, d.Spec)
-		},
+		func(o *fv1.MessageQueueTrigger) *fv1.MessageQueueTriggerSpec { return &o.Spec },
 	), delete, specAllowConflicts, dryRun)
 }
 
