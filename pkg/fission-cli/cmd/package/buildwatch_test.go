@@ -21,7 +21,9 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/fission-cli/cliwrapper/driver/dummy"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
+	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
 	fissionfake "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 )
 
@@ -30,6 +32,10 @@ const (
 	watchTestPkg = "watch-pkg"
 	watchTestEnv = "watch-env"
 )
+
+func watchTestTarget() BuildWatch {
+	return BuildWatch{Target: metav1.ObjectMeta{Name: watchTestPkg, Namespace: watchTestNS}}
+}
 
 func watchTestPackage(status fv1.BuildStatus) *fv1.Package {
 	return &fv1.Package{
@@ -89,7 +95,7 @@ func TestWatchPackageBuildSucceeds(t *testing.T) {
 		}()
 
 		var out bytes.Buffer
-		err := watchPackageBuild(t.Context(), client, &out, watchTestNS, watchTestPkg)
+		err := watchTestTarget().watch(t.Context(), client, &out)
 		require.NoError(t, err)
 
 		got := out.String()
@@ -118,7 +124,7 @@ func TestWatchPackageBuildFails(t *testing.T) {
 		}()
 
 		var out bytes.Buffer
-		err := watchPackageBuild(t.Context(), client, &out, watchTestNS, watchTestPkg)
+		err := watchTestTarget().watch(t.Context(), client, &out)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "build failed")
 
@@ -135,7 +141,7 @@ func TestWatchPackageBuildNothingToBuild(t *testing.T) {
 		}
 
 		var out bytes.Buffer
-		err := watchPackageBuild(t.Context(), client, &out, watchTestNS, watchTestPkg)
+		err := watchTestTarget().watch(t.Context(), client, &out)
 		require.NoError(t, err)
 		assert.Contains(t, out.String(), "has nothing to build")
 		assert.NotContains(t, out.String(), "========= build log =========")
@@ -153,7 +159,7 @@ func TestWatchPackageBuildTimesOut(t *testing.T) {
 		defer cancel()
 
 		var out bytes.Buffer
-		err := watchPackageBuild(ctx, client, &out, watchTestNS, watchTestPkg)
+		err := watchTestTarget().watch(ctx, client, &out)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "timed out")
 	})
@@ -173,7 +179,7 @@ func TestWatchPackageBuildPackageDeleted(t *testing.T) {
 		}()
 
 		var out bytes.Buffer
-		err := watchPackageBuild(t.Context(), client, &out, watchTestNS, watchTestPkg)
+		err := watchTestTarget().watch(t.Context(), client, &out)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no longer exists")
 	})
@@ -188,7 +194,7 @@ func TestWatchPackageBuildSurfacesPersistentAPIErrors(t *testing.T) {
 		client := cmd.Client{FissionClientSet: fc, KubernetesClient: k8sfake.NewSimpleClientset()}
 
 		var out bytes.Buffer
-		err := watchPackageBuild(t.Context(), client, &out, watchTestNS, watchTestPkg)
+		err := watchTestTarget().watch(t.Context(), client, &out)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "repeatedly failed")
 		assert.Contains(t, err.Error(), "provide credentials")
@@ -209,7 +215,7 @@ func TestWatchPackageBuildRefusesBuilderlessEnv(t *testing.T) {
 		}
 
 		var out bytes.Buffer
-		err := watchPackageBuild(t.Context(), client, &out, watchTestNS, watchTestPkg)
+		err := watchTestTarget().watch(t.Context(), client, &out)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no builder")
 	})
@@ -289,6 +295,138 @@ func TestPickBuilderPod(t *testing.T) {
 			}
 			require.NotNil(t, got)
 			assert.Equal(t, tc.want, got.Name)
+		})
+	}
+}
+
+func TestWatchPackageBuildIdentity(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, want string }{
+		{"replacement", "replaced"}, {"deletion", "delet"}, {"builder write", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				original := watchTestPackage(fv1.BuildStatusRunning)
+				original.UID = "original"
+				next := original.DeepCopy()
+				next.ResourceVersion = "new"
+				next.Generation++
+				next.Status.BuildStatus = fv1.BuildStatusSucceeded
+				next.Status.BuildLog = "terminal output"
+				switch tc.name {
+				case "replacement":
+					next.UID = "other"
+				case "deletion":
+					now := metav1.Now()
+					next.DeletionTimestamp = &now
+				}
+				fc := fissionfake.NewClientset()
+				reads := 0
+				fc.PrependReactor("get", "packages", func(k8stesting.Action) (bool, runtime.Object, error) {
+					reads++
+					if reads == 1 {
+						return true, original, nil
+					}
+					return true, next, nil
+				})
+				client := cmd.Client{FissionClientSet: fc, KubernetesClient: k8sfake.NewSimpleClientset()}
+				var out bytes.Buffer
+				err := watchTestTarget().watch(t.Context(), client, &out)
+				if tc.want != "" {
+					require.ErrorContains(t, err, tc.want)
+					assert.NotContains(t, out.String(), "terminal output")
+					assert.NotContains(t, out.String(), "succeeded")
+					return
+				}
+				require.NoError(t, err)
+				assert.Contains(t, out.String(), "terminal output")
+			})
+		})
+	}
+}
+
+// The CLI and builder can write the same LastUpdateTimestamp.
+func TestUpdateWatchFastFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pkg := watchTestPackage(fv1.BuildStatusFailed)
+		pkg.UID = "original"
+		pkg.Status.LastUpdateTimestamp = metav1.Now()
+		fc := fissionfake.NewSimpleClientset(pkg) //nolint:staticcheck
+		fc.PrependReactor("update", "packages", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() != "status" {
+				return false, nil, nil
+			}
+			u, ok := a.(k8stesting.UpdateAction)
+			require.True(t, ok)
+			pending, ok := u.GetObject().(*fv1.Package)
+			require.True(t, ok)
+			failed := pending.DeepCopy()
+			failed.Status.BuildStatus = fv1.BuildStatusFailed
+			require.NoError(t, fc.Tracker().Update(a.GetResource(), failed, failed.Namespace))
+			return true, pending, nil
+		})
+		cmd.ResetClientsetForTest()
+		t.Cleanup(cmd.ResetClientsetForTest)
+		cmd.SetClientset(cmd.Client{FissionClientSet: fc, KubernetesClient: k8sfake.NewSimpleClientset(), Namespace: watchTestNS})
+		in := dummy.TestFlagSetWith(dummy.String(flagkey.Namespace, watchTestNS), dummy.String(flagkey.PkgName, watchTestPkg), dummy.String(flagkey.PkgBuildCmd, "./build.sh"))
+		in.SetBool(flagkey.PkgWatch, true)
+		require.ErrorContains(t, Update(in), "build failed")
+	})
+}
+
+func TestWatchPackageBuildAttachment(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		replaced, pending bool
+		wantErr           string
+	}{
+		{name: "replaced before first read", replaced: true, wantErr: "replaced"},
+		{name: "stale failure"},
+		{name: "pending then failed", pending: true, wantErr: "build failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				watch := watchTestTarget()
+				watch.Target.UID = "observed"
+				watch.OnlyInFlight = true
+				fc := fissionfake.NewClientset()
+				reads := 0
+				fc.PrependReactor("get", "packages", func(k8stesting.Action) (bool, runtime.Object, error) {
+					reads++
+					if reads == 1 {
+						return true, nil, errors.New("temporary outage")
+					}
+					p := watchTestPackage(fv1.BuildStatusFailed)
+					p.UID = watch.Target.UID
+					if tc.replaced {
+						p.UID = "replacement"
+					}
+					if tc.pending && reads == 2 {
+						p.Status.BuildStatus = fv1.BuildStatusPending
+					}
+					p.Status.BuildLog = "terminal output"
+					return true, p, nil
+				})
+				var out bytes.Buffer
+				kube := k8sfake.NewSimpleClientset()
+				client := cmd.Client{FissionClientSet: fc, KubernetesClient: kube}
+				err := watch.watch(t.Context(), client, &out)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+				} else {
+					require.NoError(t, err)
+					assert.Contains(t, out.String(), "nothing to watch")
+				}
+				if tc.pending {
+					assert.Contains(t, out.String(), "terminal output")
+				} else {
+					assert.NotContains(t, out.String(), "terminal output")
+					assert.Empty(t, kube.Actions())
+				}
+			})
 		})
 	}
 }

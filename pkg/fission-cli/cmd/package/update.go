@@ -70,7 +70,7 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 		return fmt.Errorf("package is used by multiple functions, use --%v to force update", flagkey.PkgForce)
 	}
 	specFile := fmt.Sprintf("package-%s.yaml", pkgName)
-	newPkgMeta, err := UpdatePackage(input, opts.Client(), specFile, pkg)
+	updated, err := updatePackage(input, opts.Client(), specFile, pkg)
 	if err != nil {
 		return fmt.Errorf("error updating package: %w", err)
 	}
@@ -79,6 +79,7 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 		return nil
 	}
 
+	newPkgMeta := updated.meta
 	if pkg.ResourceVersion != newPkgMeta.ResourceVersion {
 		err = UpdateFunctionPackageResourceVersion(input.Context(), opts.Client(), newPkgMeta, fnList...)
 		if err != nil {
@@ -87,31 +88,29 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 	}
 
 	if input.Bool(flagkey.PkgWatch) {
-		// UpdatePackage sets BuildStatusPending synchronously (via
-		// UpdateStatus, which also stamps LastUpdateTimestamp) whenever the
-		// update triggers a rebuild. A fresh read that is still non-terminal
-		// obviously needs watching; a fresh read that is ALREADY terminal is
-		// only "nothing to watch" when the status timestamp did not move —
-		// an advanced timestamp means this update did trigger a build and
-		// buildermgr merely finished (or failed) it before our read, so the
-		// watch must still run to report the outcome and set the exit code.
-		fresh, err := opts.Client().FissionClientSet.CoreV1().Packages(opts.pkgNamespace).Get(input.Context(), newPkgMeta.Name, metav1.GetOptions{})
-		if err != nil {
-			return fmt.Errorf("error getting package after update: %w", err)
-		}
-		buildTriggered := IsBuildInFlight(fresh.Status.BuildStatus) ||
-			!fresh.Status.LastUpdateTimestamp.Equal(&pkg.Status.LastUpdateTimestamp)
-		if !buildTriggered {
-			fmt.Fprintf(input.Stdout(), "Update of package '%v' did not trigger a build; nothing to watch\n", fresh.Name)
-			return nil
-		}
-		return WatchPackageBuild(input, opts.Client(), fresh.Namespace, fresh.Name)
+		// Builder completion may share a timestamp with the Pending write.
+		// Follow the write we made, even if the first read is already terminal.
+		watch := BuildWatch{Target: *newPkgMeta, OnlyInFlight: !updated.queued}
+		return watch.Wait(input, opts.Client())
 	}
 
 	return nil
 }
 
 func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1.Package) (*metav1.ObjectMeta, error) {
+	updated, err := updatePackage(input, client, specFile, pkg)
+	if err != nil {
+		return nil, err
+	}
+	return updated.meta, nil
+}
+
+type packageUpdate struct {
+	meta   *metav1.ObjectMeta
+	queued bool
+}
+
+func updatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1.Package) (*packageUpdate, error) {
 	envName := input.String(flagkey.PkgEnvironment)
 	srcArchiveFiles := input.StringSlice(flagkey.PkgSrcArchive)
 	deployArchiveFiles := input.StringSlice(flagkey.PkgDeployArchive)
@@ -267,7 +266,7 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 		// `fn update --pkg <other-package>` lands here (it re-points a function
 		// at a package it does not modify) and still has to re-stamp the
 		// function's PackageRef, or the function keeps serving the old package.
-		return &pkg.ObjectMeta, nil
+		return &packageUpdate{meta: &pkg.ObjectMeta}, nil
 	}
 
 	// An explicit deployment is ready to serve even if the environment
@@ -294,7 +293,7 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 
 		if existing := fr.PackageInSpecs(pkg, true, true); existing != nil {
 			fmt.Printf("Re-using previously created package %s\n", existing.Name)
-			return &existing.ObjectMeta, nil
+			return &packageUpdate{meta: &existing.ObjectMeta}, nil
 		}
 
 		// SpecSave rejects duplicates. Append this new document so we
@@ -303,7 +302,7 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 		if err != nil {
 			return nil, fmt.Errorf("error saving package spec: %w", err)
 		}
-		return &pkg.ObjectMeta, nil
+		return &packageUpdate{meta: &pkg.ObjectMeta}, nil
 	}
 
 	packages := client.FissionClientSet.CoreV1().Packages(pkg.Namespace)
@@ -332,7 +331,7 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 
 	fmt.Printf("Package '%v' updated\n", newPkg.GetName())
 
-	return &newPkg.ObjectMeta, nil
+	return &packageUpdate{meta: &newPkg.ObjectMeta, queued: needToRebuild}, nil
 }
 
 func UpdateFunctionPackageResourceVersion(ctx context.Context, client cmd.Client, pkgMeta *metav1.ObjectMeta, fnList ...fv1.Function) error {
