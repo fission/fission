@@ -1,0 +1,8 @@
+deploymentready-checkarchive:NoEmpty
+deploymentready-resetbuild:NoHistory
+deploymentready-refresh:Fresh
+deploymentready-honorpin:Pinned
+deploymentready-includecli:Reported
+deploymentready-checkcommit:Committed
+deploymentready-checkstamp:StillTarget
+deploymentready-keepavailable:Serving

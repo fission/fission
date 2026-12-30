@@ -84,7 +84,13 @@ func TestInterruptedPackageRollback(t *testing.T) {
 			committed, err := packages.Get(ctx, "p", metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, hashA, committed.Status.ContentHash)
-			assert.Empty(t, committed.Status.Conditions)
+			assert.Nil(t, conditions.Find(committed.Status.Conditions, fv1.PackageConditionReferencesUpdating))
+			for _, kind := range []string{fv1.PackageConditionBuildSucceeded, fv1.PackageConditionReady} {
+				c := conditions.Find(committed.Status.Conditions, kind)
+				require.NotNil(t, c)
+				assert.Equal(t, committed.Generation, c.ObservedGeneration)
+				assert.Equal(t, metav1.ConditionTrue, c.Status)
+			}
 			assert.Empty(t, committed.Status.PendingReferenceVersion)
 			before := len(fc.Actions())
 			_, err = restarted.reconcileContentChange(ctx, committed)
@@ -152,6 +158,9 @@ func TestRollbackDuringHashCommit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, hashA, live.Status.ContentHash)
 	assert.True(t, conditions.IsTrue(live.Status.Conditions, fv1.PackageConditionReferencesUpdating))
+	before, err := fc.CoreV1().Functions("default").Get(ctx, "a", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, before.Status.Conditions, "a superseded commit must not publish readiness")
 	_, err = r.reconcileContentChange(ctx, live)
 	require.NoError(t, err)
 	fn, err := fc.CoreV1().Functions("default").Get(ctx, "a", metav1.GetOptions{})
@@ -174,8 +183,13 @@ func TestPackageReferenceRetry(t *testing.T) {
 	})
 	interrupted := errors.New("interrupted")
 	attempts := map[string]int{}
+	statusWrites := map[string]int{}
 	fc.PrependReactor("update", "functions", func(a ktesting.Action) (bool, runtime.Object, error) {
 		name := updatedObject[*fv1.Function](t, a).Name
+		if a.GetSubresource() == "status" {
+			statusWrites[name]++
+			return false, nil, nil
+		}
 		attempts[name]++
 		if name == "b" && attempts[name] == 1 {
 			return true, nil, interrupted
@@ -193,6 +207,7 @@ func TestPackageReferenceRetry(t *testing.T) {
 	assert.Equal(t, 1, attempts["a"])
 	assert.Equal(t, 2, attempts["b"])
 	assert.Zero(t, attempts["cli"])
+	assert.Equal(t, map[string]int{"a": 1, "b": 1, "cli": 1}, statusWrites)
 }
 
 func TestRollbackWithOlderPackageCRD(t *testing.T) {
