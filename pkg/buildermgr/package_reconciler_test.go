@@ -834,3 +834,121 @@ func TestBuildRequestIdentity(t *testing.T) {
 	assert.Nil(t, stale)
 	assert.Empty(t, write(again, fv1.BuildStatusNone).Status.BuildRequestID)
 }
+
+func TestFunctionPublicationConflict(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"spec", "status"} {
+		for _, change := range []string{"label", "replacement", "deleting", "reassigned", "restamped", "opt-out", "new request", "gone"} {
+			t.Run(stage+"/"+change, func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				pkg := ociPkg("pkg", digestA, "")
+				fn := fnForPkg("fn", pkg.Name, "old", nil)
+				fn.UID = "original"
+				fn.Generation = 1
+				fc := newFissionFake(pkg, fn)
+				r := newTestPackageReconciler(t, fc)
+				writes := 0
+				fc.PrependReactor("update", "functions", func(a ktesting.Action) (bool, runtime.Object, error) {
+					if (a.GetSubresource() == "status") != (stage == "status") {
+						return false, nil, nil
+					}
+					writes++
+					if writes > 1 {
+						return false, nil, nil
+					}
+					live := updatedObject[*fv1.Function](t, a).DeepCopy()
+					if stage == "spec" {
+						live.Spec.Package.PackageRef = fn.Spec.Package.PackageRef
+					}
+					live.Status.Conditions = []metav1.Condition{{Type: "Other", Status: metav1.ConditionTrue}}
+					live.Labels = map[string]string{"concurrent": "kept"}
+					switch change {
+					case "replacement":
+						live.UID = "replacement"
+					case "deleting":
+						now := metav1.Now()
+						live.DeletionTimestamp = &now
+					case "reassigned":
+						live.Spec.Package.PackageRef.Name = "elsewhere"
+					case "restamped":
+						live.Spec.Package.PackageRef.ResourceVersion = "different"
+					case "opt-out":
+						live.Annotations = map[string]string{fv1.PackageAutoFollowDisabledAnnotation: "true"}
+					case "new request":
+						other := pkg.DeepCopy()
+						other.Status.BuildRequestID = "next"
+						other.Status.BuildStatus = fv1.BuildStatusPending
+						require.NoError(t, fc.Tracker().Update(fv1.SchemeGroupVersion.WithResource("packages"), other, pkg.Namespace))
+					case "gone":
+						require.NoError(t, fc.Tracker().Delete(a.GetResource(), live.Namespace, live.Name))
+						return true, nil, apierrors.NewNotFound(a.GetResource().GroupResource(), live.Name)
+					}
+					require.NoError(t, fc.Tracker().Update(a.GetResource(), live, live.Namespace))
+					return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), live.Name, nil)
+				})
+				items := []fv1.Function{*fn}
+				if stage == "spec" {
+					n, err := r.restampReferencingFunctions(ctx, pkg, items, true)
+					require.NoError(t, err)
+					assert.Equal(t, change == "label", n == 1)
+				} else {
+					markFunctionsForPackage(ctx, r.logger, fc, items, pkg, true)
+				}
+				got, err := fc.CoreV1().Functions(fn.Namespace).Get(ctx, fn.Name, metav1.GetOptions{})
+				if change == "gone" {
+					require.True(t, apierrors.IsNotFound(err))
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, "kept", got.Labels["concurrent"])
+				assert.True(t, conditions.IsTrue(got.Status.Conditions, "Other"))
+				assert.Equal(t, stage == "status" && change == "label", conditions.IsTrue(got.Status.Conditions, fv1.FunctionConditionReady))
+				assert.Equal(t, stage == "spec" && change == "label", got.Spec.Package.PackageRef.ResourceVersion == pkg.ResourceVersion)
+				assert.Equal(t, change == "label", writes == 2)
+			})
+		}
+	}
+}
+
+func TestFunctionPublicationGeneration(t *testing.T) {
+	t.Parallel()
+	for _, winner := range []string{"builder", "cli"} {
+		t.Run(winner, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			pkg := ociPkg("pkg", digestA, "")
+			fn := fnForPkg("fn", pkg.Name, "old", nil)
+			fn.Generation = 1
+			for _, kind := range []string{fv1.FunctionConditionReady, fv1.FunctionConditionPackageReady} {
+				conditions.Set(&fn.Status.Conditions, metav1.Condition{Type: kind, Status: metav1.ConditionTrue,
+					Reason: fv1.FunctionReasonPackageReady, ObservedGeneration: 1})
+			}
+			fc := newFissionFake(pkg, fn)
+			r := newTestPackageReconciler(t, fc)
+			fc.PrependReactor("update", "functions", func(a ktesting.Action) (bool, runtime.Object, error) {
+				if a.GetSubresource() == "status" {
+					return false, nil, nil
+				}
+				live := updatedObject[*fv1.Function](t, a).DeepCopy()
+				live.Generation++
+				require.NoError(t, fc.Tracker().Update(a.GetResource(), live, live.Namespace))
+				if winner == "cli" {
+					return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), live.Name, nil)
+				}
+				return true, live, nil
+			})
+			listed := []fv1.Function{*fn}
+			n, err := r.restampReferencingFunctions(ctx, pkg, listed, false)
+			require.NoError(t, err)
+			assert.Equal(t, winner == "builder", n == 1)
+			markFunctionsForPackage(ctx, r.logger, fc, listed, pkg, true)
+			got, err := fc.CoreV1().Functions(fn.Namespace).Get(ctx, fn.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Len(t, got.Status.Conditions, 2)
+			for _, c := range got.Status.Conditions {
+				assert.Equal(t, int64(2), c.ObservedGeneration, c.Type)
+			}
+		})
+	}
+}

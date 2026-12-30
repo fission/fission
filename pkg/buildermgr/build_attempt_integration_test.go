@@ -126,3 +126,52 @@ func TestBuildAttemptAPI(t *testing.T) {
 		})
 	}
 }
+
+func TestFunctionPublicationAPI(t *testing.T) {
+	cluster := &envtest.Environment{CRDDirectoryPaths: []string{"../../crds/v1"}, ErrorIfCRDPathMissing: true}
+	cfg, err := cluster.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cluster.Stop()) })
+	fc, err := versioned.NewForConfig(cfg)
+	require.NoError(t, err)
+	ctx := t.Context()
+	pkg, err := fc.CoreV1().Packages("default").Create(ctx, sourcePkg("source", fv1.BuildStatusRunning), metav1.CreateOptions{})
+	require.NoError(t, err)
+	r := newTestPackageReconciler(t, fc)
+	functions := fc.CoreV1().Functions(pkg.Namespace)
+	for _, name := range []string{"generation", "conflict"} {
+		t.Run(name, func(t *testing.T) {
+			fn := fnForPkg(name, pkg.Name, "1", nil)
+			fn.Spec.Environment = pkg.Spec.Environment
+			created, err := functions.Create(ctx, fn, metav1.CreateOptions{})
+			require.NoError(t, err)
+			markFunctionsForPackage(ctx, r.logger, fc, []fv1.Function{*created}, pkg, true)
+			listed, err := functions.Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Len(t, listed.Status.Conditions, 2)
+			if name == "conflict" {
+				edit := listed.DeepCopy()
+				edit.Labels = map[string]string{"keep": "yes"}
+				_, err = functions.Update(ctx, edit, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			items := []fv1.Function{*listed}
+			n, err := r.restampReferencingFunctions(ctx, pkg, items, false)
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			markFunctionsForPackage(ctx, r.logger, fc, items, pkg, true)
+			got, err := functions.Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Greater(t, got.Generation, listed.Generation)
+			assert.Equal(t, pkg.ResourceVersion, got.Spec.Package.PackageRef.ResourceVersion)
+			if name == "conflict" {
+				assert.Equal(t, "yes", got.Labels["keep"])
+			}
+			require.Len(t, got.Status.Conditions, 2)
+			for _, c := range got.Status.Conditions {
+				assert.Equal(t, got.Generation, c.ObservedGeneration, c.Type)
+				assert.Equal(t, metav1.ConditionTrue, c.Status)
+			}
+		})
+	}
+}
