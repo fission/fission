@@ -441,3 +441,48 @@ func TestWatchPackageBuildAttachment(t *testing.T) {
 		})
 	}
 }
+
+// A no-op update observes the Package before listing its Functions. A build
+// can finish during the list, before the first watch poll.
+func TestUpdateWatchObservedBuild(t *testing.T) {
+	// The CLI test client is global.
+	for _, tc := range []struct {
+		name                 string
+		status               fv1.BuildStatus
+		initial, final, want string
+	}{
+		{"running", fv1.BuildStatusRunning, "one", "one", "build failed"},
+		{"legacy pending", fv1.BuildStatusPending, "", "", "build failed"},
+		{"superseded", fv1.BuildStatusRunning, "one", "two", "build request changed"},
+		{"history", fv1.BuildStatusFailed, "one", "one", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := watchTestPackage(tc.status)
+			pkg.UID = "original"
+			pkg.Status.BuildRequestID = tc.initial
+			fc := fissionfake.NewClientset()
+			reads := 0
+			fc.PrependReactor("get", "packages", func(k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				p := pkg.DeepCopy()
+				if reads > 1 {
+					p.Status.BuildStatus = fv1.BuildStatusFailed
+					p.Status.BuildRequestID = tc.final
+				}
+				return true, p, nil
+			})
+			cmd.ResetClientsetForTest()
+			t.Cleanup(cmd.ResetClientsetForTest)
+			cmd.SetClientset(cmd.Client{FissionClientSet: fc, KubernetesClient: k8sfake.NewSimpleClientset(), Namespace: watchTestNS})
+			in := dummy.TestFlagSetWith(dummy.String(flagkey.Namespace, watchTestNS), dummy.String(flagkey.PkgName, watchTestPkg))
+			in.SetBool(flagkey.PkgWatch, true)
+			err := Update(in)
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+			assert.Equal(t, 2, reads)
+		})
+	}
+}

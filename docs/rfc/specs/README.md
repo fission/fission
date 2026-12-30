@@ -287,9 +287,9 @@ The negative controls overwrite active work or a result, keep an obsolete attemp
 The model cannot distinguish identical terminal results with no change in recorded build evidence.
 
 The `pkgwatch` model checks a terminal Package read before or after the watcher observes a pending build.
-The command can queue a build or attach to an existing one.
-The negative checks accept a replacement, accept a deleting Package, miss a fast failure or forget an earlier pending observation.
-`TestWatchPackageBuildIdentity`, `TestWatchPackageBuildAttachment` and `TestUpdateWatchFastFailure` exercise these cases.
+The command can queue a build or observe one during lookup or polling.
+The negative checks accept a replacement, accept a deleting Package, miss a fast failure or forget a build seen during lookup or polling.
+`TestWatchPackageBuildIdentity`, `TestWatchPackageBuildAttachment`, `TestUpdateWatchFastFailure`, `TestUpdateWatchObservedBuild` and `TestCreateWatchExistingBuild` exercise these cases.
 A UID identifies an object across builder writes.
 It cannot distinguish successive builds of that same object between polls.
 The model excludes the shared builder log stream.
