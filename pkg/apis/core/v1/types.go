@@ -1131,6 +1131,14 @@ type (
 		// +optional
 		PendingReferenceVersion string `json:"pendingReferenceVersion,omitempty"`
 
+		// ReadinessReferenceVersions contains the Function reference versions
+		// eligible for a pending successful readiness update. A deployment
+		// can have both a controller stamp and a concurrent CLI stamp.
+		// +optional
+		// +kubebuilder:validation:MaxItems=2
+		// +listType=atomic
+		ReadinessReferenceVersions []string `json:"readinessReferenceVersions,omitempty"`
+
 		// LastUpdateTimestamp will store the timestamp the package was last updated
 		// metav1.Time is a wrapper around time.Time which supports correct marshaling to YAML and JSON.
 		// https://github.com/kubernetes/apimachinery/blob/44bd77c24ef93cd3a5eb6fef64e514025d10d44e/pkg/apis/meta/v1/time.go#L26-L35

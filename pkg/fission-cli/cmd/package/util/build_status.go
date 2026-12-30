@@ -48,6 +48,8 @@ func PrepareBuildStatus(written, live *fv1.Package, requested fv1.BuildStatus) (
 		!reflect.DeepEqual(prior, current) {
 		return false, fmt.Errorf("package %s build changed during update, check the current package and retry", live.Name)
 	}
+	conditions.Delete(&cur.Conditions, fv1.PackageConditionFunctionReadinessPending)
+	cur.ReadinessReferenceVersions = nil
 	cur.BuildStatus = requested
 	cur.BuildAttemptID = ""
 	cur.BuildRequestID = ""

@@ -54,6 +54,10 @@ type PackageStatusApplyConfiguration struct {
 	// advance resourceVersion without changing the deployment. Retries
 	// reuse this target within the condition's observed generation.
 	PendingReferenceVersion *string `json:"pendingReferenceVersion,omitempty"`
+	// ReadinessReferenceVersions contains the Function reference versions
+	// eligible for a pending successful readiness update. A deployment
+	// can have both a controller stamp and a concurrent CLI stamp.
+	ReadinessReferenceVersions []string `json:"readinessReferenceVersions,omitempty"`
 	// LastUpdateTimestamp will store the timestamp the package was last updated
 	// metav1.Time is a wrapper around time.Time which supports correct marshaling to YAML and JSON.
 	// https://github.com/kubernetes/apimachinery/blob/44bd77c24ef93cd3a5eb6fef64e514025d10d44e/pkg/apis/meta/v1/time.go#L26-L35
@@ -113,6 +117,16 @@ func (b *PackageStatusApplyConfiguration) WithContentHash(value string) *Package
 // If called multiple times, the PendingReferenceVersion field is set to the value of the last call.
 func (b *PackageStatusApplyConfiguration) WithPendingReferenceVersion(value string) *PackageStatusApplyConfiguration {
 	b.PendingReferenceVersion = &value
+	return b
+}
+
+// WithReadinessReferenceVersions adds the given value to the ReadinessReferenceVersions field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ReadinessReferenceVersions field.
+func (b *PackageStatusApplyConfiguration) WithReadinessReferenceVersions(values ...string) *PackageStatusApplyConfiguration {
+	for i := range values {
+		b.ReadinessReferenceVersions = append(b.ReadinessReferenceVersions, values[i])
+	}
 	return b
 }
 

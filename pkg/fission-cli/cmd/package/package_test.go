@@ -642,6 +642,10 @@ func TestPackageStatusRace(t *testing.T) {
 			written.Status.BuildStatus = fv1.BuildStatusFailed
 			written.Status.BuildLog = "previous"
 			written.Status.BuildRequestID = "original"
+			written.Status.ReadinessReferenceVersions = []string{"old"}
+			conditions.Set(&written.Status.Conditions, metav1.Condition{
+				Type: fv1.PackageConditionFunctionReadinessPending, Status: metav1.ConditionTrue,
+			})
 			requested := fv1.BuildStatusPending
 			if strings.HasPrefix(change, "prebuilt") {
 				requested = fv1.BuildStatusNone
@@ -689,6 +693,8 @@ func TestPackageStatusRace(t *testing.T) {
 				assert.Equal(t, 2, writes)
 				assert.Equal(t, requested, got.Status.BuildStatus)
 				assert.Empty(t, got.Status.BuildAttemptID)
+				assert.Empty(t, got.Status.ReadinessReferenceVersions)
+				assert.Nil(t, conditions.Find(got.Status.Conditions, fv1.PackageConditionFunctionReadinessPending))
 				if requested == fv1.BuildStatusNone {
 					assert.Empty(t, got.Status.BuildRequestID)
 				} else {
