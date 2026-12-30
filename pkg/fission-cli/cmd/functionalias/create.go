@@ -87,11 +87,7 @@ func (opts *CreateSubCommand) run(input cli.Input) error {
 
 	if input.Bool(flagkey.AliasWait) {
 		timeout := input.Duration(flagkey.WaitTimeout)
-		// created.Spec.Version is empty for a PackageDigest-pinned alias;
-		// WaitForResolved treats that as "just wait for Resolved=True" (see
-		// its doc comment) since the caller cannot name the target version
-		// the async digest resolution will land on.
-		if err := WaitForResolved(input.Context(), opts.Client().FissionClientSet, created.Namespace, created.Name, created.Spec.Version, timeout); err != nil {
+		if err := WaitForWrittenAlias(input.Context(), opts.Client().FissionClientSet, created, timeout); err != nil {
 			return fmt.Errorf("error waiting for function alias to resolve: %w", err)
 		}
 		fmt.Printf("function alias '%v' resolved\n", created.Name)

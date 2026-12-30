@@ -68,10 +68,8 @@ func TestWaitForResolvedPublicNeverResolvedTimesOut(t *testing.T) {
 	assert.Contains(t, err.Error(), "timed out")
 }
 
-func TestWaitForResolvedEmptyWantVersionOnlyChecksResolvedCondition(t *testing.T) {
-	// alias update --wait on a PackageDigest-pinned alias: the caller cannot
-	// name the target version in advance, so wantVersion=="" degenerates to
-	// "wait for Resolved=True only".
+func TestWaitForResolvedDigestAcceptsCurrentVersion(t *testing.T) {
+	// The resolver supplies the concrete version for a digest pin.
 	fc := fissionfake.NewSimpleClientset(resolvedAlias("hello-v3")) //nolint:staticcheck
 	err := WaitForResolved(t.Context(), fc, "default", "prod", "", time.Second)
 	require.NoError(t, err)

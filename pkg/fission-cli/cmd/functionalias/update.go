@@ -5,13 +5,17 @@
 package functionalias
 
 import (
+	"context"
 	"fmt"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/cli"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
 	"github.com/fission/fission/pkg/fission-cli/util"
+	typedv1 "github.com/fission/fission/pkg/generated/clientset/versioned/typed/core/v1"
 )
 
 type UpdateSubCommand struct {
@@ -44,7 +48,11 @@ func (opts *UpdateSubCommand) complete(input cli.Input) error {
 
 func (opts *UpdateSubCommand) run(input cli.Input) error {
 	aliases := opts.Client().FissionClientSet.CoreV1().FunctionAliases(opts.namespace)
-	updated, err := util.UpdateOnConflict(input.Context(), aliases, opts.name, mutateAliasSpec(input))
+	original, err := aliases.Get(input.Context(), opts.name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("error getting function alias: %w", err)
+	}
+	updated, err := UpdateAlias(input.Context(), aliases, original, mutateAliasSpec(input))
 	if err != nil {
 		return fmt.Errorf("error updating function alias: %w", err)
 	}
@@ -53,11 +61,7 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 
 	if input.Bool(flagkey.AliasWait) {
 		timeout := input.Duration(flagkey.WaitTimeout)
-		// updated.Spec.Version is empty for a PackageDigest-pinned alias;
-		// waitForResolved treats that as "just wait for Resolved=True" (see
-		// its doc comment) since the caller cannot name the target version
-		// the async digest resolution will land on.
-		if err := WaitForResolved(input.Context(), opts.Client().FissionClientSet, opts.namespace, opts.name, updated.Spec.Version, timeout); err != nil {
+		if err := WaitForWrittenAlias(input.Context(), opts.Client().FissionClientSet, updated, timeout); err != nil {
 			return fmt.Errorf("error waiting for function alias to resolve: %w", err)
 		}
 		fmt.Printf("function alias '%v' resolved\n", opts.name)
@@ -66,17 +70,10 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 	return nil
 }
 
-// mutateAliasSpec builds the IsSet-gated mutation applied to the freshly
-// fetched FunctionAlias by util.UpdateOnConflict: only flags the user
-// actually passed change the resource, so an update that never mentions a
-// field leaves it intact. --version and --package-digest are mutually
-// exclusive pin styles (webhook-enforced XOR) — setting one clears the other
-// so a lone `alias update --version v2` moves a digest-pinned alias back to
-// name-pinning instead of tripping the XOR rule. --clear-weight is applied
-// last so it wins over a --weight/--secondary-version passed in the same
-// call, matching its "drop the split" intent.
-func mutateAliasSpec(input cli.Input) func(*fv1.FunctionAlias) {
-	return func(cur *fv1.FunctionAlias) {
+// Apply only flags the caller set. Version and digest pins are mutually
+// exclusive. Clear the split last so --clear-weight takes precedence.
+func mutateAliasSpec(input cli.Input) func(*fv1.FunctionAlias) error {
+	return func(cur *fv1.FunctionAlias) error {
 		if input.IsSet(flagkey.AliasVersion) {
 			cur.Spec.Version = input.String(flagkey.AliasVersion)
 			cur.Spec.PackageDigest = ""
@@ -96,5 +93,37 @@ func mutateAliasSpec(input cli.Input) func(*fv1.FunctionAlias) {
 			cur.Spec.Weight = nil
 			cur.Spec.SecondaryVersion = ""
 		}
+		return nil
 	}
+}
+
+// UpdateAlias applies the edit to the checked resource version. Reapply it
+// after a status conflict only if the same alias still has the same owner.
+func UpdateAlias(ctx context.Context, aliases typedv1.FunctionAliasInterface, original *fv1.FunctionAlias, mutate func(*fv1.FunctionAlias) error) (*fv1.FunctionAlias, error) {
+	apply := func(cur *fv1.FunctionAlias) error {
+		if err := checkTarget(original, cur); err != nil {
+			return err
+		}
+		return mutate(cur)
+	}
+	initial := original.DeepCopy()
+	if err := apply(initial); err != nil {
+		return nil, err
+	}
+	return util.UpdatePrepared(ctx, aliases, initial, apply)
+}
+
+func checkTarget(original, cur *fv1.FunctionAlias) error {
+	if cur.UID != original.UID || cur.DeletionTimestamp != nil || cur.Generation != original.Generation || cur.Spec.FunctionName != original.Spec.FunctionName {
+		return fmt.Errorf("function alias %q changed or is being deleted", original.Name)
+	}
+	// Even an empty deployment UID marks a spec-managed alias.
+	for _, key := range []string{fv1.SpecDeploymentUIDAnnotation, fv1.SpecDeploymentNameAnnotation} {
+		before, had := original.Annotations[key]
+		now, has := cur.Annotations[key]
+		if had != has || before != now {
+			return fmt.Errorf("function alias %q changed deployment ownership", original.Name)
+		}
+	}
+	return nil
 }
