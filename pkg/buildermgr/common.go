@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/dchest/uniuri"
 	"github.com/go-logr/logr"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 
@@ -335,6 +337,13 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 		}
 		// A build or explicit prebuilt recovery supersedes an interrupted deployment.
 		conditions.Delete(&fresh.Status.Conditions, fv1.PackageConditionReferencesUpdating)
+		conditions.Delete(&fresh.Status.Conditions, fv1.PackageConditionFunctionReadinessPending)
+		switch status {
+		case fv1.BuildStatusFailed:
+			queueReadiness(fresh)
+		case fv1.BuildStatusSucceeded, fv1.BuildStatusNone:
+			queueReadiness(fresh, pkg.ResourceVersion)
+		}
 		conditions.SetPackageBuild(&fresh.Status, fresh.Generation)
 		if fresh.Spec.Source.IsEmpty() {
 			conditions.Delete(&fresh.Status.Conditions, fv1.PackageConditionOCIPublished)
@@ -364,13 +373,14 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 // markFunctionsForPackage writes PackageReady + Ready conditions on every
 // Function in fns that references pkg. Used by the buildermgr to propagate
 // build outcome onto the dependent Functions' status subresources so users
-// can `kubectl wait --for=condition=Ready function/<name>`. Best-effort —
-// individual function writes log at V(1) on failure and keep going.
+// can `kubectl wait --for=condition=Ready function/<name>`. Continue after individual failures
+// and return them together so the controller can retry incomplete work.
 //
 // Fast-path: each function's in-memory Conditions are checked first; we
 // only Get + UpdateStatus when the new state would actually transition
 // (matching the user's "key transitions only" expectation).
-func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionClient versioned.Interface, fns []fv1.Function, pkg *fv1.Package, succeeded bool) {
+func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionClient versioned.Interface, fns []fv1.Function, pkg *fv1.Package, succeeded bool) error {
+	var failures error
 	condStatus := metav1.ConditionFalse
 	reason, message := fv1.FunctionReasonPackageFailed, "package build failed; see Package.Status.BuildLog"
 	if succeeded {
@@ -383,6 +393,10 @@ func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionCli
 	for i := range fns {
 		fn := &fns[i]
 		if !fn.ReferencesPackage(pkg) {
+			continue
+		}
+		if versions := pkg.Status.ReadinessReferenceVersions; succeeded && len(versions) > 0 &&
+			!slices.Contains(versions, fn.Spec.Package.PackageRef.ResourceVersion) {
 			continue
 		}
 		wantPkg := metav1.Condition{
@@ -415,7 +429,8 @@ func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionCli
 			// Another writer can have installed this exact deployment.
 			// Never certify an unrelated stamp, even on the same Package.
 			stamp := cur.Spec.Package.PackageRef.ResourceVersion
-			sameStamp := stamp == fn.Spec.Package.PackageRef.ResourceVersion || (succeeded && stamp == pkg.ResourceVersion)
+			sameStamp := stamp == fn.Spec.Package.PackageRef.ResourceVersion ||
+				(succeeded && len(pkg.Status.ReadinessReferenceVersions) == 0 && stamp == pkg.ResourceVersion)
 			if cur.UID != fn.UID || cur.DeletionTimestamp != nil || !cur.ReferencesPackage(pkg) || !sameStamp ||
 				(pkg.Status.BuildStatus == fv1.BuildStatusNone && cur.Annotations[fv1.PackageAutoFollowDisabledAnnotation] == "true") {
 				return nil
@@ -439,10 +454,12 @@ func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionCli
 			_, err = functions.UpdateStatus(ctx, cur, metav1.UpdateOptions{})
 			return err
 		})
-		if err != nil {
+		if err != nil && !apierrors.IsNotFound(err) {
 			logger.V(1).Info("function status: update failed", "name", fn.Name, "namespace", fn.Namespace, "error", err)
+			failures = errors.Join(failures, fmt.Errorf("publishing readiness for %s/%s: %w", fn.Namespace, fn.Name, err))
 		}
 	}
+	return failures
 }
 
 // setPackageOCIPublishCondition records the RFC-0012 producer outcome on the

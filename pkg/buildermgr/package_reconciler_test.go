@@ -564,7 +564,7 @@ func TestBuildConditionAfterFunctionChange(t *testing.T) {
 	live := fn.DeepCopy()
 	live.Spec.Package.PackageRef.Name = "other"
 	fc := newFissionFake(live)
-	markFunctionsForPackage(t.Context(), loggerfactory.GetLogger(), fc, []fv1.Function{*fn}, pkg, false)
+	require.NoError(t, markFunctionsForPackage(t.Context(), loggerfactory.GetLogger(), fc, []fv1.Function{*fn}, pkg, false))
 	got, err := fc.CoreV1().Functions("default").Get(t.Context(), "f", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, got.Status.Conditions)
@@ -655,7 +655,7 @@ func TestRestampImplicitPackageNamespace(t *testing.T) {
 	r := newTestPackageReconciler(t, fc)
 	_, err := r.reconcileContentChange(t.Context(), pkg)
 	require.NoError(t, err)
-	markFunctionsForPackage(t.Context(), r.logger, fc, []fv1.Function{*fn, *other}, pkg, true)
+	require.NoError(t, markFunctionsForPackage(t.Context(), r.logger, fc, []fv1.Function{*fn, *other}, pkg, true))
 	functions := fc.CoreV1().Functions(pkg.Namespace)
 	got, err := functions.Get(t.Context(), "local", metav1.GetOptions{})
 	require.NoError(t, err)
@@ -893,7 +893,7 @@ func TestFunctionPublicationConflict(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, change == "label", n == 1)
 				} else {
-					markFunctionsForPackage(ctx, r.logger, fc, items, pkg, true)
+					require.NoError(t, markFunctionsForPackage(ctx, r.logger, fc, items, pkg, true))
 				}
 				got, err := fc.CoreV1().Functions(fn.Namespace).Get(ctx, fn.Name, metav1.GetOptions{})
 				if change == "gone" {
@@ -942,7 +942,7 @@ func TestFunctionPublicationGeneration(t *testing.T) {
 			n, err := r.restampReferencingFunctions(ctx, pkg, listed, false)
 			require.NoError(t, err)
 			assert.Equal(t, winner == "builder", n == 1)
-			markFunctionsForPackage(ctx, r.logger, fc, listed, pkg, true)
+			require.NoError(t, markFunctionsForPackage(ctx, r.logger, fc, listed, pkg, true))
 			got, err := fc.CoreV1().Functions(fn.Namespace).Get(ctx, fn.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Len(t, got.Status.Conditions, 2)

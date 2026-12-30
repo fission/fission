@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensions "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -36,8 +37,10 @@ func TestBuildAttemptAPI(t *testing.T) {
 			fields := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"].Properties
 			require.Contains(t, fields, "buildAttemptID")
 			require.Contains(t, fields, "buildRequestID")
+			require.Contains(t, fields, "readinessReferenceVersions")
 			if schema != "current" {
 				delete(fields, "buildRequestID")
+				delete(fields, "readinessReferenceVersions")
 			}
 			if schema == "legacy" {
 				delete(fields, "buildAttemptID")
@@ -109,6 +112,12 @@ func TestBuildAttemptAPI(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, done)
 			assert.Empty(t, done.Status.BuildAttemptID)
+			require.True(t, readinessPending(done))
+			if schema == "current" {
+				assert.Equal(t, []string{published.ResourceVersion}, done.Status.ReadinessReferenceVersions)
+			} else {
+				assert.Empty(t, done.Status.ReadinessReferenceVersions)
+			}
 			assert.Equal(t, pending.Status.BuildRequestID, done.Status.BuildRequestID)
 			assert.Equal(t, fv1.BuildStatusSucceeded, done.Status.BuildStatus)
 			assert.Equal(t, upload.ArchiveDownloadUrl, done.Spec.Deployment.URL)
@@ -141,6 +150,9 @@ func TestFunctionPublicationAPI(t *testing.T) {
 	require.NoError(t, err)
 	r := newTestPackageReconciler(t, fc)
 	functions := fc.CoreV1().Functions(pkg.Namespace)
+	t.Run("readiness recovery", func(t *testing.T) {
+		testReadinessRecovery(t, fc)
+	})
 	t.Run("deployment edits", func(t *testing.T) {
 		testDeploymentEdits(t, fc)
 	})
@@ -150,7 +162,7 @@ func TestFunctionPublicationAPI(t *testing.T) {
 			fn.Spec.Environment = pkg.Spec.Environment
 			created, err := functions.Create(ctx, fn, metav1.CreateOptions{})
 			require.NoError(t, err)
-			markFunctionsForPackage(ctx, r.logger, fc, []fv1.Function{*created}, pkg, true)
+			require.NoError(t, markFunctionsForPackage(ctx, r.logger, fc, []fv1.Function{*created}, pkg, true))
 			listed, err := functions.Get(ctx, name, metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Len(t, listed.Status.Conditions, 2)
@@ -164,7 +176,7 @@ func TestFunctionPublicationAPI(t *testing.T) {
 			n, err := r.restampReferencingFunctions(ctx, pkg, items, false)
 			require.NoError(t, err)
 			require.Equal(t, 1, n)
-			markFunctionsForPackage(ctx, r.logger, fc, items, pkg, true)
+			require.NoError(t, markFunctionsForPackage(ctx, r.logger, fc, items, pkg, true))
 			got, err := functions.Get(ctx, name, metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Greater(t, got.Generation, listed.Generation)
@@ -228,4 +240,45 @@ func testDeploymentEdits(t *testing.T, fc versioned.Interface) {
 		}
 		fn = got
 	}
+}
+
+func testReadinessRecovery(t *testing.T, fc versioned.Interface) {
+	t.Helper()
+	ctx := t.Context()
+	packages := fc.CoreV1().Packages("default")
+	functions := fc.CoreV1().Functions("default")
+	initial := ociPkg("resume", digestA, "")
+	initial.ResourceVersion = ""
+	created, err := packages.Create(ctx, initial, metav1.CreateOptions{})
+	require.NoError(t, err)
+	// Simulate a process stopping immediately after recording the result.
+	done, err := updatePackage(ctx, loggerfactory.GetLogger(), fc, created, fv1.BuildStatusNone, "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, done)
+	require.True(t, readinessPending(done))
+	fn := fnForPkg("recover", done.Name, created.ResourceVersion, nil)
+	fn.Spec.Environment = created.Spec.Environment
+	_, err = functions.Create(ctx, fn, metav1.CreateOptions{})
+	require.NoError(t, err)
+	r := newTestPackageReconciler(t, fc, done.DeepCopy())
+	_, err = r.Reconcile(ctx, ctrl.Request{Name: done.Name, Namespace: done.Namespace})
+	require.NoError(t, err)
+	got, err := functions.Get(ctx, fn.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, conditions.IsTrue(got.Status.Conditions, fv1.FunctionConditionPackageReady))
+	clean, err := packages.Get(ctx, done.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, readinessPending(clean))
+	assert.Empty(t, clean.Status.ReadinessReferenceVersions)
+
+	// An old controller cannot acknowledge a newer result.
+	again, err := updatePackage(ctx, loggerfactory.GetLogger(), fc, clean, fv1.BuildStatusFailed, "new", nil)
+	require.NoError(t, err)
+	require.NotNil(t, again)
+	err = r.publishReadiness(ctx, done, nil)
+	require.True(t, apierrors.IsConflict(err))
+	latest, err := packages.Get(ctx, done.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, readinessPending(latest))
+	assert.Equal(t, again.ResourceVersion, latest.ResourceVersion)
 }
