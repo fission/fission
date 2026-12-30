@@ -389,22 +389,42 @@ func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionCli
 		if conditions.IsAt(fn.Status.Conditions, wantPkg) && conditions.IsAt(fn.Status.Conditions, wantReady) {
 			continue
 		}
-		cur, err := fissionClient.CoreV1().Functions(fn.Namespace).Get(ctx, fn.Name, metav1.GetOptions{})
+		functions := fissionClient.CoreV1().Functions(fn.Namespace)
+		recheck := false
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			if recheck {
+				live, err := currentBuild(ctx, fissionClient, pkg)
+				if err != nil || live == nil {
+					return err
+				}
+				if live.Generation != pkg.Generation {
+					return nil
+				}
+			}
+			cur, err := functions.Get(ctx, fn.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			// Another writer can have installed this exact deployment.
+			// Never certify an unrelated stamp, even on the same Package.
+			stamp := cur.Spec.Package.PackageRef.ResourceVersion
+			sameStamp := stamp == fn.Spec.Package.PackageRef.ResourceVersion || (succeeded && stamp == pkg.ResourceVersion)
+			if cur.UID != fn.UID || cur.DeletionTimestamp != nil || !cur.ReferencesPackage(pkg) || !sameStamp ||
+				(pkg.Status.BuildStatus == fv1.BuildStatusNone && cur.Annotations[fv1.PackageAutoFollowDisabledAnnotation] == "true") {
+				return nil
+			}
+			wantPkg.ObservedGeneration = cur.Generation
+			wantReady.ObservedGeneration = cur.Generation
+			if conditions.IsAt(cur.Status.Conditions, wantPkg) && conditions.IsAt(cur.Status.Conditions, wantReady) {
+				return nil
+			}
+			conditions.Set(&cur.Status.Conditions, wantPkg)
+			conditions.Set(&cur.Status.Conditions, wantReady)
+			recheck = true
+			_, err = functions.UpdateStatus(ctx, cur, metav1.UpdateOptions{})
+			return err
+		})
 		if err != nil {
-			logger.V(1).Info("function status: get failed", "name", fn.Name, "namespace", fn.Namespace, "error", err)
-			continue
-		}
-		if cur.UID != fn.UID || cur.DeletionTimestamp != nil || !cur.ReferencesPackage(pkg) {
-			continue
-		}
-		wantPkg.ObservedGeneration = cur.Generation
-		wantReady.ObservedGeneration = cur.Generation
-		if conditions.IsAt(cur.Status.Conditions, wantPkg) && conditions.IsAt(cur.Status.Conditions, wantReady) {
-			continue
-		}
-		conditions.Set(&cur.Status.Conditions, wantPkg)
-		conditions.Set(&cur.Status.Conditions, wantReady)
-		if _, err := fissionClient.CoreV1().Functions(fn.Namespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
 			logger.V(1).Info("function status: update failed", "name", fn.Name, "namespace", fn.Namespace, "error", err)
 		}
 	}

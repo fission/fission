@@ -36,7 +36,9 @@ import (
 // back to the caller — the executor's primary job is to return a usable
 // service URL, not to gate on status writes.
 func SetFunctionReady(ctx context.Context, logger logr.Logger, fissionClient versioned.Interface, fn *fv1.Function, reason, message string) {
-	if fissionClient == nil {
+	// A pinned version has its own serving pods, even when the snapshot
+	// and live Function happen to have the same generation.
+	if fissionClient == nil || fn.Labels[fv1.FUNCTION_VERSION] != "" {
 		return
 	}
 	want := metav1.Condition{
@@ -54,7 +56,10 @@ func SetFunctionReady(ctx context.Context, logger logr.Logger, fissionClient ver
 		logger.V(1).Info("function status: get failed", "name", fn.Name, "namespace", fn.Namespace, "error", err)
 		return
 	}
-	want.ObservedGeneration = cur.Generation
+	// A delayed success belongs only to the Function revision we served.
+	if cur.UID != fn.UID || cur.Generation != fn.Generation || cur.DeletionTimestamp != nil {
+		return
+	}
 	if conditions.IsAt(cur.Status.Conditions, want) {
 		return
 	}

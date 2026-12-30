@@ -612,11 +612,65 @@ func (r *PackageReconciler) restampReferencingFunctions(ctx context.Context, pkg
 		if honorOptOut && fn.Annotations[fv1.PackageAutoFollowDisabledAnnotation] == "true" {
 			continue
 		}
-		fn.Spec.Package.PackageRef.ResourceVersion = pkg.ResourceVersion
-		if _, err := r.fissionClient.CoreV1().Functions(fn.Namespace).Update(ctx, fn, metav1.UpdateOptions{}); err != nil {
+		updated, err := r.stampFunction(ctx, pkg, fn, honorOptOut)
+		if err != nil {
 			return stamped, err
 		}
-		stamped++
+		if updated != nil {
+			// The API advances generation for a spec change. The readiness
+			// fast path must compare conditions against that new generation.
+			fns[i] = *updated
+			stamped++
+		}
 	}
 	return stamped, nil
+}
+
+// stampFunction uses the listed resource version on the uncontended path.
+// After a conflict, preserve unrelated writes and never take ownership of a
+// different Function or replace a concurrent PackageRef.
+func (r *PackageReconciler) stampFunction(ctx context.Context, pkg *fv1.Package, listed *fv1.Function, honorOptOut bool) (*fv1.Function, error) {
+	functions := r.fissionClient.CoreV1().Functions(listed.Namespace)
+	var updated *fv1.Function
+	cur := listed.DeepCopy()
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if cur == nil {
+			live, err := currentBuild(ctx, r.fissionClient, pkg)
+			if err != nil || live == nil {
+				return err
+			}
+			if live.Generation != pkg.Generation || live.Status.PendingReferenceVersion != pkg.Status.PendingReferenceVersion {
+				return nil
+			}
+			cur, err = functions.Get(ctx, listed.Name, metav1.GetOptions{})
+			if err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if cur.UID != listed.UID || cur.DeletionTimestamp != nil || !cur.ReferencesPackage(pkg) ||
+				(honorOptOut && cur.Annotations[fv1.PackageAutoFollowDisabledAnnotation] == "true") {
+				return nil
+			}
+			if cur.Spec.Package.PackageRef.ResourceVersion == pkg.ResourceVersion {
+				// The CLI won the same write. Use its generation for readiness,
+				// without counting a second update.
+				*listed = *cur
+				return nil
+			}
+			if cur.ResolvedPackageRef() != listed.ResolvedPackageRef() {
+				return nil
+			}
+		}
+		if cur.DeletionTimestamp != nil {
+			return nil
+		}
+		cur.Spec.Package.PackageRef.ResourceVersion = pkg.ResourceVersion
+		result, err := functions.Update(ctx, cur, metav1.UpdateOptions{})
+		if err != nil {
+			cur = nil
+			return client.IgnoreNotFound(err)
+		}
+		updated = result
+		return nil
+	})
+	return updated, err
 }

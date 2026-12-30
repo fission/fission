@@ -1,0 +1,9 @@
+functionready-useresponse:Converged
+functionready-retryspec:Converged
+functionready-retrystatus:Converged
+functionready-checkreference:RespectChange
+functionready-checkbuild:RespectChange
+functionready-checkuid:OnlyServed
+functionready-checkgeneration:OnlyServed
+functionready-checkpin:OnlyServed
+functionready-checkdeletion:OnlyServed
