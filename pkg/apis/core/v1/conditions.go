@@ -27,6 +27,9 @@ const (
 	// PackageConditionReferencesUpdating is present while the builder manager
 	// propagates a deployment to Functions. It survives interrupted rollouts.
 	PackageConditionReferencesUpdating = "ReferencesUpdating"
+	// PackageConditionFunctionReadinessPending survives a restart between
+	// recording a Package result and notifying its dependent Functions.
+	PackageConditionFunctionReadinessPending = "FunctionReadinessPending"
 	// PackageConditionOCIPublished reports the RFC-0012 producer outcome:
 	// True = the build was published as a digest-pinned OCI image; False
 	// with reason OCIPublishDegraded = the push failed and the build fell

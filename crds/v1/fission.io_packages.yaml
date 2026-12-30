@@ -453,6 +453,16 @@ spec:
                   advance resourceVersion without changing the deployment. Retries
                   reuse this target within the condition's observed generation.
                 type: string
+              readinessReferenceVersions:
+                description: |-
+                  ReadinessReferenceVersions contains the Function reference versions
+                  eligible for a pending successful readiness update. A deployment
+                  can have both a controller stamp and a concurrent CLI stamp.
+                items:
+                  type: string
+                maxItems: 2
+                type: array
+                x-kubernetes-list-type: atomic
             type: object
         required:
         - metadata

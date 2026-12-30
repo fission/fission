@@ -1,0 +1,7 @@
+readinessdelivery-persist:Delivered
+readinessdelivery-resume:Delivered
+readinessdelivery-retry:Delivered
+readinessdelivery-compareversion:Delivered
+readinessdelivery-checkstamp:Unrelated
+readinessdelivery-includecli:Delivered
+readinessdelivery-dedup:Idempotent
