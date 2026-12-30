@@ -125,6 +125,7 @@ The text after the colon names the expected violation.
 | [`envroll.tla`](envroll.tla) · [checks](envroll.checks) | Partial image rollouts, retries and rollback | Newdeploy |
 | [`envscope.tla`](envscope.tla) · [checks](envscope.checks) | Environment references and runtime image changes | Builder manager, newdeploy and CLI |
 | [`pkgscope.tla`](pkgscope.tla) · [checks](pkgscope.checks) | Package references with an omitted namespace | Builder manager, versioning, executors and CLI |
+| [`deploymentready.tla`](deploymentready.tla) · [checks](deploymentready.checks) | Deployment readiness after a Package edit | Builder manager |
 | [`pkgrollback.tla`](pkgrollback.tla) · [checks](pkgrollback.checks) | Interrupted deployment and rollback | Builder manager, RFC-0029 |
 | [`buildresult.tla`](buildresult.tla) · [checks](buildresult.checks) | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
 | [`aliaswrite.tla`](aliaswrite.tla) · [checks](aliaswrite.checks) | Alias edits, rollback history and resolution waits | CLI, RFC-0025 |
@@ -1225,6 +1226,18 @@ It cannot prevent a new reference after the list.
 An omitted namespace must resolve to the function's namespace for reads and package events.
 An explicit foreign reference must stay distinct so validation can reject it.
 The builder checks the live reference again before it writes status.
+
+## Deployment readiness
+
+`deploymentready` starts with a successful build and replaces it with a supplied deployment or removes the last archive.
+It checks that the Package records its new generation and that an empty Package cannot advance a Function reference.
+An opted-out Function keeps its stamp during deployment.
+The CLI may already have advanced a reference before the controller records the content hash.
+The controller must then report Package readiness without replacing current executor evidence that the Function serves requests.
+A superseded status write or a later reference change must prevent publication to that Function.
+Eight negative checks remove one safeguard each.
+The model assumes successful Function status writes and excludes crashes between the Package commit and the best-effort Function updates.
+`TestDeploymentReadiness`, `TestDeploymentRemoved`, `TestRollbackDuringHashCommit` and the deployment edits in `TestFunctionPublicationAPI` exercise these cases.
 
 ## Interrupted package rollback
 
