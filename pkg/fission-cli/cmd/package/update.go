@@ -90,7 +90,7 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 	if input.Bool(flagkey.PkgWatch) {
 		// Builder completion may share a timestamp with the Pending write.
 		// Follow the write we made, even if the first read is already terminal.
-		watch := BuildWatch{Target: *newPkgMeta, OnlyInFlight: !updated.queued}
+		watch := BuildWatch{Target: *newPkgMeta, OnlyInFlight: !updated.queued, RequestID: updated.requestID}
 		return watch.Wait(input, opts.Client())
 	}
 
@@ -106,8 +106,9 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 }
 
 type packageUpdate struct {
-	meta   *metav1.ObjectMeta
-	queued bool
+	meta      *metav1.ObjectMeta
+	queued    bool
+	requestID string
 }
 
 func updatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1.Package) (*packageUpdate, error) {
@@ -331,7 +332,7 @@ func updatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 
 	fmt.Printf("Package '%v' updated\n", newPkg.GetName())
 
-	return &packageUpdate{meta: &newPkg.ObjectMeta, queued: needToRebuild}, nil
+	return &packageUpdate{meta: &newPkg.ObjectMeta, queued: needToRebuild, requestID: newPkg.Status.BuildRequestID}, nil
 }
 
 func UpdateFunctionPackageResourceVersion(ctx context.Context, client cmd.Client, pkgMeta *metav1.ObjectMeta, fnList ...fv1.Function) error {

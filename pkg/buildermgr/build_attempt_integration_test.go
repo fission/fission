@@ -27,12 +27,16 @@ import (
 func TestBuildAttemptAPI(t *testing.T) {
 	data, err := os.ReadFile("../../crds/v1/fission.io_packages.yaml")
 	require.NoError(t, err)
-	for _, schema := range []string{"current", "legacy"} {
+	for _, schema := range []string{"current", "attempt-only", "legacy"} {
 		t.Run(schema, func(t *testing.T) {
 			var crd apiextensions.CustomResourceDefinition
 			require.NoError(t, yaml.Unmarshal(data, &crd))
 			fields := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"].Properties
 			require.Contains(t, fields, "buildAttemptID")
+			require.Contains(t, fields, "buildRequestID")
+			if schema != "current" {
+				delete(fields, "buildRequestID")
+			}
 			if schema == "legacy" {
 				delete(fields, "buildAttemptID")
 			}
@@ -56,9 +60,19 @@ func TestBuildAttemptAPI(t *testing.T) {
 
 			pkg, err := client.Create(ctx, sourcePkg("attempt", fv1.BuildStatusPending), metav1.CreateOptions{})
 			require.NoError(t, err)
+			pkg, err = setInitialBuildStatus(ctx, fc, pkg)
+			require.NoError(t, err)
+			require.NotNil(t, pkg)
+			require.Equal(t, fv1.BuildStatusPending, pkg.Status.BuildStatus)
+			if schema == "current" {
+				require.NotEmpty(t, pkg.Status.BuildRequestID)
+			} else {
+				require.Empty(t, pkg.Status.BuildRequestID)
+			}
 			first, err := updatePackage(ctx, logger, fc, pkg, fv1.BuildStatusRunning, "", nil)
 			require.NoError(t, err)
 			require.NotNil(t, first)
+			require.Equal(t, pkg.Status.BuildRequestID, first.Status.BuildRequestID)
 			if schema == "legacy" {
 				require.Empty(t, first.Status.BuildAttemptID)
 			} else {
@@ -70,6 +84,13 @@ func TestBuildAttemptAPI(t *testing.T) {
 			second, err := updatePackage(ctx, logger, fc, pending, fv1.BuildStatusRunning, "", nil)
 			require.NoError(t, err)
 			require.NotNil(t, second)
+			require.Equal(t, pending.Status.BuildRequestID, second.Status.BuildRequestID)
+			if schema == "current" {
+				require.NotEqual(t, first.Status.BuildRequestID, second.Status.BuildRequestID)
+				old, err := currentBuild(ctx, fc, first)
+				require.NoError(t, err)
+				require.Nil(t, old)
+			}
 			require.NotEqual(t, first.ResourceVersion, second.ResourceVersion)
 			upload := &fetcher.ArchiveUploadResponse{ArchiveDownloadUrl: "http://example/result.zip"}
 			stale, err := publishDeployment(ctx, fc, first, upload)
@@ -86,6 +107,7 @@ func TestBuildAttemptAPI(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, done)
 			assert.Empty(t, done.Status.BuildAttemptID)
+			assert.Equal(t, pending.Status.BuildRequestID, done.Status.BuildRequestID)
 			assert.Equal(t, fv1.BuildStatusSucceeded, done.Status.BuildStatus)
 			assert.Equal(t, upload.ArchiveDownloadUrl, done.Spec.Deployment.URL)
 

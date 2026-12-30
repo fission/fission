@@ -334,6 +334,11 @@ spec:
                   BuildAttemptID identifies the manager attempt that owns a running
                   build. A restart replaces it even when the inputs are identical.
                 type: string
+              buildRequestID:
+                description: |-
+                  BuildRequestID identifies one queued build through manager restarts
+                  and completion. Prebuilt packages and older clusters can omit it.
+                type: string
               buildlog:
                 description: BuildLog stores build log during the compilation.
                 type: string

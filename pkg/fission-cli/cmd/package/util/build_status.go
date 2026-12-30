@@ -12,6 +12,7 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/conditions"
+	"github.com/fission/fission/pkg/utils/uuid"
 )
 
 // PrepareBuildStatus decides whether a pending build or a prebuilt deployment
@@ -42,13 +43,17 @@ func PrepareBuildStatus(written, live *fv1.Package, requested fv1.BuildStatus) (
 	// Older CRDs can drop attempt IDs. As in buildermgr.currentBuild,
 	// an intervening write then invalidates a running attempt.
 	unknownAttempt := cur.BuildStatus == fv1.BuildStatusRunning && cur.BuildAttemptID == "" && written.ResourceVersion != live.ResourceVersion
-	if unknownAttempt || before.BuildStatus != cur.BuildStatus || before.BuildAttemptID != cur.BuildAttemptID ||
+	if before.BuildRequestID != cur.BuildRequestID || unknownAttempt || before.BuildStatus != cur.BuildStatus || before.BuildAttemptID != cur.BuildAttemptID ||
 		!before.LastUpdateTimestamp.Equal(&cur.LastUpdateTimestamp) || before.BuildLog != cur.BuildLog ||
 		!reflect.DeepEqual(prior, current) {
 		return false, fmt.Errorf("package %s build changed during update, check the current package and retry", live.Name)
 	}
 	cur.BuildStatus = requested
 	cur.BuildAttemptID = ""
+	cur.BuildRequestID = ""
+	if requested == fv1.BuildStatusPending {
+		cur.BuildRequestID = uuid.NewString()
+	}
 	cur.BuildLog = ""
 	cur.LastUpdateTimestamp = metav1.Now()
 	conditions.SetPackageBuild(cur, live.Generation)

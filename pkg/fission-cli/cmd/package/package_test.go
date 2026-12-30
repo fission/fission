@@ -635,12 +635,13 @@ func TestPrebuiltUpdate(t *testing.T) {
 
 func TestPackageStatusRace(t *testing.T) {
 	t.Parallel()
-	for _, change := range []string{"pending", "running", "finished", "new failure", "new log", "prebuilt restart", "prebuilt legacy", "prebuilt supersedes", "metadata"} {
+	for _, change := range []string{"pending", "running", "finished", "new failure", "new log", "identical failure", "prebuilt restart", "prebuilt legacy", "prebuilt supersedes", "metadata"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
 			written := &fv1.Package{Name: "p", Namespace: "default", UID: "first", Generation: 2, ResourceVersion: "one"}
 			written.Status.BuildStatus = fv1.BuildStatusFailed
 			written.Status.BuildLog = "previous"
+			written.Status.BuildRequestID = "original"
 			requested := fv1.BuildStatusPending
 			if strings.HasPrefix(change, "prebuilt") {
 				requested = fv1.BuildStatusNone
@@ -665,6 +666,8 @@ func TestPackageStatusRace(t *testing.T) {
 				next.Status.BuildStatus = fv1.BuildStatusSucceeded
 			case "new failure":
 				conditions.SetPackageBuild(&next.Status, 2)
+			case "identical failure":
+				next.Status.BuildRequestID = "later"
 			case "new log":
 				next.Status.BuildLog = "later failure"
 			}
@@ -686,6 +689,12 @@ func TestPackageStatusRace(t *testing.T) {
 				assert.Equal(t, 2, writes)
 				assert.Equal(t, requested, got.Status.BuildStatus)
 				assert.Empty(t, got.Status.BuildAttemptID)
+				if requested == fv1.BuildStatusNone {
+					assert.Empty(t, got.Status.BuildRequestID)
+				} else {
+					assert.NotEmpty(t, got.Status.BuildRequestID)
+					assert.NotEqual(t, written.Status.BuildRequestID, got.Status.BuildRequestID)
+				}
 				assert.Equal(t, "yes", got.Labels["keep"])
 			case "running", "pending":
 				require.NoError(t, err)

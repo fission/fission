@@ -52,6 +52,7 @@ The text after the colon names the expected violation.
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
 | [`specwrite.tla`](specwrite.tla) · [checks](specwrite.checks) | Spec update and Package build conflicts | CLI |
 | [`specprune.tla`](specprune.tla) · [checks](specprune.checks) | Spec adoption, prune selection and delete preconditions | CLI |
+| [`buildrequest.tla`](buildrequest.tla) · [checks](buildrequest.checks) | Package request identity across retries and watches | CLI and builder manager |
 | [`pkgstatus.tla`](pkgstatus.tla) · [checks](pkgstatus.checks) | Package build requests and prebuilt status changes | CLI |
 | [`pkgwatch.tla`](pkgwatch.tla) · [checks](pkgwatch.checks) | Package identity and build completion during a CLI watch | CLI |
 | [`functionedit.tla`](functionedit.tla) · [checks](functionedit.checks) | Function edits after a conflict with an optional Package write | CLI |
@@ -268,6 +269,14 @@ A conflict can require a fresh read before retrying the delete.
 The negative checks broaden adoption, allow an empty deployment UID, accept a replacement or an ownership transfer, or write during a dry run.
 `TestSpecPruneOwnership` and `TestSpecPruneConflict` cover the selection and retry paths.
 The model assumes one competing write and excludes explicit deletion by name.
+
+The `buildrequest` model holds generation, timestamp, log and conditions fixed across two failures.
+It checks that restarting a manager preserves the request and that a stale retry cannot overwrite a later failure.
+A watcher follows the request from the status response or the first read.
+Five negative controls remove ID rotation, preservation, initial binding, watch validation or retry validation.
+The model assumes the CRD stores request IDs and writers assign unique IDs.
+`TestBuildAttemptAPI` also checks older schemas that discard them.
+A CLI that has already seen an ID stops if a writer drops it.
 
 The `pkgstatus` model starts after a Package spec write and holds UID and generation fixed.
 A builder or metadata writer can race the first read or the status commit.
