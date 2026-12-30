@@ -39,9 +39,9 @@ const (
 
 type CreateSubCommand struct {
 	cmd.CommandActioner
-	function    *fv1.Function
-	packageMeta metav1.ObjectMeta
-	specFile    string
+	function   *fv1.Function
+	buildWatch _package.BuildWatch
+	specFile   string
 }
 
 func Create(input cli.Input) error {
@@ -460,6 +460,7 @@ func (opts *CreateSubCommand) complete(input cli.Input) error {
 			pkgMetadata = &pkg.ObjectMeta
 		}
 
+		opts.buildWatch = _package.WatchFromPackage(pkg)
 		envName = pkg.Spec.Environment.Name
 		if envName != input.String(flagkey.FnEnvironmentName) {
 			console.Warn("Function's environment is different than package's environment, package's environment will be used for creating function")
@@ -527,6 +528,7 @@ func (opts *CreateSubCommand) complete(input cli.Input) error {
 		if err != nil {
 			return fmt.Errorf("error creating package: %w", err)
 		}
+		opts.buildWatch = _package.BuildWatch{Target: *pkgMetadata}
 	}
 
 	// Secret/configmap references point at the function namespace when creating
@@ -600,7 +602,6 @@ func (opts *CreateSubCommand) complete(input cli.Input) error {
 		Name:      envName,
 		Namespace: fnNamespace,
 	}
-	opts.packageMeta = *pkgMetadata
 	opts.function.Spec.Package = fv1.FunctionPackageRef{
 		FunctionName: entrypoint,
 		PackageRef: fv1.PackageRef{
@@ -718,8 +719,7 @@ func (opts *CreateSubCommand) watchBuildIfRequested(input cli.Input) error {
 	if !input.Bool(flagkey.PkgWatch) {
 		return nil
 	}
-	watch := _package.BuildWatch{Target: opts.packageMeta, OnlyInFlight: input.String(flagkey.FnPackageName) != ""}
-	return watch.Wait(input, opts.Client())
+	return opts.buildWatch.Wait(input, opts.Client())
 }
 
 func getInvokeStrategy(input cli.Input, existingInvokeStrategy *fv1.InvokeStrategy) (strategy *fv1.InvokeStrategy, err error) {

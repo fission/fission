@@ -44,6 +44,16 @@ type BuildWatch struct {
 	OnlyInFlight bool
 }
 
+// WatchFromPackage remembers a build already observed by a command, even
+// if it finishes before polling starts. A terminal snapshot is history.
+func WatchFromPackage(pkg *fv1.Package) BuildWatch {
+	w := BuildWatch{Target: pkg.ObjectMeta, OnlyInFlight: !IsBuildInFlight(pkg.Status.BuildStatus)}
+	if !w.OnlyInFlight {
+		w.RequestID = pkg.Status.BuildRequestID
+	}
+	return w
+}
+
 // WatchPackageBuild binds a name-only watch to the first successful read.
 // Commands that already know the UID use BuildWatch directly.
 func WatchPackageBuild(input cli.Input, client cmd.Client, namespace, name string) error {

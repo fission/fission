@@ -79,7 +79,7 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 		return nil
 	}
 
-	newPkgMeta := updated.meta
+	newPkgMeta := &updated.ObjectMeta
 	if pkg.ResourceVersion != newPkgMeta.ResourceVersion {
 		err = UpdateFunctionPackageResourceVersion(input.Context(), opts.Client(), newPkgMeta, fnList...)
 		if err != nil {
@@ -88,10 +88,7 @@ func (opts *UpdateSubCommand) run(input cli.Input) error {
 	}
 
 	if input.Bool(flagkey.PkgWatch) {
-		// Builder completion may share a timestamp with the Pending write.
-		// Follow the write we made, even if the first read is already terminal.
-		watch := BuildWatch{Target: *newPkgMeta, OnlyInFlight: !updated.queued, RequestID: updated.requestID}
-		return watch.Wait(input, opts.Client())
+		return WatchFromPackage(updated).Wait(input, opts.Client())
 	}
 
 	return nil
@@ -102,16 +99,10 @@ func UpdatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 	if err != nil {
 		return nil, err
 	}
-	return updated.meta, nil
+	return &updated.ObjectMeta, nil
 }
 
-type packageUpdate struct {
-	meta      *metav1.ObjectMeta
-	queued    bool
-	requestID string
-}
-
-func updatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1.Package) (*packageUpdate, error) {
+func updatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1.Package) (*fv1.Package, error) {
 	envName := input.String(flagkey.PkgEnvironment)
 	srcArchiveFiles := input.StringSlice(flagkey.PkgSrcArchive)
 	deployArchiveFiles := input.StringSlice(flagkey.PkgDeployArchive)
@@ -267,7 +258,7 @@ func updatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 		// `fn update --pkg <other-package>` lands here (it re-points a function
 		// at a package it does not modify) and still has to re-stamp the
 		// function's PackageRef, or the function keeps serving the old package.
-		return &packageUpdate{meta: &pkg.ObjectMeta}, nil
+		return pkg, nil
 	}
 
 	// An explicit deployment is ready to serve even if the environment
@@ -294,7 +285,7 @@ func updatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 
 		if existing := fr.PackageInSpecs(pkg, true, true); existing != nil {
 			fmt.Printf("Re-using previously created package %s\n", existing.Name)
-			return &packageUpdate{meta: &existing.ObjectMeta}, nil
+			return existing, nil
 		}
 
 		// SpecSave rejects duplicates. Append this new document so we
@@ -303,7 +294,7 @@ func updatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 		if err != nil {
 			return nil, fmt.Errorf("error saving package spec: %w", err)
 		}
-		return &packageUpdate{meta: &pkg.ObjectMeta}, nil
+		return pkg, nil
 	}
 
 	packages := client.FissionClientSet.CoreV1().Packages(pkg.Namespace)
@@ -332,7 +323,7 @@ func updatePackage(input cli.Input, client cmd.Client, specFile string, pkg *fv1
 
 	fmt.Printf("Package '%v' updated\n", newPkg.GetName())
 
-	return &packageUpdate{meta: &newPkg.ObjectMeta, queued: needToRebuild, requestID: newPkg.Status.BuildRequestID}, nil
+	return newPkg, nil
 }
 
 func UpdateFunctionPackageResourceVersion(ctx context.Context, client cmd.Client, pkgMeta *metav1.ObjectMeta, fnList ...fv1.Function) error {
