@@ -19,6 +19,9 @@ import (
 type PackageStatusApplyConfiguration struct {
 	// BuildStatus is the package build status.
 	BuildStatus *corev1.BuildStatus `json:"buildstatus,omitempty"`
+	// BuildRequestID identifies one queued build through manager restarts
+	// and completion. Prebuilt packages and older clusters can omit it.
+	BuildRequestID *string `json:"buildRequestID,omitempty"`
 	// BuildAttemptID identifies the manager attempt that owns a running
 	// build. A restart replaces it even when the inputs are identical.
 	BuildAttemptID *string `json:"buildAttemptID,omitempty"`
@@ -70,6 +73,14 @@ func PackageStatus() *PackageStatusApplyConfiguration {
 // If called multiple times, the BuildStatus field is set to the value of the last call.
 func (b *PackageStatusApplyConfiguration) WithBuildStatus(value corev1.BuildStatus) *PackageStatusApplyConfiguration {
 	b.BuildStatus = &value
+	return b
+}
+
+// WithBuildRequestID sets the BuildRequestID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BuildRequestID field is set to the value of the last call.
+func (b *PackageStatusApplyConfiguration) WithBuildRequestID(value string) *PackageStatusApplyConfiguration {
+	b.BuildRequestID = &value
 	return b
 }
 

@@ -573,6 +573,7 @@ func setInitialBuildStatus(ctx context.Context, fissionClient versioned.Interfac
 			fresh.Status.BuildStatus = fv1.BuildStatusFailed
 			fresh.Status.BuildLog = "Both deploy and source archive are empty"
 		}
+		fresh.Status.BuildRequestID = buildRequestID(fv1.PackageStatus{}, fresh.Status.BuildStatus)
 		conditions.SetPackageBuild(&fresh.Status, fresh.Generation)
 		var uerr error
 		out, uerr = packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})

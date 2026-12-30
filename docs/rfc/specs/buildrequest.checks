@@ -1,0 +1,5 @@
+buildrequest-rotate:KeepFailure
+buildrequest-preserve:Stable
+buildrequest-bind:OwnResult
+buildrequest-checkwatch:OwnResult
+buildrequest-checkretry:KeepFailure

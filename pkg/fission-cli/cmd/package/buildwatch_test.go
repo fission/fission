@@ -303,18 +303,25 @@ func TestWatchPackageBuildIdentity(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, want string }{
 		{"replacement", "replaced"}, {"deletion", "delet"}, {"builder write", ""},
+		{"new request", "build request changed"}, {"missing request", "build request changed"},
+		{"before first read", "build request changed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				original := watchTestPackage(fv1.BuildStatusRunning)
 				original.UID = "original"
+				original.Status.BuildRequestID = "first"
 				next := original.DeepCopy()
 				next.ResourceVersion = "new"
 				next.Generation++
 				next.Status.BuildStatus = fv1.BuildStatusSucceeded
 				next.Status.BuildLog = "terminal output"
 				switch tc.name {
+				case "new request":
+					next.Status.BuildRequestID = "second"
+				case "missing request":
+					next.Status.BuildRequestID = ""
 				case "replacement":
 					next.UID = "other"
 				case "deletion":
@@ -332,7 +339,11 @@ func TestWatchPackageBuildIdentity(t *testing.T) {
 				})
 				client := cmd.Client{FissionClientSet: fc, KubernetesClient: k8sfake.NewSimpleClientset()}
 				var out bytes.Buffer
-				err := watchTestTarget().watch(t.Context(), client, &out)
+				watch := watchTestTarget()
+				if tc.name == "before first read" {
+					watch.RequestID = "earlier"
+				}
+				err := watch.watch(t.Context(), client, &out)
 				if tc.want != "" {
 					require.ErrorContains(t, err, tc.want)
 					assert.NotContains(t, out.String(), "terminal output")

@@ -53,14 +53,14 @@ func (opts *RebuildSubCommand) run(input cli.Input) error {
 			pkg.Name, fv1.BuildStatusFailed)
 	}
 
-	_, err = updatePackageStatus(input.Context(), opts.Client(), pkg, fv1.BuildStatusPending, fv1.BuildStatusFailed)
+	updated, err := updatePackageStatus(input.Context(), opts.Client(), pkg, fv1.BuildStatusPending, fv1.BuildStatusFailed)
 	if err != nil {
 		return fmt.Errorf("update package status: %w", err)
 	}
 
 	fmt.Fprintf(input.Stdout(), "Retrying build for pkg %v\n", pkg.Name)
 	if input.Bool(flagkey.PkgWatch) {
-		return (BuildWatch{Target: pkg.ObjectMeta}).Wait(input, opts.Client())
+		return (BuildWatch{Target: updated.ObjectMeta, RequestID: updated.Status.BuildRequestID}).Wait(input, opts.Client())
 	}
 	fmt.Fprintf(input.Stdout(), "Use \"fission pkg info --name %v\" to view status\n", pkg.Name)
 	return nil

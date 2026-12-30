@@ -1087,6 +1087,10 @@ type (
 		// +kubebuilder:validation:Enum="";pending;running;succeeded;failed;none
 		BuildStatus BuildStatus `json:"buildstatus,omitempty"`
 
+		// BuildRequestID identifies one queued build through manager restarts
+		// and completion. Prebuilt packages and older clusters can omit it.
+		BuildRequestID string `json:"buildRequestID,omitempty"`
+
 		// BuildAttemptID identifies the manager attempt that owns a running
 		// build. A restart replaces it even when the inputs are identical.
 		// +optional

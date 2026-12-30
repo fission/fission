@@ -804,3 +804,33 @@ func TestSourceFilename(t *testing.T) {
 	assert.LessOrEqual(t, len(name)+len(".tmp"), 255)
 	assert.NotEqual(t, name, sourceFilename(longName))
 }
+
+func TestBuildRequestIdentity(t *testing.T) {
+	t.Parallel()
+	pkg := sourcePkg("request", fv1.BuildStatusPending)
+	fc := newFissionFake(pkg)
+	logger := loggerfactory.GetLogger()
+	write := func(from *fv1.Package, status fv1.BuildStatus) *fv1.Package {
+		t.Helper()
+		got, err := updatePackage(t.Context(), logger, fc, from, status, "", nil)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		return got
+	}
+	first := write(pkg, fv1.BuildStatusRunning)
+	require.NotEmpty(t, first.Status.BuildRequestID)
+	resumed := write(first, fv1.BuildStatusRunning)
+	assert.Equal(t, first.Status.BuildRequestID, resumed.Status.BuildRequestID)
+	assert.NotEqual(t, first.Status.BuildAttemptID, resumed.Status.BuildAttemptID)
+	failed := write(resumed, fv1.BuildStatusFailed)
+	assert.Equal(t, first.Status.BuildRequestID, failed.Status.BuildRequestID)
+	queued := write(failed, fv1.BuildStatusPending)
+	require.NotEmpty(t, queued.Status.BuildRequestID)
+	assert.NotEqual(t, failed.Status.BuildRequestID, queued.Status.BuildRequestID)
+	again := write(queued, fv1.BuildStatusFailed)
+	assert.Equal(t, queued.Status.BuildRequestID, again.Status.BuildRequestID)
+	stale, err := updatePackage(t.Context(), logger, fc, failed, fv1.BuildStatusPending, "", nil)
+	require.NoError(t, err)
+	assert.Nil(t, stale)
+	assert.Empty(t, write(again, fv1.BuildStatusNone).Status.BuildRequestID)
+}

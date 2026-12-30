@@ -40,6 +40,7 @@ const buildWatchMaxConsecutiveGetErrors = 5
 // OnlyInFlight skips terminal history when the command did not queue a build.
 type BuildWatch struct {
 	Target       metav1.ObjectMeta
+	RequestID    string
 	OnlyInFlight bool
 }
 
@@ -65,6 +66,7 @@ func (w BuildWatch) Wait(input cli.Input, client cmd.Client) error {
 func (w BuildWatch) watch(ctx context.Context, client cmd.Client, out io.Writer) error {
 	namespace, name := w.Target.Namespace, w.Target.Name
 	uid := w.Target.UID
+	requestID := w.RequestID
 	lw := logdb.NewLockedWriter(out)
 
 	streamCtx, stopStream := context.WithCancel(ctx)
@@ -106,6 +108,12 @@ func (w BuildWatch) watch(ctx context.Context, client cmd.Client, out io.Writer)
 		if p.DeletionTimestamp != nil {
 			return false, fmt.Errorf("package %s/%s is being deleted", namespace, name)
 		}
+		// Older CRDs prune the ID. Once we have seen one, never report
+		// a result that cannot be attributed to that request.
+		if requestID != "" && requestID != p.Status.BuildRequestID {
+			return false, fmt.Errorf("package %s/%s build request changed or lost its identity", namespace, name)
+		}
+		requestID = p.Status.BuildRequestID
 		if pkg == nil {
 			uid = p.UID
 			inFlight := IsBuildInFlight(p.Status.BuildStatus)

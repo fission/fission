@@ -244,6 +244,7 @@ func currentBuild(ctx context.Context, fissionClient versioned.Interface, pkg *f
 	}
 	if fresh.UID != pkg.UID || fresh.DeletionTimestamp != nil ||
 		fresh.Status.BuildStatus != pkg.Status.BuildStatus ||
+		fresh.Status.BuildRequestID != pkg.Status.BuildRequestID ||
 		fresh.Spec.Environment != pkg.Spec.Environment || fresh.Spec.BuildCommand != pkg.Spec.BuildCommand ||
 		PackageContentHash(fresh.Spec) != PackageContentHash(pkg.Spec) {
 		return nil, nil
@@ -285,6 +286,19 @@ func publishDeployment(ctx context.Context, fissionClient versioned.Interface, p
 	return published, err
 }
 
+func buildRequestID(previous fv1.PackageStatus, next fv1.BuildStatus) string {
+	if next == fv1.BuildStatusNone {
+		return ""
+	}
+	// A manager can start directly from a completed or legacy package.
+	// Only an in-flight request can carry its identity into another attempt.
+	if next != fv1.BuildStatusPending && previous.BuildRequestID != "" &&
+		(previous.BuildStatus == fv1.BuildStatusPending || previous.BuildStatus == fv1.BuildStatusRunning) {
+		return previous.BuildRequestID
+	}
+	return uuid.NewString()
+}
+
 func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versioned.Interface,
 	pkg *fv1.Package, status fv1.BuildStatus, buildLogs string,
 	uploadResp *fetcher.ArchiveUploadResponse) (*fv1.Package, error) {
@@ -294,6 +308,7 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 	// append upload errors after the builder applies its own limit.
 	buildLogs = builder.LimitBuildLog(buildLogs)
 	builtHash := PackageContentHash(pkg.Spec)
+	requestID := buildRequestID(pkg.Status, status)
 	var attempt string
 	if status == fv1.BuildStatusRunning {
 		attempt = uniuri.NewLen(24)
@@ -311,6 +326,7 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 		// may return an empty object.
 		fresh.Status = fv1.PackageStatus{
 			BuildStatus:         status,
+			BuildRequestID:      requestID,
 			BuildAttemptID:      attempt,
 			BuildLog:            buildLogs,
 			LastUpdateTimestamp: metav1.Time{Time: time.Now().UTC()},
