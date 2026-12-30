@@ -690,6 +690,9 @@ func waitForServer(ctx context.Context, hostPort int) error {
 func specialize(ctx context.Context, cfg runConfig, hostPort int) error {
 	client := &http.Client{Timeout: 30 * time.Second}
 	url := specializeURL(hostPort, cfg.envVersion)
+	if err := httpx.WaitForRuntime(ctx, client, url, specializeMaxRetries); err != nil {
+		return err
+	}
 
 	if cfg.envVersion < 2 {
 		return httpx.PostWithConnRetry(ctx, client, url, "text/plain", nil, logr.Logger{}, specializeMaxRetries, nil)

@@ -6,10 +6,9 @@ package fetcher
 
 import (
 	"context"
-	"errors"
-	"net"
-	"syscall"
 	"time"
+
+	"github.com/fission/fission/pkg/utils/httpx"
 )
 
 // Retry policy for the specialization cold path: per-error-class sleep
@@ -75,12 +74,5 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// SpecializationDialFailure identifies failures before a connection was made.
-// HTTP clients wrap the operation in a URL error. A reset or premature EOF
-// can follow a successful POST and must not trigger another load.
-func SpecializationDialFailure(err error) bool {
-	if op, ok := errors.AsType[*net.OpError](err); ok {
-		return op.Op == "dial"
-	}
-	return errors.Is(err, syscall.ECONNREFUSED)
-}
+// SpecializationDialFailure uses the same dial classification as direct loads.
+func SpecializationDialFailure(err error) bool { return httpx.SpecializationDialFailure(err) }

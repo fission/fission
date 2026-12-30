@@ -37,11 +37,16 @@ type runtimeEnvRequest struct {
 
 func checkEnvAck(resp *http.Response) (int, error) {
 	defer resp.Body.Close()
+	// Do not read an upgraded connection or an error response. A runtime
+	// can echo the sensitive values we just sent it.
+	if resp.StatusCode != http.StatusOK {
+		return http.StatusBadGateway, errors.New("runtime did not acknowledge environment injection")
+	}
 	var ack struct {
 		Applied bool `json:"envApplied"`
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1025))
-	if resp.StatusCode != http.StatusOK || err != nil || len(data) > 1024 || json.Unmarshal(data, &ack) != nil || !ack.Applied {
+	if err != nil || len(data) > 1024 || json.Unmarshal(data, &ack) != nil || !ack.Applied {
 		// An untrusted runtime can echo its request. Never propagate the response.
 		return http.StatusBadGateway, errors.New("runtime did not acknowledge environment injection")
 	}

@@ -204,6 +204,12 @@ func sendRequest[Req any](logger logr.Logger, ctx context.Context, httpClient *h
 				return respBody, nil
 			}
 
+			// Only an error response can report a preparation failure.
+			// Do not wait for EOF on a protocol upgrade or replay a redirect.
+			if policy == specializeOnce && resp.StatusCode < http.StatusBadRequest {
+				resp.Body.Close()
+				return nil, fmt.Errorf("fetcher did not confirm specialization (HTTP %d)", resp.StatusCode)
+			}
 			lastErr = ferror.MakeErrorFromHTTP(resp) // closes non-200 responses
 			if policy == specializeOnce && resp.Header.Get(fetcher.SpecializeRetryHeader) != fetcher.RetryBeforeLoad {
 				// A proxy or an older fetcher cannot confirm whether the

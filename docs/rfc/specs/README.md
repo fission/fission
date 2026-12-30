@@ -107,6 +107,7 @@ The text after the colon names the expected violation.
 | [`coldowner.tla`](coldowner.tla) · [checks](coldowner.checks) | Function identity after pool specialization | Executor |
 | [`buildlog.tla`](buildlog.tla) · [checks](buildlog.checks) | Build log retention across builder and manager releases | Builder, builder manager |
 | [`wsevent.tla`](wsevent.tla) · [checks](wsevent.checks) | WebSocket holds across pod replacement and idle scans | Executor |
+| [`directload.tla`](directload.tla) · [checks](directload.checks) | Direct runtime loads through Docker and image volumes | CLI and executor |
 | [`specializeretry.tla`](specializeretry.tla) · [checks](specializeretry.checks) | Executor and fetcher retries during runtime startup | Fetcher |
 | [`fetchrecovery.tla`](fetchrecovery.tla) · [checks](fetchrecovery.checks) | Recovery of interrupted fetches after container restart | Fetcher |
 | [`fetchstage.tla`](fetchstage.tla) · [checks](fetchstage.checks) | Overlapping archive downloads and publication | Fetcher |
@@ -1014,6 +1015,16 @@ It must check both the request count and the hold again under the pool lock afte
 The model abstracts other retention checks and does not cover forced deletion.
 
 ## Runtime specialization retries
+
+`directload` models the CLI and image-volume paths that bypass the fetcher.
+A Docker proxy can accept a connection before the runtime listens.
+Only a server-wide OPTIONS probe can retry after a lost reply during that startup window.
+A failed dial can retry a load, but a delivered request can already have taken effect.
+The model checks one invocation with two attempts per stage.
+Negative controls skip the probe, stop after a probe failure, replay a lost or redirected request, or accept an HTTP upgrade.
+The ordinary Node.js runtime confirms an installed function with 202.
+The model excludes environment injection, which requires a separate acknowledgment.
+Independent callers and retries inside intermediaries are outside this model.
 
 `specializeretry` follows one executor request through at most two fetcher attempts.
 The runtime startup budget is two abstract ticks.

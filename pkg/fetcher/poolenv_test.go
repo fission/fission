@@ -42,7 +42,7 @@ func TestPoolEnv(t *testing.T) {
 		body   string
 		ok     bool
 	}{
-		{200, PoolEnvAck, true}, {200, "", false}, {200, "{}", false}, {200, `{"envApplied":false}`, false}, {200, PoolEnvAck + "x", false}, {204, PoolEnvAck, false}, {500, "private-marker", false}, {200, `{"envApplied":true,"envApplied":false}`, false},
+		{200, PoolEnvAck, true}, {200, "", false}, {200, "{}", false}, {200, `{"envApplied":false}`, false}, {200, PoolEnvAck + "x", false}, {202, PoolEnvAck, false}, {204, PoolEnvAck, false}, {500, "private-marker", false}, {200, `{"envApplied":true,"envApplied":false}`, false},
 	} {
 		f.httpClient = &http.Client{Transport: archiveTransport(func(r *http.Request) (*http.Response, error) {
 			require.Equal(t, "http://127.0.0.1:8888/v2/specialize-env", r.URL.String())
@@ -76,4 +76,15 @@ func TestPoolEnv(t *testing.T) {
 	ref.Name = "fission-internal-auth-keys"
 	_, err = f.resolvePoolEnv(t.Context(), load, sources)
 	require.Error(t, err)
+}
+
+func TestRejectUpgradeBeforeReading(t *testing.T) {
+	t.Parallel()
+	body := readChunk(func([]byte) (int, error) {
+		t.Fatal("unexpected read from upgraded runtime connection")
+		return 0, io.EOF
+	})
+	status, err := checkEnvAck(&http.Response{StatusCode: http.StatusSwitchingProtocols, Body: io.NopCloser(body)})
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadGateway, status)
 }
