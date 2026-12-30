@@ -73,6 +73,8 @@ func makePackageReconciler(logger logr.Logger, client client.Client, fissionClie
 	}
 }
 
+const emptyPackageLog = "Both deploy and source archive are empty"
+
 func (r *PackageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	pkg := &fv1.Package{}
 	if err := r.client.Get(ctx, req.NamespacedName, pkg); err != nil {
@@ -86,6 +88,14 @@ func (r *PackageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if pkg.DeletionTimestamp != nil {
 		return ctrl.Result{}, nil
+	}
+	// Removing the last archive must not publish an unusable revision.
+	// Fresh creates use the same failure in setInitialBuildStatus.
+	if pkg.Status.BuildStatus != "" && pkg.Spec.Source.IsEmpty() && pkg.Spec.Deployment.IsEmpty() {
+		if pkg.Status.BuildStatus == fv1.BuildStatusFailed && pkg.Status.ContentHash == PackageContentHash(pkg.Spec) {
+			return ctrl.Result{}, nil
+		}
+		return r.failBuild(ctx, r.logger, pkg, emptyPackageLog)
 	}
 	switch pkg.Status.BuildStatus {
 	case "":
@@ -207,6 +217,7 @@ func (r *PackageReconciler) reconcileContentChange(ctx context.Context, pkg *fv1
 		return ctrl.Result{}, nil
 	}
 
+	var ready []fv1.Function
 	if !seeding {
 		// Deploy-only / OCI: nothing to build, so propagate directly.
 		fnList, err := r.fissionClient.CoreV1().Functions(pkg.Namespace).List(ctx, metav1.ListOptions{})
@@ -232,17 +243,34 @@ func (r *PackageReconciler) reconcileContentChange(ctx context.Context, pkg *fv1
 		if version := target.Status.PendingReferenceVersion; version != "" {
 			stamp.ResourceVersion = version
 		}
-		followers := slices.DeleteFunc(fnList.Items, func(fn fv1.Function) bool {
-			return fn.Spec.Package.PackageRef.ResourceVersion == pkg.ResourceVersion
-		})
+		// The CLI may have stamped the current version while the controller
+		// was writing the marker. Include those Functions in readiness only.
+		followers := fnList.Items[:0]
+		for i := range fnList.Items {
+			fn := &fnList.Items[i]
+			if !fn.ReferencesPackage(pkg) || fn.Annotations[fv1.PackageAutoFollowDisabledAnnotation] == "true" {
+				continue
+			}
+			if fn.Spec.Package.PackageRef.ResourceVersion == pkg.ResourceVersion {
+				ready = append(ready, *fn)
+			} else {
+				followers = append(followers, *fn)
+			}
+		}
 		stamped, err := r.restampReferencingFunctions(ctx, stamp, followers, true)
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("error re-stamping functions after content change: %w", err)
 		}
+		for i := range followers {
+			// A conflict can leave the Function on a different stamp.
+			if followers[i].Spec.Package.PackageRef.ResourceVersion == stamp.ResourceVersion {
+				ready = append(ready, followers[i])
+			}
+		}
 		logger.Info("package content change reconciled", "functions_restamped", stamped)
 		pkg = target
 	}
-	return r.recordContentHash(ctx, pkg, current)
+	return r.recordContentHash(ctx, pkg, current, ready)
 }
 
 // beginReferenceUpdate checks the live package before changing any Functions.
@@ -269,9 +297,10 @@ func (r *PackageReconciler) beginReferenceUpdate(ctx context.Context, pkg *fv1.P
 
 // Commit the hash and clear the marker in a single status write. If the
 // package changed during propagation, leave the marker for the next pass.
-func (r *PackageReconciler) recordContentHash(ctx context.Context, pkg *fv1.Package, hash string) (ctrl.Result, error) {
+func (r *PackageReconciler) recordContentHash(ctx context.Context, pkg *fv1.Package, hash string, ready []fv1.Function) (ctrl.Result, error) {
 	packages := r.fissionClient.CoreV1().Packages(pkg.Namespace)
 	var result ctrl.Result
+	var committed *fv1.Package
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest, err := packages.Get(ctx, pkg.Name, metav1.GetOptions{})
 		if err != nil {
@@ -288,19 +317,38 @@ func (r *PackageReconciler) recordContentHash(ctx context.Context, pkg *fv1.Pack
 			}
 		} else if latest.Generation != pkg.Generation || PackageContentHash(latest.Spec) != hash ||
 			latest.Status.BuildStatus != pkg.Status.BuildStatus || latest.Status.ContentHash != pkg.Status.ContentHash ||
+			latest.Status.BuildRequestID != pkg.Status.BuildRequestID ||
 			latest.Status.PendingReferenceVersion != pkg.Status.PendingReferenceVersion ||
 			!conditions.IsTrue(latest.Status.Conditions, fv1.PackageConditionReferencesUpdating) {
 			result.RequeueAfter = convergeRequeueInterval
 			return nil
 		}
+		if conditions.IsTrue(pkg.Status.Conditions, fv1.PackageConditionReferencesUpdating) {
+			// This is a supplied deployment, even if the previous revision
+			// was built from source. Do not attribute its build to this spec.
+			latest.Status = fv1.PackageStatus{
+				BuildStatus: fv1.BuildStatusNone, LastUpdateTimestamp: metav1.Now(),
+				Conditions: latest.Status.Conditions,
+			}
+			conditions.Delete(&latest.Status.Conditions, fv1.PackageConditionOCIPublished)
+			conditions.SetPackageBuild(&latest.Status, latest.Generation)
+		}
 		latest.Status.ContentHash = hash
 		latest.Status.PendingReferenceVersion = ""
 		conditions.Delete(&latest.Status.Conditions, fv1.PackageConditionReferencesUpdating)
-		_, err = packages.UpdateStatus(ctx, latest, metav1.UpdateOptions{})
+		// A failed UpdateStatus can return an empty object. A later retry
+		// that detects a rollback must not publish that failed response.
+		saved, err := packages.UpdateStatus(ctx, latest, metav1.UpdateOptions{})
+		if err == nil {
+			committed = saved
+		}
 		return err
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, fmt.Errorf("error recording package content hash: %w", err)
+	}
+	if err == nil && committed != nil && len(ready) > 0 {
+		markFunctionsForPackage(ctx, r.logger, r.fissionClient, ready, committed, true)
 	}
 	return result, nil
 }
@@ -571,7 +619,7 @@ func setInitialBuildStatus(ctx context.Context, fissionClient versioned.Interfac
 		} else {
 			// mark package failed since we cannot do anything with it.
 			fresh.Status.BuildStatus = fv1.BuildStatusFailed
-			fresh.Status.BuildLog = "Both deploy and source archive are empty"
+			fresh.Status.BuildLog = emptyPackageLog
 		}
 		fresh.Status.BuildRequestID = buildRequestID(fv1.PackageStatus{}, fresh.Status.BuildStatus)
 		conditions.SetPackageBuild(&fresh.Status, fresh.Generation)

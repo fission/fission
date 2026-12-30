@@ -336,7 +336,11 @@ func updatePackage(ctx context.Context, logger logr.Logger, fissionClient versio
 		// A build or explicit prebuilt recovery supersedes an interrupted deployment.
 		conditions.Delete(&fresh.Status.Conditions, fv1.PackageConditionReferencesUpdating)
 		conditions.SetPackageBuild(&fresh.Status, fresh.Generation)
-		setPackageOCIPublishCondition(&fresh.Status, uploadResp, fresh.Generation)
+		if fresh.Spec.Source.IsEmpty() {
+			conditions.Delete(&fresh.Status.Conditions, fv1.PackageConditionOCIPublished)
+		} else {
+			setPackageOCIPublishCondition(&fresh.Status, uploadResp, fresh.Generation)
+		}
 		result, uerr := packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
 		if uerr == nil {
 			// With a pruning CRD two starts in one timestamp tick can
@@ -372,6 +376,9 @@ func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionCli
 	if succeeded {
 		condStatus = metav1.ConditionTrue
 		reason, message = fv1.FunctionReasonPackageReady, "package built and ready to deploy"
+		if pkg.Status.BuildStatus == fv1.BuildStatusNone {
+			message = "package has a pre-built deployment archive"
+		}
 	}
 	for i := range fns {
 		fn := &fns[i]
@@ -415,11 +422,19 @@ func markFunctionsForPackage(ctx context.Context, logger logr.Logger, fissionCli
 			}
 			wantPkg.ObservedGeneration = cur.Generation
 			wantReady.ObservedGeneration = cur.Generation
-			if conditions.IsAt(cur.Status.Conditions, wantPkg) && conditions.IsAt(cur.Status.Conditions, wantReady) {
+			// The executor may already have confirmed this revision serves
+			// traffic. Keep that stronger evidence on a successful publish.
+			available := succeeded && conditions.IsAt(cur.Status.Conditions, metav1.Condition{
+				Type: fv1.FunctionConditionReady, Status: metav1.ConditionTrue,
+				Reason: fv1.FunctionReasonReady, ObservedGeneration: cur.Generation,
+			})
+			changed := conditions.Set(&cur.Status.Conditions, wantPkg)
+			if !available {
+				changed = conditions.Set(&cur.Status.Conditions, wantReady) || changed
+			}
+			if !changed {
 				return nil
 			}
-			conditions.Set(&cur.Status.Conditions, wantPkg)
-			conditions.Set(&cur.Status.Conditions, wantReady)
 			recheck = true
 			_, err = functions.UpdateStatus(ctx, cur, metav1.UpdateOptions{})
 			return err

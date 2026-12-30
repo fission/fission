@@ -15,10 +15,12 @@ import (
 	"github.com/stretchr/testify/require"
 	apiextensions "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fetcher"
 	"github.com/fission/fission/pkg/generated/clientset/versioned"
 	"github.com/fission/fission/pkg/utils/loggerfactory"
@@ -139,6 +141,9 @@ func TestFunctionPublicationAPI(t *testing.T) {
 	require.NoError(t, err)
 	r := newTestPackageReconciler(t, fc)
 	functions := fc.CoreV1().Functions(pkg.Namespace)
+	t.Run("deployment edits", func(t *testing.T) {
+		testDeploymentEdits(t, fc)
+	})
 	for _, name := range []string{"generation", "conflict"} {
 		t.Run(name, func(t *testing.T) {
 			fn := fnForPkg(name, pkg.Name, "1", nil)
@@ -173,5 +178,54 @@ func TestFunctionPublicationAPI(t *testing.T) {
 				assert.Equal(t, metav1.ConditionTrue, c.Status)
 			}
 		})
+	}
+}
+
+func testDeploymentEdits(t *testing.T, fc versioned.Interface) {
+	t.Helper()
+	ctx := t.Context()
+	packages := fc.CoreV1().Packages("default")
+	functions := fc.CoreV1().Functions("default")
+	initial := ociPkg("deployment", digestA, "")
+	initial.ResourceVersion = ""
+	pkg, err := packages.Create(ctx, initial, metav1.CreateOptions{})
+	require.NoError(t, err)
+	pkg, err = setInitialBuildStatus(ctx, fc, pkg)
+	require.NoError(t, err)
+	require.NotNil(t, pkg)
+	fn := fnForPkg("consumer", pkg.Name, pkg.ResourceVersion, nil)
+	fn.Spec.Environment = pkg.Spec.Environment
+	_, err = functions.Create(ctx, fn, metav1.CreateOptions{})
+	require.NoError(t, err)
+	for _, archive := range []fv1.Archive{ociPkg("p", digestB, "").Spec.Deployment, {}, initial.Spec.Deployment} {
+		pkg.Spec.Deployment = archive
+		edit, err := packages.Update(ctx, pkg, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		r := newTestPackageReconciler(t, fc, edit.DeepCopy())
+		result, err := r.Reconcile(ctx, ctrl.Request{Name: edit.Name, Namespace: edit.Namespace})
+		require.NoError(t, err)
+		require.Empty(t, result)
+		pkg, err = packages.Get(ctx, edit.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		got, err := functions.Get(ctx, fn.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		if archive.IsEmpty() {
+			require.Equal(t, fv1.BuildStatusFailed, pkg.Status.BuildStatus)
+			assert.Equal(t, fn.Spec.Package.PackageRef.ResourceVersion, got.Spec.Package.PackageRef.ResourceVersion)
+		} else {
+			require.Equal(t, fv1.BuildStatusNone, pkg.Status.BuildStatus)
+			assert.Equal(t, edit.ResourceVersion, got.Spec.Package.PackageRef.ResourceVersion)
+		}
+		ready := conditions.Find(pkg.Status.Conditions, fv1.PackageConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, pkg.Generation, ready.ObservedGeneration)
+		assert.Equal(t, !archive.IsEmpty(), ready.Status == metav1.ConditionTrue)
+		for _, kind := range []string{fv1.FunctionConditionReady, fv1.FunctionConditionPackageReady} {
+			c := conditions.Find(got.Status.Conditions, kind)
+			require.NotNil(t, c)
+			assert.Equal(t, got.Generation, c.ObservedGeneration)
+			assert.Equal(t, ready.Status, c.Status)
+		}
+		fn = got
 	}
 }
