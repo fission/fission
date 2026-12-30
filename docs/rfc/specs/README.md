@@ -125,6 +125,7 @@ The text after the colon names the expected violation.
 | [`envroll.tla`](envroll.tla) · [checks](envroll.checks) | Partial image rollouts, retries and rollback | Newdeploy |
 | [`envscope.tla`](envscope.tla) · [checks](envscope.checks) | Environment references and runtime image changes | Builder manager, newdeploy and CLI |
 | [`pkgscope.tla`](pkgscope.tla) · [checks](pkgscope.checks) | Package references with an omitted namespace | Builder manager, versioning, executors and CLI |
+| [`readinessdelivery.tla`](readinessdelivery.tla) · [checks](readinessdelivery.checks) | Recovering interrupted Function status writes | Builder manager |
 | [`deploymentready.tla`](deploymentready.tla) · [checks](deploymentready.checks) | Deployment readiness after a Package edit | Builder manager |
 | [`pkgrollback.tla`](pkgrollback.tla) · [checks](pkgrollback.checks) | Interrupted deployment and rollback | Builder manager, RFC-0029 |
 | [`buildresult.tla`](buildresult.tla) · [checks](buildresult.checks) | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
@@ -1236,8 +1237,30 @@ The CLI may already have advanced a reference before the controller records the 
 The controller must then report Package readiness without replacing current executor evidence that the Function serves requests.
 A superseded status write or a later reference change must prevent publication to that Function.
 Eight negative checks remove one safeguard each.
-The model assumes successful Function status writes and excludes crashes between the Package commit and the best-effort Function updates.
+The model assumes successful Function status writes.
+The `readinessdelivery` model covers interruptions after the Package commit.
 `TestDeploymentReadiness`, `TestDeploymentRemoved`, `TestRollbackDuringHashCommit` and the deployment edits in `TestFunctionPublicationAPI` exercise these cases.
+
+## Recovering Function readiness
+
+`readinessdelivery` starts with a committed deployment and three Functions.
+Two reference the controller and CLI versions of that deployment.
+The third references another version.
+One controller crash and one failed status write can interrupt delivery.
+A newer Package commit can race the acknowledgment of the first.
+The model checks that the controller skips unrelated references and completed writes.
+After the queue drains, both eligible Functions must report the latest result.
+Weak fairness for controller work implies eventual completion under these bounds.
+Seven negative controls remove persistence, recovery, retry, version checks, CLI coverage or duplicate suppression.
+
+The controller sets `FunctionReadinessPending` in the same status write as the Package result.
+It clears the condition with a resource version precondition after updating the Functions.
+The model assumes the current CRD and fixed Function identities.
+It excludes edits during individual writes and persistent API failures.
+Older CRDs can prune `readinessReferenceVersions`.
+On those clusters, the original worker can use its Function list, but a restarted worker skips success updates without a verified reference.
+Failed builds do not advance references and use the live list of dependent Functions.
+`TestResumeReadiness`, `TestResumeReadinessOwnership` and the recovery case of `TestFunctionPublicationAPI` exercise these paths.
 
 ## Interrupted package rollback
 
