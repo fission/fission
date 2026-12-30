@@ -124,6 +124,7 @@ The text after the colon names the expected violation.
 | [`pkgscope.tla`](pkgscope.tla) · [checks](pkgscope.checks) | Package references with an omitted namespace | Builder manager, versioning, executors and CLI |
 | [`pkgrollback.tla`](pkgrollback.tla) · [checks](pkgrollback.checks) | Interrupted deployment and rollback | Builder manager, RFC-0029 |
 | [`buildresult.tla`](buildresult.tla) · [checks](buildresult.checks) | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
+| [`aliaswrite.tla`](aliaswrite.tla) · [checks](aliaswrite.checks) | Alias edits, rollback history and resolution waits | CLI, RFC-0025 |
 | [`aliasresult.tla`](aliasresult.tla) · [checks](aliasresult.checks) | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
 | [`canaryreset.tla`](canaryreset.tla) · [checks](canaryreset.checks) | Canary restart scheduling and status conflicts | Canary controller and CLI |
 | [`canarystep.tla`](canarystep.tla) · [checks](canarystep.checks) | Canary traffic and status decisions during concurrent updates | CanaryConfig, RFC-0025 |
@@ -241,6 +242,15 @@ See `TestFunctionCacheMiss`, `TestFunctionCleanupRetry`, `TestFunctionDeleteAfte
 The negative checks truncate the previous snapshot, accept a late sample or start work after observing parent cancellation.
 `TestScenarioTimeout` and `TestRunCancellation` exercise the corresponding Go paths.
 The model assumes atomic same-directory rename and excludes storage failure and drivers that ignore cancellation.
+
+## Alias edits and rollback
+
+The `aliaswrite` model follows a digest update or a rollback selected from alias history.
+One competing change can occur before the write or during the wait.
+The controller can resolve the target after the write.
+The model checks that status changes can retry and that only the written generation can confirm resolution.
+Six negative controls remove checks for identity, deployment ownership, generation, history, controller observation or the target of the wait.
+`TestRollbackConflict` and `TestAliasWaitAfterWrite` also cover deletion, which the model omits.
 
 ## Environment reconciliation
 
