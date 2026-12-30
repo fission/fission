@@ -28,6 +28,7 @@ type RollbackSubCommand struct {
 	target    string
 	detach    bool
 	oldTarget string
+	original  *fv1.FunctionAlias
 }
 
 // Rollback repoints a FunctionAlias at a previously resolved FunctionVersion
@@ -94,6 +95,7 @@ func (opts *RollbackSubCommand) complete(input cli.Input) error {
 			opts.aliasName, opts.target)
 	}
 
+	opts.original = alias
 	opts.oldTarget = aliasTargetDisplay(alias.Spec)
 
 	return nil
@@ -104,7 +106,13 @@ func (opts *RollbackSubCommand) run(input cli.Input) error {
 
 	aliases := opts.Client().FissionClientSet.CoreV1().FunctionAliases(opts.namespace)
 
-	_, err := util.UpdateOnConflict(input.Context(), aliases, opts.aliasName, func(cur *fv1.FunctionAlias) {
+	updated, err := functionalias.UpdateAlias(input.Context(), aliases, opts.original, func(cur *fv1.FunctionAlias) error {
+		if !input.IsSet(flagkey.FnRollbackTo) {
+			hist := cur.Status.History
+			if len(hist) == 0 || hist[len(hist)-1].Version != opts.target {
+				return fmt.Errorf("rollback history changed for alias %q", cur.Name)
+			}
+		}
 		// Full repoint: name-pin wins over any previous digest pin (a digest
 		// pin would fight the resolver over which version is "current"), and
 		// Weight/SecondaryVersion are cleared so a rollback mid-canary stops
@@ -118,6 +126,7 @@ func (opts *RollbackSubCommand) run(input cli.Input) error {
 			delete(cur.Annotations, spec.FISSION_DEPLOYMENT_UID_KEY)
 			delete(cur.Annotations, spec.FISSION_DEPLOYMENT_NAME_KEY)
 		}
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("error rolling back function alias '%v': %w", opts.aliasName, err)
@@ -127,7 +136,7 @@ func (opts *RollbackSubCommand) run(input cli.Input) error {
 
 	if input.Bool(flagkey.FnRollbackWait) {
 		timeout := input.Duration(flagkey.WaitTimeout)
-		if err := functionalias.WaitForResolved(input.Context(), opts.Client().FissionClientSet, opts.namespace, opts.aliasName, opts.target, timeout); err != nil {
+		if err := functionalias.WaitForWrittenAlias(input.Context(), opts.Client().FissionClientSet, updated, timeout); err != nil {
 			return fmt.Errorf("error waiting for function alias to resolve: %w", err)
 		}
 		fmt.Printf("function alias '%v' resolved\n", opts.aliasName)

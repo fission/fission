@@ -19,22 +19,16 @@ import (
 	"github.com/fission/fission/pkg/generated/clientset/versioned"
 )
 
-// waitForResolved polls get until the FunctionAlias's Resolved condition is
-// True and (when wantVersion is non-empty) Status.ResolvedVersion equals
-// wantVersion, or ctx is done. wantVersion=="" only waits for Resolved=True —
-// the shape `alias update --wait` needs for a PackageDigest-pinned alias,
-// where resolution happens asynchronously against a target the caller cannot
-// name in advance (see FunctionAliasSpec's XOR of Version/PackageDigest).
-// `fn rollback --wait` always passes the explicit target version it just set.
-// interval is the poll period; mirrors function.waitForPackageBuild. The poll
-// scaffold itself is util.PollUntil, shared with util.WaitForCondition and
-// function.waitForPackageBuild.
+// A digest pin has no known version at write time. In both modes the
+// resolver must have observed the current generation and supplied a target.
 func waitForResolved(ctx context.Context, get func(context.Context) (*fv1.FunctionAlias, error), wantVersion string, interval time.Duration) error {
 	check := func(ctx context.Context) (bool, error) {
 		alias, err := get(ctx)
 		switch {
 		case err == nil:
-			if conditions.IsTrue(alias.Status.Conditions, fv1.FunctionAliasConditionResolved) &&
+			resolved := conditions.Find(alias.Status.Conditions, fv1.FunctionAliasConditionResolved)
+			if alias.DeletionTimestamp == nil && resolved != nil && resolved.Status == metav1.ConditionTrue &&
+				resolved.ObservedGeneration == alias.Generation && alias.Status.ResolvedVersion != "" &&
 				(wantVersion == "" || alias.Status.ResolvedVersion == wantVersion) {
 				return true, nil
 			}
@@ -60,12 +54,18 @@ func resolveWaitSuffix(wantVersion string) string {
 	return fmt.Sprintf(" to %q", wantVersion)
 }
 
-// WaitForResolved is waitForResolved's public entry point, used by both
-// `alias update --wait` and `fn rollback --wait`: it polls the named
-// FunctionAlias at 1s intervals until Resolved=True (and, when wantVersion is
-// set, Status.ResolvedVersion==wantVersion) or timeout elapses (falling back
-// to util.DefaultWaitTimeout when timeout<=0, mirroring util.WaitOn).
+// WaitForResolved waits by name when the caller does not have a write result.
 func WaitForResolved(ctx context.Context, cl versioned.Interface, namespace, name, wantVersion string, timeout time.Duration) error {
+	return pollAlias(ctx, cl, namespace, name, wantVersion, timeout, nil)
+}
+
+// WaitForWrittenAlias binds the wait to the server response from create,
+// update or rollback. A replacement cannot confirm the caller's write.
+func WaitForWrittenAlias(ctx context.Context, cl versioned.Interface, written *fv1.FunctionAlias, timeout time.Duration) error {
+	return pollAlias(ctx, cl, written.Namespace, written.Name, written.Spec.Version, timeout, written)
+}
+
+func pollAlias(ctx context.Context, cl versioned.Interface, namespace, name, wantVersion string, timeout time.Duration, written *fv1.FunctionAlias) error {
 	if timeout <= 0 {
 		timeout = util.DefaultWaitTimeout
 	}
@@ -73,7 +73,16 @@ func WaitForResolved(ctx context.Context, cl versioned.Interface, namespace, nam
 	defer cancel()
 
 	get := func(ctx context.Context) (*fv1.FunctionAlias, error) {
-		return cl.CoreV1().FunctionAliases(namespace).Get(ctx, name, metav1.GetOptions{})
+		cur, err := cl.CoreV1().FunctionAliases(namespace).Get(ctx, name, metav1.GetOptions{})
+		if written != nil {
+			if kerrors.IsNotFound(err) {
+				return nil, fmt.Errorf("function alias %q was deleted", name)
+			}
+			if err == nil {
+				err = checkTarget(written, cur)
+			}
+		}
+		return cur, err
 	}
 	return waitForResolved(ctx, get, wantVersion, time.Second)
 }

@@ -5,13 +5,18 @@
 package functionalias
 
 import (
+	"errors"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	ktesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/driver/dummy"
@@ -194,4 +199,101 @@ func TestAliasUpdateWaitTimesOutWhenUnresolved(t *testing.T) {
 
 func fixedDigest() string {
 	return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd"
+}
+
+func TestAliasWaitAfterWrite(t *testing.T) {
+	for _, change := range []string{"stale", "replacement", "repoint", "deleting", "missing version", "deleted", "converged"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				alias := resolvedAlias("hello-v1")
+				alias.UID = "original"
+				alias.Generation = 1
+				alias.Status.Conditions[0].ObservedGeneration = 1
+				fc := fissionfake.NewSimpleClientset(alias) //nolint:staticcheck
+				cmd.ResetClientsetForTest()
+				cmd.SetClientset(cmd.Client{FissionClientSet: fc, Namespace: alias.Namespace})
+				var saved *fv1.FunctionAlias
+				fc.PrependReactor("update", "functionaliases", func(a ktesting.Action) (bool, runtime.Object, error) {
+					action, ok := a.(ktesting.UpdateAction)
+					require.True(t, ok)
+					obj, ok := action.GetObject().(*fv1.FunctionAlias)
+					require.True(t, ok)
+					saved = obj.DeepCopy()
+					saved.Generation++
+					return true, saved.DeepCopy(), nil
+				})
+				polls := 0
+				fc.PrependReactor("get", "functionaliases", func(a ktesting.Action) (bool, runtime.Object, error) {
+					if saved == nil {
+						return false, nil, nil
+					}
+					polls++
+					if change == "deleted" {
+						return true, nil, apierrors.NewNotFound(a.GetResource().GroupResource(), saved.Name)
+					}
+					next := saved.DeepCopy()
+					if change == "stale" || (change == "converged" && polls == 1) {
+						return true, next, nil
+					}
+					switch change {
+					case "replacement":
+						next.UID = "replacement"
+					case "repoint":
+						next.Generation++
+					case "deleting":
+						now := metav1.Now()
+						next.DeletionTimestamp = &now
+					case "missing version":
+						next.Status.ResolvedVersion = ""
+					default:
+						next.Status.ResolvedVersion = "hello-v2"
+					}
+					next.Status.Conditions[0].ObservedGeneration = next.Generation
+					return true, next, nil
+				})
+				in := dummy.TestFlagSet()
+				in.SetString(flagkey.AliasName, "prod")
+				in.SetString(flagkey.AliasPackageDigest, "sha256:"+strings.Repeat("b", 64))
+				in.SetBool(flagkey.AliasWait, true)
+				in.SetDuration(flagkey.WaitTimeout, 3*time.Second)
+				err := Update(in)
+				switch change {
+				case "converged":
+					require.NoError(t, err)
+					assert.Equal(t, 2, polls)
+				case "stale", "missing version":
+					require.ErrorContains(t, err, "timed out")
+				default:
+					require.Error(t, err)
+					assert.Equal(t, 1, polls)
+				}
+			})
+		})
+	}
+}
+
+func TestAliasUpdateConflict(t *testing.T) {
+	original := newAlias()
+	original.UID = "first"
+	original.ResourceVersion = "one"
+	fc := fissionfake.NewSimpleClientset(original) //nolint:staticcheck
+	cmd.ResetClientsetForTest()
+	cmd.SetClientset(cmd.Client{FissionClientSet: fc, Namespace: original.Namespace})
+	writes := 0
+	fc.PrependReactor("update", "functionaliases", func(a ktesting.Action) (bool, runtime.Object, error) {
+		writes++
+		if writes != 1 {
+			return false, nil, nil
+		}
+		next := original.DeepCopy()
+		next.UID = "second"
+		next.ResourceVersion = "two"
+		require.NoError(t, fc.Tracker().Update(a.GetResource(), next, next.Namespace))
+		return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), next.Name, errors.New("replaced"))
+	})
+	in := dummy.TestFlagSet()
+	in.SetString(flagkey.AliasName, original.Name)
+	in.SetString(flagkey.AliasVersion, "hello-v2")
+	require.ErrorContains(t, Update(in), "replaced")
+	assert.Equal(t, 1, writes)
 }

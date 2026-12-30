@@ -5,6 +5,7 @@
 package function
 
 import (
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
@@ -274,7 +276,7 @@ func TestRollbackWaitFlipsAfterRetries(t *testing.T) {
 	})
 	fc.PrependReactor("get", "functionaliases", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		if !updated.Load() {
-			return false, nil, nil // pre-repoint Gets (complete() + UpdateOnConflict) pass through
+			return false, nil, nil // preflight Get passes through
 		}
 		n := getsAfterUpdate.Add(1)
 		resolved := aliasForRollback()
@@ -298,4 +300,67 @@ func TestRollbackWaitFlipsAfterRetries(t *testing.T) {
 
 	require.NoError(t, Rollback(in))
 	assert.GreaterOrEqual(t, getsAfterUpdate.Load(), int32(2), "must have retried past the first unresolved poll")
+}
+
+func TestRollbackConflict(t *testing.T) {
+	// Each case installs the process-wide CLI client.
+	for _, change := range []string{"replacement", "deleting", "adoption", "transfer", "history", "repoint", "status"} {
+		t.Run(change, func(t *testing.T) {
+			alias := aliasForRollback()
+			alias.UID = "original"
+			alias.Generation = 3
+			alias.ResourceVersion = "one"
+			in := rollbackFlags("hello", "prod")
+			if change == "transfer" {
+				alias.Annotations = map[string]string{fv1.SpecDeploymentUIDAnnotation: "first"}
+				in.SetBool(flagkey.FnRollbackDetach, true)
+			}
+			fc := setRollbackClient(alias)
+			attempts := 0
+			fc.PrependReactor("update", "functionaliases", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				attempts++
+				if attempts > 1 {
+					return false, nil, nil
+				}
+				next := alias.DeepCopy()
+				next.ResourceVersion = "two"
+				switch change {
+				case "replacement":
+					next.UID = "other"
+				case "deleting":
+					now := metav1.Now()
+					next.DeletionTimestamp = &now
+				case "adoption":
+					next.Annotations = map[string]string{fv1.SpecDeploymentUIDAnnotation: ""}
+				case "transfer":
+					next.Annotations[fv1.SpecDeploymentUIDAnnotation] = "second"
+				case "history":
+					next.Status.History = append(next.Status.History, fv1.AliasTargetRecord{Version: "hello-v4"})
+				case "repoint":
+					next.Generation++
+					next.Spec.Version = "hello-v5"
+				case "status":
+					next.Status.Conditions = []metav1.Condition{{Type: "EnvDrift", Status: metav1.ConditionTrue}}
+				}
+				require.NoError(t, fc.Tracker().Update(a.GetResource(), next, next.Namespace))
+				return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), alias.Name, errors.New("changed"))
+			})
+			err := Rollback(in)
+			got, getErr := fc.CoreV1().FunctionAliases(alias.Namespace).Get(t.Context(), alias.Name, metav1.GetOptions{})
+			require.NoError(t, getErr)
+			if change == "status" {
+				require.NoError(t, err)
+				assert.Equal(t, 2, attempts)
+				assert.Equal(t, "hello-v2", got.Spec.Version)
+				assert.Len(t, got.Status.Conditions, 1)
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, 1, attempts)
+			assert.NotEqual(t, "hello-v2", got.Spec.Version)
+			if change == "transfer" {
+				assert.Equal(t, "second", got.Annotations[fv1.SpecDeploymentUIDAnnotation])
+			}
+		})
+	}
 }
