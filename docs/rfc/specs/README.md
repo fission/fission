@@ -52,6 +52,7 @@ The text after the colon names the expected violation.
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
 | [`specwrite.tla`](specwrite.tla) · [checks](specwrite.checks) | Spec update and Package build conflicts | CLI |
 | [`specprune.tla`](specprune.tla) · [checks](specprune.checks) | Spec adoption, prune selection and delete preconditions | CLI |
+| [`functionready.tla`](functionready.tla) · [checks](functionready.checks) | Function readiness during Package publication | Builder manager and executor |
 | [`buildrequest.tla`](buildrequest.tla) · [checks](buildrequest.checks) | Package request identity across retries and watches | CLI and builder manager |
 | [`pkgstatus.tla`](pkgstatus.tla) · [checks](pkgstatus.checks) | Package build requests and prebuilt status changes | CLI |
 | [`pkgwatch.tla`](pkgwatch.tla) · [checks](pkgwatch.checks) | Package identity and build completion during a CLI watch | CLI |
@@ -269,6 +270,18 @@ A conflict can require a fresh read before retrying the delete.
 The negative checks broaden adoption, allow an empty deployment UID, accept a replacement or an ownership transfer, or write during a dry run.
 `TestSpecPruneOwnership` and `TestSpecPruneConflict` cover the selection and retry paths.
 The model assumes one competing write and excludes explicit deletion by name.
+
+The `functionready` model starts with a Function ready for its previous generation.
+A concurrent edit conflicts with the reference update or the status write.
+A detached executor callback can arrive at any step.
+After an unrelated metadata edit, the two builder conditions must describe the new generation.
+A retry must leave a changed target alone.
+Only an unpinned callback for the live UID and generation may report success.
+Nine negative controls drop the API response, a retry or an identity check.
+The model bounds contention to one conflict and assumes successful reads.
+It excludes opt-out annotations, network errors and cross-object changes after the retry reads.
+`TestFunctionPublicationAPI` checks server generation changes with envtest.
+`TestFunctionPublicationConflict` and `TestFunctionReadyOwner` exercise concurrent edits and delayed callbacks.
 
 The `buildrequest` model holds generation, timestamp, log and conditions fixed across two failures.
 It checks that restarting a manager preserves the request and that a stale retry cannot overwrite a later failure.
