@@ -15,9 +15,9 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/cli"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
+	pkgutil "github.com/fission/fission/pkg/fission-cli/cmd/package/util"
 	"github.com/fission/fission/pkg/fission-cli/cmd/spec"
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
 	"github.com/fission/fission/pkg/fission-cli/util"
@@ -387,19 +387,13 @@ func updatePackageStatus(ctx context.Context, client cmd.Client, pkg *fv1.Packag
 		if required != "" && cur.Status.BuildStatus != required {
 			return nil, fmt.Errorf("package %s is no longer in %s state", pkg.Name, required)
 		}
-		if status == fv1.BuildStatusNone {
-			// A deployment archive needs no build. Clear stale errors that
-			// would otherwise make the fetcher refuse to serve it.
-			switch cur.Status.BuildStatus {
-			case fv1.BuildStatusFailed, fv1.BuildStatusPending, fv1.BuildStatusRunning:
-				cur.Status.BuildLog = ""
-			default:
-				return cur, nil
-			}
+		write, err := pkgutil.PrepareBuildStatus(pkg, cur, status)
+		if err != nil {
+			return nil, err
 		}
-		cur.Status.BuildStatus = status
-		conditions.SetPackageBuild(&cur.Status, cur.Generation)
-		cur.Status.LastUpdateTimestamp = metav1.Time{Time: time.Now().UTC()}
+		if !write {
+			return cur, nil
+		}
 		return client.FissionClientSet.CoreV1().Packages(pkg.Namespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{})
 	})
 }

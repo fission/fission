@@ -759,17 +759,14 @@ func applyPackages(ctx context.Context, fclient cmd.Client, fr *FissionResources
 			if err := checkSpecTarget(written, live); err != nil {
 				return err
 			}
-			if live.Status.BuildStatus == fv1.BuildStatusRunning || live.Status.BuildStatus == fv1.BuildStatusPending {
+			write, err := pkgutil.PrepareBuildStatus(written, live, fv1.BuildStatusPending)
+			if err != nil {
+				return err
+			}
+			if !write {
 				n = live
 				return nil
 			}
-			if live.Status.BuildStatus != written.Status.BuildStatus ||
-				live.Status.BuildAttemptID != written.Status.BuildAttemptID ||
-				!live.Status.LastUpdateTimestamp.Equal(&written.Status.LastUpdateTimestamp) {
-				return fmt.Errorf("package %s build status changed during apply", live.Name)
-			}
-			live.Status.BuildStatus = fv1.BuildStatusPending
-			live.Status.BuildAttemptID = ""
 			n, err = client.UpdateStatus(ctx, live, metav1.UpdateOptions{})
 			return err
 		})

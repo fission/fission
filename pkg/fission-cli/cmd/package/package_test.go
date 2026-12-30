@@ -632,3 +632,71 @@ func TestPrebuiltUpdate(t *testing.T) {
 		})
 	}
 }
+
+func TestPackageStatusRace(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"pending", "running", "finished", "new failure", "new log", "prebuilt restart", "prebuilt legacy", "prebuilt supersedes", "metadata"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			written := &fv1.Package{Name: "p", Namespace: "default", UID: "first", Generation: 2, ResourceVersion: "one"}
+			written.Status.BuildStatus = fv1.BuildStatusFailed
+			written.Status.BuildLog = "previous"
+			requested := fv1.BuildStatusPending
+			if strings.HasPrefix(change, "prebuilt") {
+				requested = fv1.BuildStatusNone
+				written.Status.BuildStatus = fv1.BuildStatusRunning
+				if change != "prebuilt legacy" {
+					written.Status.BuildAttemptID = "old"
+				}
+			}
+			conditions.SetPackageBuild(&written.Status, 1)
+			fc := fissionfake.NewSimpleClientset(written) //nolint:staticcheck
+			writes := 0
+			next := written.DeepCopy()
+			next.ResourceVersion = "two"
+			next.Labels = map[string]string{"keep": "yes"}
+			switch change {
+			case "pending":
+				next.Status.BuildStatus = fv1.BuildStatusPending
+			case "running", "prebuilt restart":
+				next.Status.BuildStatus = fv1.BuildStatusRunning
+				next.Status.BuildAttemptID = "new"
+			case "finished":
+				next.Status.BuildStatus = fv1.BuildStatusSucceeded
+			case "new failure":
+				conditions.SetPackageBuild(&next.Status, 2)
+			case "new log":
+				next.Status.BuildLog = "later failure"
+			}
+			fc.PrependReactor("update", "packages", func(a ktesting.Action) (bool, runtime.Object, error) {
+				require.Equal(t, "status", a.GetSubresource())
+				writes++
+				if writes > 1 {
+					return false, nil, nil
+				}
+				require.NoError(t, fc.Tracker().Update(a.GetResource(), next, next.Namespace))
+				return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), written.Name, nil)
+			})
+			saved, err := updatePackageStatus(t.Context(), cmd.Client{FissionClientSet: fc}, written, requested, "")
+			got, getErr := fc.CoreV1().Packages(written.Namespace).Get(t.Context(), written.Name, metav1.GetOptions{})
+			require.NoError(t, getErr)
+			switch change {
+			case "prebuilt supersedes", "metadata":
+				require.NoError(t, err)
+				assert.Equal(t, 2, writes)
+				assert.Equal(t, requested, got.Status.BuildStatus)
+				assert.Empty(t, got.Status.BuildAttemptID)
+				assert.Equal(t, "yes", got.Labels["keep"])
+			case "running", "pending":
+				require.NoError(t, err)
+				assert.Equal(t, 1, writes)
+				assert.Equal(t, next, saved)
+				assert.Equal(t, next, got)
+			default:
+				require.Error(t, err)
+				assert.Equal(t, 1, writes)
+				assert.Equal(t, next, got)
+			}
+		})
+	}
+}

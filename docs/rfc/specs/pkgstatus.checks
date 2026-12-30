@@ -1,0 +1,6 @@
+pkgstatus-running:FollowRunning
+pkgstatus-result:KeepResult
+pkgstatus-restart:KeepAttempt
+pkgstatus-legacy:KeepAttempt
+pkgstatus-orphan:NoOrphan
+pkgstatus-ready:ReadyMatches

@@ -52,6 +52,7 @@ The text after the colon names the expected violation.
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
 | [`specwrite.tla`](specwrite.tla) · [checks](specwrite.checks) | Spec update and Package build conflicts | CLI |
 | [`specprune.tla`](specprune.tla) · [checks](specprune.checks) | Spec adoption, prune selection and delete preconditions | CLI |
+| [`pkgstatus.tla`](pkgstatus.tla) · [checks](pkgstatus.checks) | Package build requests and prebuilt status changes | CLI |
 | [`pkgwatch.tla`](pkgwatch.tla) · [checks](pkgwatch.checks) | Package identity and build completion during a CLI watch | CLI |
 | [`functionedit.tla`](functionedit.tla) · [checks](functionedit.checks) | Function edits after a conflict with an optional Package write | CLI |
 | [`routeedit.tla`](routeedit.tla) · [checks](routeedit.checks) | Partial HTTP trigger edits and duplicate checks on retry | CLI |
@@ -267,6 +268,14 @@ A conflict can require a fresh read before retrying the delete.
 The negative checks broaden adoption, allow an empty deployment UID, accept a replacement or an ownership transfer, or write during a dry run.
 `TestSpecPruneOwnership` and `TestSpecPruneConflict` cover the selection and retry paths.
 The model assumes one competing write and excludes explicit deletion by name.
+
+The `pkgstatus` model starts after a Package spec write and holds UID and generation fixed.
+A builder or metadata writer can race the first read or the status commit.
+A new failure can have the same timestamp and a newer observed generation.
+An older CRD may discard the attempt ID, so a changed resource version invalidates a running build in that case.
+The negative controls overwrite active work or a result, keep an obsolete attempt ID, or leave readiness stale.
+`TestPackageStatusRace` and `TestSpecWritePackageStatus` exercise both CLI paths.
+The model cannot distinguish identical terminal results with no change in recorded build evidence.
 
 The `pkgwatch` model checks a terminal Package read before or after the watcher observes a pending build.
 The command can queue a build or attach to an existing one.

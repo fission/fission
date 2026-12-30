@@ -18,6 +18,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
 	fissionfake "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 )
@@ -78,7 +79,7 @@ func TestSpecWriteConflict(t *testing.T) {
 
 func TestSpecWritePackageStatus(t *testing.T) {
 	t.Parallel()
-	for _, change := range []string{"replace", "transfer", "edit", "running", "status"} {
+	for _, change := range []string{"replace", "transfer", "edit", "running", "new failure", "status"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -121,6 +122,8 @@ func TestSpecWritePackageStatus(t *testing.T) {
 						next.Annotations[FISSION_DEPLOYMENT_UID_KEY] = "other"
 					case "edit":
 						next.Generation++
+					case "new failure":
+						next.Status.BuildLog = "new failure"
 					case "running":
 						next.Status.BuildStatus = fv1.BuildStatusRunning
 						next.Status.BuildAttemptID = "new"
@@ -136,6 +139,10 @@ func TestSpecWritePackageStatus(t *testing.T) {
 					assert.Equal(t, 2, writes)
 					assert.Equal(t, "other", got.Status.PendingReferenceVersion)
 					assert.Equal(t, fv1.BuildStatusPending, got.Status.BuildStatus)
+					ready := conditions.Find(got.Status.Conditions, fv1.PackageConditionReady)
+					require.NotNil(t, ready)
+					assert.Equal(t, metav1.ConditionFalse, ready.Status)
+					assert.Equal(t, got.Generation, ready.ObservedGeneration)
 					return
 				}
 				if change == "running" {
