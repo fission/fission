@@ -157,17 +157,27 @@ func (sub *subscription) Done() <-chan struct{} { return sub.done }
 func (sub *subscription) run(ctx context.Context, cursor, version int64) {
 	sub.logger.Info("topic subscription started", "stream", sub.stream, "cursor", cursor)
 
+	var page []statestore.Event
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		events, err := sub.s.el.Read(ctx, sub.stream, cursor, readBatch)
-		if err != nil {
-			if ctx.Err() == nil {
-				sub.logger.Error(err, "reading topic stream", "stream", sub.stream, "cursor", cursor)
+		// A failed delivery can leave a partial batch. A CAS conflict can
+		// move the cursor in either direction. In both cases read again
+		// unless the buffered suffix begins at the exact next sequence.
+		if len(page) == 0 || page[0].Seq != cursor+1 {
+			var err error
+			page, err = statestore.ReadBounded(ctx, sub.s.el, sub.stream, cursor, deliveryPageSize, deliveryPageBytes)
+			if err != nil {
+				if ctx.Err() == nil {
+					sub.logger.Error(err, "reading topic stream", "stream", sub.stream, "cursor", cursor)
+				}
+				page = nil
 			}
-			events = nil
 		}
+		n := min(len(page), commitBatch)
+		events := page[:n]
+		page = page[n:]
 		// Gap detection: a first event above cursor+1 means retention trimmed
 		// events this subscription never delivered (an age/size backstop
 		// overriding a stalled floor). The loss already happened — surface it
@@ -345,7 +355,14 @@ func (sub *subscription) deliver(ctx context.Context, ev statestore.Event) bool 
 			sub.logger.Error(err, "delivering topic event", "url", sub.fnURL, "seq", ev.Seq, "attempt", attempt)
 			continue
 		}
-		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		var body []byte
+		var rerr error
+		reader := io.LimitReader(resp.Body, 1<<20)
+		if sub.trigger.Spec.ResponseTopic != "" && resp.StatusCode/100 == 2 {
+			body, rerr = io.ReadAll(reader)
+		} else {
+			_, rerr = io.Copy(io.Discard, reader)
+		}
 		_ = resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			// Error level for kafka-provider parity: a function 500-ing on every
