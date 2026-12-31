@@ -58,6 +58,11 @@ type Observation struct {
 	Latency time.Duration
 }
 
+// HTTPStatusError preserves the response code for workload-specific accounting.
+type HTTPStatusError int
+
+func (e HTTPStatusError) Error() string { return fmt.Sprintf("unexpected status %d", int(e)) }
+
 // HTTPTarget is a reusable, tuned HTTP client bound to one request shape. Its
 // Do method satisfies Doer.
 type HTTPTarget struct {
@@ -114,7 +119,7 @@ func (t *HTTPTarget) Do(ctx context.Context) (int64, error) {
 	n, _ := io.Copy(io.Discard, resp.Body)
 	var statusErr error
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		statusErr = fmt.Errorf("unexpected status %d", resp.StatusCode)
+		statusErr = HTTPStatusError(resp.StatusCode)
 	}
 	if t.cfg.Observe != nil {
 		t.cfg.Observe(Observation{

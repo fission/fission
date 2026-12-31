@@ -68,9 +68,21 @@ The workflow uses only the final `results.json` for the report and trends.
 | `build-time-python` | build | builder compile time for a source package |
 | `router-index-scale` | controlplane, scale | router footprint under N synthetic Services/EndpointSlices |
 | `route-churn` | controlplane, scale | route-table reconcile under many HTTPTriggers |
+| `eventing-topic` | eventing, throughput, queue | durable topic publish latency, HTTP 429 rate and time to release the backlog |
 
 Select with `--scenarios name1,name2` and/or `--tags smoke,latency`.
 The `smoke` tag is a fast subset (cold-start-poolmgr + warm-path).
+
+### Eventing measurements
+
+`publish_error_rate` includes all failed attempts after warm-up.
+`publish_429_rate` and `publish_other_error_rate` divide those failures by the same total attempt count.
+`retention_drain_seconds` runs from the last request until the topic has no retained tail.
+This includes polling and retention scheduling.
+`settled_throughput` divides all acknowledged publishes, including warm-up, by elapsed time from load start through that confirmation.
+These replace `consume_seconds` and `consume_throughput`, which mixed different measurement windows.
+The benchmark requires an empty error topic and a source head at least as high as the number of acknowledgments.
+It cannot detect duplicate deliveries.
 
 ## Run against a cluster
 

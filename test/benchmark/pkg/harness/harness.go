@@ -11,8 +11,11 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -143,3 +146,42 @@ func (e *Env) InternalAPITarget(pathAndQuery, method string, body []byte, header
 
 // RouterURL returns the public router base URL.
 func (e *Env) RouterURL() string { return e.routerURL }
+
+// PeekTopic reads at most the last event. A positive head with an empty
+// retained tail means retention has advanced through the last append.
+func (e *Env) PeekTopic(ctx context.Context, topic string) (head int64, retained bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	q := url.Values{"namespace": {e.Namespace}, "topic": {topic}, "limit": {"1"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.routerInternalURL+"/v1/eventing/topic/peek?"+q.Encode(), nil)
+	if err != nil {
+		return 0, false, err
+	}
+	rt := http.DefaultTransport
+	if e.signWrap != nil {
+		rt = e.signWrap(rt)
+	}
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		return 0, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, false, fmt.Errorf("topic peek returned HTTP %d", resp.StatusCode)
+	}
+	var result struct {
+		Head   *int64            `json:"head"`
+		Events []json.RawMessage `json:"events"`
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return 0, false, err
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return 0, false, err
+	}
+	if result.Head == nil || *result.Head < 0 || result.Events == nil {
+		return 0, false, fmt.Errorf("incomplete topic peek response")
+	}
+	return *result.Head, len(result.Events) > 0, nil
+}
