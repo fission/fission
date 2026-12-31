@@ -6,6 +6,8 @@ package router
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -129,4 +131,75 @@ func TestAddressOwnerSwitchToPool(t *testing.T) {
 	require.ErrorContains(t, err, "switched to poolmgr")
 	assert.Zero(t, exec.calls)
 	assert.Empty(t, r.fmap.cache.Copy())
+}
+
+// TestAddressFollowerResolvesAfterLeaderFailure verifies that a coalesced
+// follower whose leader failed (leaving the address cache empty) resolves the
+// address directly instead of returning a nil URL with no error. A nil URL used
+// to send the transport into a multi-second backoff loop ending in HTTP 500
+// (#3183).
+func TestAddressFollowerResolvesAfterLeaderFailure(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r := newIdentityResolver()
+		exec := &failingLeaderExecutor{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		r.executor = exec
+		fn := newdeployFn("fn")
+		fn.Generation = 1
+
+		var leaderEntry ResolvedEntry
+		var leaderErr error
+		go func() { leaderEntry, leaderErr = r.Resolve(t.Context(), fn, "") }()
+		<-exec.entered
+		synctest.Wait()
+
+		var followerEntry ResolvedEntry
+		var followerErr error
+		go func() { followerEntry, followerErr = r.Resolve(t.Context(), fn, "") }()
+		synctest.Wait()
+		close(exec.release)
+		synctest.Wait()
+
+		require.Error(t, leaderErr)
+		assert.Nil(t, leaderEntry.SvcURL)
+		require.NoError(t, followerErr)
+		require.NotNil(t, followerEntry.SvcURL)
+		assert.Equal(t, "live:8888", followerEntry.SvcURL.Host)
+		assert.False(t, followerEntry.FromCache)
+
+		cached, err := r.fromCache(fn)
+		require.NoError(t, err)
+		require.NotNil(t, cached)
+		assert.Equal(t, "live:8888", cached.Host)
+	})
+}
+
+type failingLeaderExecutor struct {
+	stubExecutor
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (e *failingLeaderExecutor) GetServiceForFunction(_ context.Context, _ *fv1.Function) (string, error) {
+	first := false
+	e.once.Do(func() { first = true; close(e.entered) })
+	if first {
+		<-e.release
+		return "", errors.New("executor unavailable")
+	}
+	return "live:8888", nil
+}
+
+func TestResolveRejectsEmptyExecutorAddress(t *testing.T) {
+	t.Parallel()
+	r := newIdentityResolver()
+	r.executor = &stubExecutor{addr: ""}
+	fn := newdeployFn("fn")
+	fn.Generation = 1
+	_, err := r.Resolve(t.Context(), fn, "")
+	require.Error(t, err)
 }
