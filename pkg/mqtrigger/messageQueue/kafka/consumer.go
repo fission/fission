@@ -22,6 +22,7 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	hmacauth "github.com/fission/fission/pkg/auth/hmac"
 	"github.com/fission/fission/pkg/mqtrigger"
+	"github.com/fission/fission/pkg/mqtrigger/messageQueue"
 	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/httpx"
 )
@@ -265,16 +266,25 @@ func (ch *MqtConsumerGroupHandler) kafkaMsgHandler(ctx context.Context, msg *sar
 			}
 			continue
 		}
-		body, err := io.ReadAll(resp.Body)
+		if ch.trigger.Spec.ResponseTopic == "" {
+			// Preserve read-error handling without buffering an unused reply.
+			_, err := io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				return report(fmt.Errorf("reading function response: %w", err))
+			}
+			return ctx.Err()
+		}
+		body, err := messageQueue.ReadTopicResponse(resp.Body)
 		_ = resp.Body.Close()
 		if err != nil {
-			return report(fmt.Errorf("request body error: %w", err))
+			// A function succeeded but its required output is incomplete.
+			// End the claim just as for a failed response-topic send. An
+			// error-topic acknowledgment cannot settle this offset.
+			return fmt.Errorf("response for topic %s: %w", ch.trigger.Spec.ResponseTopic, err)
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
-		}
-		if ch.trigger.Spec.ResponseTopic == "" {
-			return nil
 		}
 		return ch.publishResponse(ctx, resp.Header, body)
 	}

@@ -107,7 +107,9 @@ The classic head is one-deployment-per-MQ-type (`MESSAGE_QUEUE_TYPE` selects the
    A partial delivery or a conflicting cursor update can require a fresh read.
    The [delivery page model](specs/deliverypage.tla) checks ordering, progress, and the commit bound with a smaller page.
 2. For each event: POST the payload to the router internal listener at `utils.UrlForFunction(...)` with the `ServiceRouterInternal` HMAC signature and the trigger's `ContentType` — byte-identical to how the kafka provider delivers, so executor admission, EndpointSlice resolution, and poolmgr accounting apply unchanged.
-3. 2xx → if `ResponseTopic` is set, `Publish` the response body to it; advance the in-memory cursor.
+3. On 2xx with a configured `ResponseTopic`, publish only a [complete response of at most 1 MiB](specs/mq.md#response-topics).
+   Log and count any read or publication error.
+   Advance the in-memory cursor after a successful invocation even if the response could not be published.
 4. Failure → retry up to `MaxRetries` with backoff; still failing → `Publish` the original payload to `ErrorTopic` (existing mqtrigger semantics) and advance anyway — **poison isolation (E5)**: one bad event cannot wedge the subscription.
 5. Persist the cursor with a CAS `KVStore.Set` after each batch, under the house Scope convention: `Scope{Namespace: ns, Owner: "messagequeuetrigger/<name>", Keyspace: "cursor"}`.
    The key is `cursor/<trigger UID>/<topic>`, the value is the sequence number, and `IfVersion` protects the update.

@@ -1,0 +1,4 @@
+mqreply-prefix:Whole
+mqreply-short:Whole
+mqreply-unbounded:Bounded
+mqreply-mark:Confirmed

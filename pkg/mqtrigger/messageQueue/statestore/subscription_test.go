@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -558,4 +559,45 @@ func TestLegacyCursorAheadOfHead(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	assert.Equal(t, int64(1), events[0].Seq)
+}
+
+func TestResponseTopicIntegrity(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		size  int
+		short bool
+		want  int64
+	}{
+		{"exact limit", 1 << 20, false, 1},
+		{"chunked overflow", 1<<20 + 1, false, 0},
+		{"short read", 3, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if tc.short {
+					w.Header().Set("Content-Length", "10")
+				}
+				w.WriteHeader(http.StatusOK)
+				_ = http.NewResponseController(w).Flush()
+				_, _ = io.WriteString(w, strings.Repeat("v", tc.size))
+			}))
+			defer srv.Close()
+			s := newTestProvider(t, srv.URL)
+			tr := testTrigger("t", "orders", nil)
+			tr.Spec.ResponseTopic = "replies"
+			sub := newSubscription(s, tr)
+			require.True(t, sub.handle(t.Context(), statestore.Event{Seq: 1, Payload: []byte("input")}))
+			assert.EqualValues(t, 1, calls.Load(), "best-effort reply failures must not replay a successful function")
+			evs, err := s.el.Read(t.Context(), mqpub.StreamForTopic("ns", "replies"), 0, 2)
+			require.NoError(t, err)
+			require.EqualValues(t, tc.want, len(evs), "never publish a partial reply")
+			if tc.want == 1 {
+				assert.Len(t, evs[0].Payload, tc.size)
+			}
+		})
+	}
 }
