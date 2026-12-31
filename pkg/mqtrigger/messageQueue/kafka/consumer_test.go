@@ -7,6 +7,7 @@ package kafka
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/IBM/sarama"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	hmacauth "github.com/fission/fission/pkg/auth/hmac"
 )
 
 func TestNewKafkaHTTPClient(t *testing.T) {
@@ -165,4 +167,30 @@ func TestErrorHandler(t *testing.T) {
 		tr.Spec.ErrorTopic = ""
 		require.NoError(t, errorHandler(t.Context(), logr.Discard(), tr, producer, "http://fn", assert.AnError, nil))
 	})
+}
+
+func TestKafkaDirectDelivery(t *testing.T) {
+	t.Setenv("FISSION_INTERNAL_AUTH_SECRET", t.Name())
+	var attempts, followed atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/other" {
+			followed.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		attempts.Add(1)
+		assert.NotEmpty(t, r.Header.Get(hmacauth.HeaderSignature))
+		assert.Equal(t, http.MethodPost, r.Method)
+		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	tr := nameRefTrigger()
+	tr.Spec.MaxRetries = 1
+	producer := &deliveryProducer{}
+	ch := NewMqtConsumerGroupHandler(sarama.V2_0_0_0, logr.Discard(), tr, producer, srv.URL)
+	require.NoError(t, ch.kafkaMsgHandler(t.Context(), &sarama.ConsumerMessage{Value: []byte("event")}))
+	assert.Zero(t, followed.Load())
+	assert.EqualValues(t, 2, attempts.Load())
+	require.Len(t, producer.sent, 1)
+	assert.Equal(t, tr.Spec.ErrorTopic, producer.sent[0].Topic)
 }

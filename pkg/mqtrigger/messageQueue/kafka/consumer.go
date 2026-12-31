@@ -9,33 +9,21 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/go-logr/logr"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	hmacauth "github.com/fission/fission/pkg/auth/hmac"
 	"github.com/fission/fission/pkg/mqtrigger"
 	"github.com/fission/fission/pkg/mqtrigger/messageQueue"
 	"github.com/fission/fission/pkg/utils"
 	"github.com/fission/fission/pkg/utils/httpx"
 )
 
-// newKafkaHTTPClient builds the http.Client used to invoke functions
-// through the router. When FISSION_INTERNAL_AUTH_SECRET is set the
-// transport is wrapped with hmacauth.ServiceSigner for
-// ServiceRouterInternal, so every /fission-function/<ns>/<name>
-// request carries the X-Fission-Auth-* headers required by the
-// router's internal-listener verifier. Using the per-service derived
-// key keeps a leak of this consumer's runtime memory from forging
-// requests on other Fission internal channels (storagesvc, fetcher,
-// builder, executor). See docs/internal-auth/00-design.md.
 // kafkaIdleConnsPerHost sizes the idle connection pool to the single
 // router-internal host. ConsumeClaim runs one invocation goroutine per partition,
 // so the pool must exceed http.DefaultTransport's 2 idle conns/host; 64 covers
@@ -50,11 +38,7 @@ const kafkaIdleConnsPerHost = 64
 var kafkaTransport = httpx.PooledTransport(kafkaIdleConnsPerHost)
 
 func newKafkaHTTPClient() *http.Client {
-	var rt http.RoundTripper = kafkaTransport
-	if master := os.Getenv("FISSION_INTERNAL_AUTH_SECRET"); master != "" {
-		return &http.Client{Transport: hmacauth.ServiceSigner([]byte(master), hmacauth.ServiceRouterInternal, rt, time.Now)}
-	}
-	return &http.Client{Transport: rt}
+	return messageQueue.NewDeliveryClient(kafkaTransport)
 }
 
 type MqtConsumerGroupHandler struct {

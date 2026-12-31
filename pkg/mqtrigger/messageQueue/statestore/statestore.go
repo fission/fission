@@ -25,7 +25,6 @@ import (
 	"github.com/go-logr/logr"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
-	hmacauth "github.com/fission/fission/pkg/auth/hmac"
 	"github.com/fission/fission/pkg/mqtrigger/factory"
 	"github.com/fission/fission/pkg/mqtrigger/messageQueue"
 	"github.com/fission/fission/pkg/mqtrigger/mqpub"
@@ -141,12 +140,7 @@ func New(logger logr.Logger, _ messageQueue.Config, routerURL string) (messageQu
 	return s, nil
 }
 
-// newSignedHTTPClient mirrors the kafka provider's delivery client:
-// /fission-function/<ns>/<name> lives only on the router's internal listener
-// (GHSA-3g33-6vg6-27m8), so requests are HMAC-signed with the
-// ServiceRouterInternal key when FISSION_INTERNAL_AUTH_SECRET is set (empty =
-// the verifier's pass-through mode). The pooled transport outlives individual
-// subscriptions.
+// The pooled transport outlives individual subscriptions.
 func newSignedHTTPClient() *http.Client {
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -154,11 +148,7 @@ func newSignedHTTPClient() *http.Client {
 		MaxIdleConnsPerHost: 64,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	var rt http.RoundTripper = transport
-	if master := os.Getenv("FISSION_INTERNAL_AUTH_SECRET"); master != "" {
-		rt = hmacauth.ServiceSigner([]byte(master), hmacauth.ServiceRouterInternal, rt, time.Now)
-	}
-	return &http.Client{Transport: rt}
+	return messageQueue.NewDeliveryClient(transport)
 }
 
 // Subscribe implements messageQueue.MessageQueue. It starts one durable-cursor
