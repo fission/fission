@@ -862,10 +862,8 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 		egressTypes := slices.Compact(slices.Sorted(slices.Values(
 			strings.FieldsFunc(strings.ToLower(os.Getenv("EVENTING_EGRESS_TYPES")),
 				func(r rune) bool { return r == ',' || r == ' ' }))))
-		topicPublisher := mqpub.NewMultiPublisher(
-			mqpub.NewStatestorePublisher(eventLog),
-			mqpub.NewEgressPublisher(queue, egressTypes...),
-		)
+		egress := mqpub.NewEgressPublisher(queue, egressTypes...)
+		topicPublisher := mqpub.NewMultiPublisher(mqpub.NewStatestorePublisher(eventLog), egress)
 		for _, t := range egressTypes {
 			asyncinvoke.RegisterEgressQueueGauges(queue, t, mqpub.EgressQueueForType(t))
 		}
@@ -876,10 +874,9 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 			}
 			return err
 		}
-		// The topic admin surface (fission topic publish|peek) shares the same
-		// publisher and store handles.
+		// Only direct HTTP publishers wait briefly for retained capacity.
 		triggers.asyncInvoker.eventLog = eventLog
-		triggers.asyncInvoker.publishTopic = publishTopic
+		triggers.asyncInvoker.publishTopic = mqpub.NewMultiPublisher(mqpub.NewHTTPStatestorePublisher(eventLog), egress).Publish
 
 		internalURL := svcinfo.NewEnvResolver(svcinfo.FlagValues{}).RouterInternalURL()
 		deliverer := asyncinvoke.NewHTTPDelivererWithVersionCheck(internalURL, []byte(os.Getenv("FISSION_INTERNAL_AUTH_SECRET")), nil, logger.WithName("async_deliverer"), versionGone(crMgr.GetAPIReader()))

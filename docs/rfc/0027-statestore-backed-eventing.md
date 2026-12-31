@@ -160,6 +160,16 @@ For each changed topic it trims through the lowest committed cursor of **all** l
 The publisher counts retained events against the 10,000-event soft limit until this trim succeeds.
 Concurrent publishers can briefly exceed the limit.
 
+When a direct HTTP publish finds a full statestore topic, the router can recheck capacity once before it appends.
+Up to 64 requests per router can wait for this check.
+The randomized delay is 200 to 250 milliseconds, plus the time for the store reads.
+If no slot is available or the topic remains full, the router returns HTTP 429 with `Retry-After: 1`.
+The caller can retry a rejected publish.
+An ambiguous append failure can mean the store already accepted the event.
+The router never retries an append.
+Background destinations, response topics, error topics and broker egress keep their previous behavior.
+The [admission model](specs/topicadmission.tla) checks two competing publishers with one wait slot, including a lost acknowledgment.
+
 Each sweep checks the controller cache for registered triggers on the topic.
 A missing subscription, an unknown cursor, or a pending replacement with a different UID blocks cursor-based trimming for that topic.
 If the cache list fails, the sweep skips all trimming.

@@ -1,0 +1,4 @@
+topicadmission-unbounded:Bounded
+topicadmission-blind:Checked
+topicadmission-repeat:OneRecheck
+topicadmission-replay:SingleAppend

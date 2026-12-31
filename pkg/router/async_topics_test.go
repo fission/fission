@@ -7,7 +7,6 @@ package router
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +19,6 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/mqtrigger/mqpub"
-	"github.com/fission/fission/pkg/router/asyncinvoke"
 	"github.com/fission/fission/pkg/statestore"
 	_ "github.com/fission/fission/pkg/statestore/memory"
 )
@@ -37,20 +35,12 @@ func topicTestSet(t *testing.T) (*HTTPTriggerSet, statestore.Capabilities) {
 	require.NoError(t, err)
 	el, err := caps.EventLog()
 	require.NoError(t, err)
-	pub := mqpub.NewMultiPublisher(mqpub.NewStatestorePublisher(el), mqpub.NewEgressPublisher(q, fv1.MessageQueueTypeKafka))
+	pub := mqpub.NewMultiPublisher(mqpub.NewHTTPStatestorePublisher(el), mqpub.NewEgressPublisher(q, fv1.MessageQueueTypeKafka))
 	ts := &HTTPTriggerSet{logger: logr.Discard(), asyncInvoker: &asyncInvoker{
-		queue:    q,
-		logger:   logr.Discard(),
-		eventLog: el,
-		// The router's exact wiring: translate mqpub's sentinel to the
-		// dispatcher's at the boundary.
-		publishTopic: func(ctx context.Context, ns, mqType, topic, contentType string, payload []byte) error {
-			err := pub.Publish(ctx, ns, mqType, topic, contentType, payload)
-			if errors.Is(err, mqpub.ErrUnsupportedMQType) {
-				return fmt.Errorf("%w: %w", asyncinvoke.ErrTopicUnsupported, err)
-			}
-			return err
-		},
+		queue:        q,
+		logger:       logr.Discard(),
+		eventLog:     el,
+		publishTopic: pub.Publish,
 	}}
 	return ts, caps
 }
@@ -147,4 +137,21 @@ func TestTopicHandlers501WithoutStatestore(t *testing.T) {
 		h(rr, httptest.NewRequest(http.MethodGet, topicPathPeek+"?namespace=ns&topic=t", nil))
 		assert.Equal(t, http.StatusNotImplemented, rr.Code)
 	}
+}
+
+func TestTopicPublishBackpressure(t *testing.T) {
+	t.Parallel()
+	ts, _ := topicTestSet(t)
+	calls := 0
+	ts.asyncInvoker.publishTopic = func(context.Context, string, string, string, string, []byte) error {
+		calls++
+		return fmt.Errorf("full: %w", mqpub.ErrTopicBacklogCap)
+	}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, topicPathPublish+"?namespace=ns&topic=orders", strings.NewReader("x"))
+	ts.topicPublish(rr, req)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, http.StatusTooManyRequests, rr.Code)
+	assert.Equal(t, "1", rr.Header().Get("Retry-After"))
+	assert.NotContains(t, rr.Body.String(), "no consumer")
 }
