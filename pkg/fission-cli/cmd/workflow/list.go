@@ -45,7 +45,7 @@ func (opts *ListSubCommand) do(input cli.Input) error {
 	row := func(wf fv1.Workflow) []string {
 		return []string{
 			wf.Name, wf.Spec.StartAt, strconv.Itoa(len(wf.Spec.States)),
-			util.ConditionStatus(wf.Status.Conditions, fv1.WorkflowConditionValidated),
+			util.CurrentConditionStatus(&wf, fv1.WorkflowConditionValidated),
 		}
 	}
 	wideExtra := []string{"AGE"}

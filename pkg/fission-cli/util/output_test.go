@@ -211,10 +211,10 @@ func TestPrintConditionsTo(t *testing.T) {
 	t.Run("renders rows", func(t *testing.T) {
 		var buf bytes.Buffer
 		PrintConditionsTo(&buf, []metav1.Condition{
-			{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Available", Message: "backend serving"},
+			{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Available", Message: "backend serving", ObservedGeneration: 42},
 		})
 		out := buf.String()
-		for _, want := range []string{"CONDITIONS:", "TYPE", "Ready", "True", "Available", "backend serving"} {
+		for _, want := range []string{"CONDITIONS:", "TYPE", "Ready", "True", "Available", "backend serving", "OBSERVEDGENERATION", "42"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("output missing %q; got:\n%s", want, out)
 			}

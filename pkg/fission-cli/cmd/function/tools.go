@@ -61,7 +61,7 @@ func (opts *ToolsSubCommand) do(input cli.Input) error {
 			f.Name,
 			f.Namespace,
 			f.Spec.Tool.Description,
-			util.ConditionStatus(f.Status.Conditions, fv1.FunctionConditionToolExposed),
+			util.CurrentConditionStatus(&f, fv1.FunctionConditionToolExposed),
 		}
 	}
 	wideExtra := []string{"AGE"}

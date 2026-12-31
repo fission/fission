@@ -52,6 +52,7 @@ The text after the colon names the expected violation.
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
 | [`specwrite.tla`](specwrite.tla) · [checks](specwrite.checks) | Spec update and Package build conflicts | CLI |
 | [`specprune.tla`](specprune.tla) · [checks](specprune.checks) | Spec adoption, prune selection and delete preconditions | CLI |
+| [`conditionwait.tla`](conditionwait.tla) · [checks](conditionwait.checks) | Condition waits during resource replacement and delayed readiness | CLI and executor |
 | [`functionready.tla`](functionready.tla) · [checks](functionready.checks) | Function readiness during Package publication | Builder manager and executor |
 | [`buildrequest.tla`](buildrequest.tla) · [checks](buildrequest.checks) | Package request identity across retries and watches | CLI and builder manager |
 | [`pkgstatus.tla`](pkgstatus.tla) · [checks](pkgstatus.checks) | Package build requests and prebuilt status changes | CLI |
@@ -272,6 +273,17 @@ A conflict can require a fresh read before retrying the delete.
 The negative checks broaden adoption, allow an empty deployment UID, accept a replacement or an ownership transfer, or write during a dry run.
 `TestSpecPruneOwnership` and `TestSpecPruneConflict` cover the selection and retry paths.
 The model assumes one competing write and excludes explicit deletion by name.
+
+The `conditionwait` model starts before or after resource creation.
+It binds a wait to the first UID and follows generation changes on that object.
+It checks all three condition statuses and prevents a deleted or replaced object from satisfying the wait.
+A failed rebuild can leave the Function generation unchanged.
+The executor must preserve that failure when a delayed callback arrives.
+The CLI also ignores a contradictory success left by an older writer.
+Six negative controls remove individual checks.
+The model allows one competing event and assumes fair polling and eventual status refresh.
+It excludes timeouts and API errors.
+`TestWaitOnObject`, `TestWaitOnExplicitStatus`, `TestFunctionReadyPackageFailure` and `TestWait_FunctionCondition` cover the corresponding implementation paths.
 
 The `functionready` model starts with a Function ready for its previous generation.
 A concurrent edit conflicts with the reference update or the status write.

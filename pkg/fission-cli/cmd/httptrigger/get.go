@@ -95,7 +95,7 @@ func printHtSummary(format util.OutputFormat, triggers []fv1.HTTPTrigger) error 
 		return []string{
 			trigger.Name, fmt.Sprintf("%v", methods), trigger.Spec.RelativeURL, function,
 			fmt.Sprintf("%v", trigger.Spec.CreateIngress), host, path, fmt.Sprintf("%v", trigger.Spec.IngressConfig.TLS), ann,
-			util.ConditionStatus(trigger.Status.Conditions, fv1.HTTPTriggerConditionReady),
+			util.CurrentConditionStatus(&trigger, fv1.HTTPTriggerConditionReady),
 			trigger.Namespace,
 		}
 	}

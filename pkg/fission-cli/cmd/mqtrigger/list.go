@@ -57,7 +57,7 @@ func (opts *ListSubCommand) run(input cli.Input) (err error) {
 		return []string{
 			mqt.Name, mqt.Spec.FunctionReference.Name, string(mqt.Spec.MessageQueueType), mqt.Spec.Topic, mqt.Spec.ResponseTopic, mqt.Spec.ErrorTopic,
 			fmt.Sprintf("%v", mqt.Spec.MaxRetries), mqt.Spec.ContentType,
-			util.ConditionStatus(mqt.Status.Conditions, fv1.MessageQueueTriggerConditionReady),
+			util.CurrentConditionStatus(&mqt, fv1.MessageQueueTriggerConditionReady),
 			mqt.Namespace,
 		}
 	}

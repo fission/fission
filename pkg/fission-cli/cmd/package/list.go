@@ -88,7 +88,7 @@ func (opts *ListSubCommand) run(input cli.Input) (err error) {
 		return []string{
 			pkg.Name, string(pkg.Status.BuildStatus), pkg.Spec.Environment.Name,
 			pkg.Status.LastUpdateTimestamp.Format(time.RFC822),
-			util.ConditionStatus(pkg.Status.Conditions, fv1.PackageConditionReady),
+			util.CurrentConditionStatus(&pkg, fv1.PackageConditionReady),
 			pkg.Namespace,
 		}
 	}

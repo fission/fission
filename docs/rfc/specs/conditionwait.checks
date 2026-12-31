@@ -1,0 +1,6 @@
+conditionwait-binduid:OwnObject
+conditionwait-checkdeletion:OwnObject
+conditionwait-checkgeneration:Current
+conditionwait-guardwriter:KeepFailure
+conditionwait-guardreader:Consistent
+conditionwait-awaitcreate:WaitForCreation

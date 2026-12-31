@@ -13,6 +13,7 @@ import (
 
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/cli"
@@ -131,6 +132,7 @@ func WaitForCondition(ctx context.Context, get func(context.Context) ([]metav1.C
 		conds, err := get(ctx)
 		switch {
 		case err == nil:
+			lastSeen = NoneValue
 			if c := conditions.Find(conds, condType); c != nil {
 				lastSeen = string(c.Status)
 				if c.Status == want {
@@ -143,7 +145,7 @@ func WaitForCondition(ctx context.Context, get func(context.Context) ([]metav1.C
 			// unrelated error merely ending in "not found" must take the
 			// default branch and fail the wait rather than poll to timeout.
 			lastSeen = "NotFound"
-		case ctx.Err() != nil:
+		case ctx.Err() != nil && errors.Is(err, ctx.Err()):
 			// The wait deadline/cancellation interrupted the in-flight get;
 			// let PollUntil's own ctx.Done() branch report the outcome (and
 			// last-seen status) consistently rather than the raw error.
@@ -157,7 +159,7 @@ func WaitForCondition(ctx context.Context, get func(context.Context) ([]metav1.C
 	if err == nil {
 		return nil
 	}
-	if PollEnded(err) {
+	if PollEnded(err) && ctx.Err() != nil {
 		return waitTimeoutError(ctx, condType, want, lastSeen)
 	}
 	return err
@@ -198,7 +200,7 @@ func runWait(input cli.Input, kind, name string, get func(context.Context) ([]me
 // them without a per-kind closure.
 type conditioned[T any] interface {
 	*T
-	GetConditions() *[]metav1.Condition
+	conditionObject
 }
 
 // getter is the one typed-clientset method WaitOn needs; every generated
@@ -214,12 +216,26 @@ type getter[T any] interface {
 // its own copy of the fetch-and-read-conditions loop.
 func WaitOn[T any, PT conditioned[T], C getter[T]](input cli.Input, client C, kind, nameKey string) error {
 	name := input.String(nameKey)
+	var uid types.UID
 	get := func(ctx context.Context) ([]metav1.Condition, error) {
 		obj, err := client.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
+			// Only the initial lookup may wait for creation. A typed
+			// NotFound returned to WaitForCondition would resume by name.
+			if uid != "" && kerrors.IsNotFound(err) {
+				return nil, fmt.Errorf("%s was deleted while waiting", name)
+			}
 			return nil, err
 		}
-		return *PT(obj).GetConditions(), nil
+		current := PT(obj)
+		if uid != "" && current.GetUID() != uid {
+			return nil, fmt.Errorf("%s was replaced while waiting", name)
+		}
+		if current.GetDeletionTimestamp() != nil {
+			return nil, fmt.Errorf("%s is being deleted", name)
+		}
+		uid = current.GetUID()
+		return currentConditions(current), nil
 	}
 	return runWait(input, kind, name, get)
 }

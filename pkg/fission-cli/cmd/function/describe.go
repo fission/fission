@@ -399,7 +399,7 @@ func invocability(fn *fv1.Function, active []*corev1.Pod) string {
 			serving++
 		}
 	}
-	switch util.ConditionStatus(fn.Status.Conditions, fv1.FunctionConditionReady) {
+	switch util.CurrentConditionStatus(fn, fv1.FunctionConditionReady) {
 	case string(metav1.ConditionTrue):
 		switch {
 		case serving > 0:

@@ -45,7 +45,7 @@ func (opts *ListSubCommand) do(input cli.Input) error {
 			ft.Name,
 			ft.Spec.Namespace,
 			fnNS,
-			util.ConditionStatus(ft.Status.Conditions, v1.FissionTenantConditionReady),
+			util.CurrentConditionStatus(&ft, v1.FissionTenantConditionReady),
 			managedBySource(ft.Annotations),
 		}
 	}
