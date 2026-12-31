@@ -58,7 +58,7 @@ func (opts *ListSubCommand) run(input cli.Input) (err error) {
 			canaryCfg.Name, canaryCfg.Spec.Trigger, canaryCfg.Spec.NewFunction, canaryCfg.Spec.OldFunction,
 			fmt.Sprintf("%v", canaryCfg.Spec.WeightIncrement), fmt.Sprintf("%v", canaryCfg.Spec.WeightIncrementDuration),
 			fmt.Sprintf("%v", canaryCfg.Spec.FailureThreshold), string(canaryCfg.Spec.FailureType), canaryCfg.Status.Status,
-			util.ConditionStatus(canaryCfg.Status.Conditions, fv1.CanaryConfigConditionReady),
+			util.CurrentConditionStatus(&canaryCfg, fv1.CanaryConfigConditionReady),
 		}
 	}
 	wideExtra := []string{"AGE"}

@@ -61,7 +61,7 @@ func (opts *ListSubCommand) do(input cli.Input) error {
 			f.Spec.Resources.Limits.Memory().String(),
 			strings.Join(secretsList, ","),
 			strings.Join(configMapList, ","),
-			util.ConditionStatus(f.Status.Conditions, fv1.FunctionConditionReady),
+			util.CurrentConditionStatus(&f, fv1.FunctionConditionReady),
 			f.Namespace,
 		}
 	}

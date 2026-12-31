@@ -56,7 +56,7 @@ func (opts *ListSubCommand) run(input cli.Input) (err error) {
 	row := func(wa v1.KubernetesWatchTrigger) []string {
 		return []string{
 			wa.Name, wa.Spec.Namespace, wa.Spec.Type, fmt.Sprintf("%v", wa.Spec.LabelSelector), wa.Spec.FunctionReference.Name,
-			util.ConditionStatus(wa.Status.Conditions, v1.KubernetesWatchTriggerConditionReady),
+			util.CurrentConditionStatus(&wa, v1.KubernetesWatchTriggerConditionReady),
 		}
 	}
 	wideExtra := []string{"AGE"}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/duration"
 	"sigs.k8s.io/yaml"
 
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/conditions"
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/cli"
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
@@ -161,6 +163,36 @@ func printBytes(b []byte) {
 	}
 }
 
+type conditionObject interface {
+	metav1.Object
+	GetConditions() *[]metav1.Condition
+}
+
+// currentConditions leaves raw status intact for JSON, YAML and diagnostics.
+// An absent observation must not satisfy an explicit wait for Unknown.
+func currentConditions(obj conditionObject) []metav1.Condition {
+	if obj.GetDeletionTimestamp() != nil {
+		return nil
+	}
+	gen := obj.GetGeneration()
+	fn, isFunction := obj.(*fv1.Function)
+	failed := isFunction && conditions.FunctionPackageFailed(fn)
+	stale := func(c metav1.Condition) bool {
+		return c.ObservedGeneration != gen ||
+			(failed && c.Type == fv1.FunctionConditionReady && c.Status == metav1.ConditionTrue)
+	}
+	all := *obj.GetConditions()
+	if !slices.ContainsFunc(all, stale) {
+		return all
+	}
+	return slices.DeleteFunc(slices.Clone(all), stale)
+}
+
+// CurrentConditionStatus renders the condition for the displayed revision.
+func CurrentConditionStatus(obj conditionObject, conditionType string) string {
+	return ConditionStatus(currentConditions(obj), conditionType)
+}
+
 // ConditionStatus renders the Status of the named condition for a status
 // column: "True", "False" or "Unknown", or NoneValue when the controller has
 // not written that condition yet.
@@ -180,20 +212,20 @@ func PrintConditions(conds []metav1.Condition) {
 }
 
 // PrintConditionsTo writes a CONDITIONS table (TYPE / STATUS / REASON /
-// MESSAGE / LASTTRANSITION) to w. It is a no-op when conds is empty.
+// MESSAGE / LASTTRANSITION / OBSERVEDGENERATION) to w. It is a no-op when conds is empty.
 func PrintConditionsTo(out io.Writer, conds []metav1.Condition) {
 	if len(conds) == 0 {
 		return
 	}
 	w := NewTabWriter(out)
 	fmt.Fprintln(w, "\nCONDITIONS:")
-	fmt.Fprintln(w, "TYPE\tSTATUS\tREASON\tMESSAGE\tLASTTRANSITION")
+	fmt.Fprintln(w, "TYPE\tSTATUS\tREASON\tMESSAGE\tLASTTRANSITION\tOBSERVEDGENERATION")
 	for _, c := range conds {
 		age := NoneValue
 		if !c.LastTransitionTime.IsZero() {
 			age = duration.HumanDuration(time.Since(c.LastTransitionTime.Time))
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", c.Type, c.Status, c.Reason, c.Message, age)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\n", c.Type, c.Status, c.Reason, c.Message, age, c.ObservedGeneration)
 	}
 	w.Flush()
 }

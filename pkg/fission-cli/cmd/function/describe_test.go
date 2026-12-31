@@ -22,6 +22,7 @@ import (
 	"github.com/fission/fission/pkg/fission-cli/cliwrapper/driver/dummy"
 	"github.com/fission/fission/pkg/fission-cli/cmd"
 	flagkey "github.com/fission/fission/pkg/fission-cli/flag/key"
+	"github.com/fission/fission/pkg/fission-cli/util"
 	fissionfake "github.com/fission/fission/pkg/generated/clientset/versioned/fake"
 	"github.com/fission/fission/pkg/versioning"
 )
@@ -383,4 +384,19 @@ func strings40(r rune) string {
 		out[i] = r
 	}
 	return string(out)
+}
+
+func TestInvocabilityGeneration(t *testing.T) {
+	t.Parallel()
+	fn := describeFunction()
+	fn.Generation = 2
+	fn.Status.Conditions = []metav1.Condition{
+		{Type: fv1.FunctionConditionReady, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+		{Type: fv1.FunctionConditionPackageReady, Status: metav1.ConditionFalse, ObservedGeneration: 2},
+	}
+	assert.Equal(t, util.NoneValue, invocability(fn, nil))
+	fn.Status.Conditions[0].ObservedGeneration = fn.Generation
+	assert.Equal(t, util.NoneValue, invocability(fn, nil))
+	fn.Status.Conditions[1].ObservedGeneration = 1
+	assert.Contains(t, invocability(fn, nil), "Yes")
 }

@@ -44,7 +44,7 @@ func (opts *ListSubCommand) do(input cli.Input) (err error) {
 	row := func(tt fv1.TimeTrigger) []string {
 		return []string{
 			tt.Name, tt.Spec.Cron, tt.Spec.Name, tt.Spec.Method, tt.Spec.Subpath,
-			util.ConditionStatus(tt.Status.Conditions, fv1.TimeTriggerConditionReady),
+			util.CurrentConditionStatus(&tt, fv1.TimeTriggerConditionReady),
 		}
 	}
 	wideExtra := []string{"AGE"}
