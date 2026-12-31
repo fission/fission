@@ -154,17 +154,7 @@ func (sub *subscription) Done() <-chan struct{} { return sub.done }
 // run is the consumer loop. It returns only when ctx is cancelled (trigger
 // deleted, leadership lost, shutdown). Errors are logged and retried — a broken
 // store or function must never kill the subscription.
-func (sub *subscription) run(ctx context.Context) {
-	cursor, version, err := sub.loadOrInitCursor(ctx)
-	for err != nil {
-		sub.logger.Error(err, "initializing topic cursor; retrying", "stream", sub.stream)
-		if !sleepCtx(ctx, sub.poll) {
-			return
-		}
-		cursor, version, err = sub.loadOrInitCursor(ctx)
-	}
-	sub.committed.Store(cursor)
-	sub.started.Store(true)
+func (sub *subscription) run(ctx context.Context, cursor, version int64) {
 	sub.logger.Info("topic subscription started", "stream", sub.stream, "cursor", cursor)
 
 	for {

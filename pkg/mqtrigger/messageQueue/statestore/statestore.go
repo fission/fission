@@ -161,7 +161,7 @@ func newSignedHTTPClient() *http.Client {
 	return &http.Client{Transport: rt}
 }
 
-// Subscribe implements messageQueue.MessageQueue: it starts one durable-cursor
+// Subscribe implements messageQueue.MessageQueue. It starts one durable-cursor
 // consumer loop for the trigger. Subscriptions run only on the elected leader
 // (the mqt manager binds them to the leader-scoped context), so cursor CAS
 // conflicts are confined to leadership transitions — which at-least-once
@@ -181,7 +181,25 @@ func (s *Statestore) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTri
 	if _, err := http.NewRequest(http.MethodPost, sub.fnURL, nil); err != nil {
 		return nil, fmt.Errorf("statestore mq provider: invalid delivery URL %q: %w", sub.fnURL, err)
 	}
+	// BindingReady follows a successful Subscribe. Establish the durable
+	// start position first so a publish after readiness cannot become part
+	// of the initial head. The reconciler retries initialization failures.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.subs.add(sub)
+	initCtx, cancelInit := context.WithTimeout(ctx, 30*time.Second)
+	cursor, version, err := sub.loadOrInitCursor(initCtx)
+	if err == nil {
+		err = initCtx.Err()
+	}
+	cancelInit()
+	if err != nil {
+		s.subs.remove(sub)
+		return nil, fmt.Errorf("initializing topic cursor: %w", err)
+	}
+	sub.committed.Store(cursor)
+	sub.started.Store(true)
 	subCtx, cancel := context.WithCancel(ctx)
 	sub.cancel = cancel
 	go func() {
@@ -191,7 +209,7 @@ func (s *Statestore) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTri
 		// namespace/trigger, and a deleted trigger's series would otherwise
 		// freeze at its final lag and alert forever.
 		defer recordLag(context.WithoutCancel(subCtx), trigger.Namespace, trigger.Name, 0)
-		sub.run(subCtx)
+		sub.run(subCtx, cursor, version)
 	}()
 	return sub, nil
 }

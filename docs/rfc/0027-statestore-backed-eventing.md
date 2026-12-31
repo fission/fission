@@ -112,6 +112,12 @@ The classic head is one-deployment-per-MQ-type (`MESSAGE_QUEUE_TYPE` selects the
    If the response was lost, the version check detects the committed write and the subscriber reloads the durable cursor.
    Retention uses only confirmed progress.
 
+The statestore provider confirms the durable starting cursor before the manager can report `BindingReady=True`.
+Initialization has a 30-second deadline.
+If initialization fails, the provider removes the pending subscription and returns an error for the reconciler to retry.
+If the store wrote the cursor but its response was lost, the retry reuses that position.
+The [binding model](specs/topicbinding.tla) checks the first post-binding publish and cursor recovery under these failure modes.
+
 A crash between delivery and cursor persist redelivers the tail of the batch — at-least-once (E2), the same contract as every other provider.
 The CAS write makes a split-brain double-consumer (e.g. during a leadership transition) safe: both deliver (at-least-once permits it), but the cursor never regresses.
 A new subscriber starts at the current head (`Head(stream)`); replay-from-beginning is a possible later spec knob, kept out of v1.
