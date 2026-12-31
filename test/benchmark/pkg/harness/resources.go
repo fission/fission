@@ -230,12 +230,17 @@ type RouteOptions struct {
 	Methods         []string // allowed HTTP methods; defaults to [GET]
 }
 
+func (o RouteOptions) allowedMethods() []string {
+	if len(o.Methods) == 0 {
+		return []string{http.MethodGet}
+	}
+	return o.Methods
+}
+
 // CreateRoute creates an HTTPTrigger and registers its cleanup.
 func (s *Scope) CreateRoute(ctx context.Context, o RouteOptions) error {
 	ns := s.env.Namespace
-	if len(o.Methods) == 0 {
-		o.Methods = []string{http.MethodGet}
-	}
+	methods := o.allowedMethods()
 	if o.Name == "" {
 		o.Name = s.Name("route")
 	}
@@ -251,8 +256,8 @@ func (s *Scope) CreateRoute(ctx context.Context, o RouteOptions) error {
 		ObjectMeta: metav1.ObjectMeta{Name: o.Name, Namespace: ns},
 		Spec: fv1.HTTPTriggerSpec{
 			RelativeURL:       o.URL,
-			Method:            o.Methods[0],
-			Methods:           o.Methods,
+			Method:            methods[0],
+			Methods:           methods,
 			FunctionReference: ref,
 		},
 	}

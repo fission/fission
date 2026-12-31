@@ -47,10 +47,11 @@ func (a *autoscaleNewdeploy) Run(ctx context.Context, sc *harness.Scope) (report
 	}); err != nil {
 		return res, err
 	}
-	if err := sc.CreateRoute(ctx, harness.RouteOptions{Function: fnName, URL: route}); err != nil {
+	trigger := harness.RouteOptions{Function: fnName, URL: route}
+	if err := sc.CreateRoute(ctx, trigger); err != nil {
 		return res, err
 	}
-	if err := env.WaitForRoutable(ctx, route, 3*time.Minute); err != nil {
+	if err := env.WaitForRoutable(ctx, trigger, 3*time.Minute); err != nil {
 		return res, err
 	}
 

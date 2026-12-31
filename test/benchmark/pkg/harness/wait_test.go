@@ -6,6 +6,8 @@ package harness
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -56,4 +58,30 @@ func TestPollCancelledBeforeStart(t *testing.T) {
 		return true, nil
 	})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestWaitForRoutable(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		methods []string
+		want    string
+	}{
+		{"default", nil, http.MethodGet},
+		{"post only", []string{http.MethodPost}, http.MethodPost},
+		{"primary", []string{http.MethodPost, http.MethodGet}, http.MethodPost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tc.want, r.Method)
+				assert.Equal(t, "/warm", r.URL.Path)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+			env := Env{routerURL: srv.URL}
+			route := RouteOptions{URL: "/warm", Methods: tc.methods}
+			require.NoError(t, env.WaitForRoutable(t.Context(), route, 5*time.Second))
+		})
+	}
 }

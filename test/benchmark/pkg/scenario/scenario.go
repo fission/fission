@@ -508,10 +508,11 @@ func provisionWarmFunctionNamed(ctx context.Context, sc *harness.Scope, prefix s
 	}); err != nil {
 		return "", "", err
 	}
-	if err = sc.CreateRoute(ctx, harness.RouteOptions{Name: sc.Name(prefix + "route"), Function: fnName, URL: route, Methods: methods}); err != nil {
+	trigger := harness.RouteOptions{Name: sc.Name(prefix + "route"), Function: fnName, URL: route, Methods: methods}
+	if err = sc.CreateRoute(ctx, trigger); err != nil {
 		return "", "", err
 	}
-	if err = env.WaitForRoutable(ctx, route, 3*time.Minute); err != nil {
+	if err = env.WaitForRoutable(ctx, trigger, 3*time.Minute); err != nil {
 		return "", "", fmt.Errorf("warm-up: %w", err)
 	}
 	return route, fnName, nil

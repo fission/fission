@@ -45,14 +45,14 @@ func countReady(pods []apiv1.Pod) int {
 	return ready
 }
 
-// WaitForRoutable polls the public router for relativeURL until it returns a 2xx,
-// which doubles as a warm-up: by the time it succeeds the function is specialized
-// and serving. Returns the number of attempts so callers can sanity-check.
-func (e *Env) WaitForRoutable(ctx context.Context, relativeURL string, timeout time.Duration) error {
+// WaitForRoutable warms the function through the trigger's primary method.
+// A GET probe can never reach a POST-only trigger.
+func (e *Env) WaitForRoutable(ctx context.Context, route RouteOptions, timeout time.Duration) error {
+	method := route.allowedMethods()[0]
 	client := &http.Client{Timeout: 30 * time.Second}
-	url := e.routerURL + relativeURL
+	url := e.routerURL + route.URL
 	return Poll(ctx, timeout, 1*time.Second, func(ctx context.Context) (bool, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, method, url, nil)
 		if err != nil {
 			return false, err
 		}
