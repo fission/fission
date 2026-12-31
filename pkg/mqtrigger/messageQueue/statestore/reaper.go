@@ -8,6 +8,9 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/mqtrigger/mqpub"
 )
 
 // Retention tuning (RFC-0027). The reaper trims each subscribed stream to the
@@ -18,6 +21,9 @@ import (
 const (
 	// reaperInterval paces retention ticks.
 	reaperInterval = time.Minute
+	// Release confirmed progress between full scans. The publisher counts
+	// retained events, including deliveries waiting for the next trim.
+	progressInterval = 5 * time.Second
 	// maxStreamAge is the age backstop: events older than this are trimmed even
 	// if a stalled subscriber has not consumed them.
 	maxStreamAge = 7 * 24 * time.Hour
@@ -68,11 +74,17 @@ const noMinCursor = int64(-1)
 // started sibling's cursor, so its stream gets noMinCursor: trimming to the
 // started-only minimum there would delete events the latecomer has not
 // consumed and mislabel the loss "mincursor" (invariant E3).
-func (ss *subscriptionSet) byStream() map[string]int64 {
+func (ss *subscriptionSet) byStream(registered []fv1.MessageQueueTrigger, selected map[string]bool) map[string]int64 {
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
 	min := map[string]int64{}
+	active := make(map[string]bool, len(ss.subs))
 	for s := range ss.subs {
+		if selected != nil && !selected[s.stream] {
+			continue
+		}
+		if len(registered) != 0 {
+			active[cursorKey(s.trigger)] = true
+		}
 		if !s.started.Load() {
 			min[s.stream] = noMinCursor
 			continue
@@ -80,6 +92,16 @@ func (ss *subscriptionSet) byStream() map[string]int64 {
 		c := s.committed.Load()
 		if cur, ok := min[s.stream]; !ok || (cur != noMinCursor && c < cur) {
 			min[s.stream] = c
+		}
+	}
+	ss.mu.Unlock()
+	// A cached trigger can still be queued for reconciliation. A same-name
+	// predecessor on this topic cannot vouch for its replacement's cursor.
+	for i := range registered {
+		tr := &registered[i]
+		stream := mqpub.StreamForTopic(tr.Namespace, tr.Spec.Topic)
+		if _, ok := min[stream]; ok && !active[cursorKey(tr)] {
+			min[stream] = noMinCursor
 		}
 	}
 	return min
@@ -98,42 +120,63 @@ func (ss *subscriptionSet) forStream(stream string) []*subscription {
 	return subs
 }
 
-// reaperOnce starts the retention loop the first time a subscription appears.
-// The loop is bound to the provider's lifetime via the given context's PARENT
-// semantics deliberately not being used: it runs on its own stop channel so a
-// leadership transition (which cancels subscription contexts) does not kill
-// retention while the process lives; with no live subscriptions a tick is a
-// no-op.
-func (s *Statestore) reaperOnce(_ context.Context) {
-	s.reaperStart.Do(func() {
-		go s.runReaper()
-	})
+// changedStreams coalesces commits per stream. The subsequent snapshot
+// includes every sibling, even those that made no progress.
+func (ss *subscriptionSet) changedStreams() map[string]bool {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	changed := make(map[string]bool)
+	for sub := range ss.subs {
+		if sub.dirty.Swap(false) {
+			changed[sub.stream] = true
+		}
+	}
+	return changed
 }
 
-func (s *Statestore) runReaper() {
-	ticker := time.NewTicker(reaperInterval)
-	defer ticker.Stop()
+// RunRetention runs on the elected leader with the controller's cached
+// trigger list. Loss of leadership cancels pending store operations.
+func (s *Statestore) RunRetention(ctx context.Context, list func(context.Context) ([]fv1.MessageQueueTrigger, error)) error {
+	full := time.NewTicker(reaperInterval)
+	progress := time.NewTicker(progressInterval)
+	defer full.Stop()
+	defer progress.Stop()
 	for {
+		var selected map[string]bool
 		select {
-		case <-s.reaperStop:
-			return
-		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), reaperTickTimeout)
-			s.reapTick(ctx)
-			cancel()
+		case <-ctx.Done():
+			return nil
+		case <-full.C:
+		case <-progress.C:
+			selected = s.subs.changedStreams()
+			if len(selected) == 0 {
+				continue
+			}
 		}
+		tickCtx, cancel := context.WithTimeout(ctx, reaperTickTimeout)
+		registered, err := list(tickCtx)
+		if err != nil {
+			s.logger.Error(err, "reaper: listing registered topic subscribers")
+		} else {
+			s.reapTick(tickCtx, registered, selected)
+		}
+		cancel()
 	}
 }
 
-// reapTick trims every subscribed stream. Per stream, the trim point is the max
-// of three candidates: the min committed cursor (exact, loss-free; noMinCursor
-// disables it while a subscription's floor is unknown), the age backstop, and
-// the size backstop (both documented loss for stalled consumers). Streams whose
-// last trigger was deleted are no longer reaped — their residue is bounded by
-// the publisher's backlog cap; a subscription-free age sweep is the egress
-// phase's problem (needs stream listing).
-func (s *Statestore) reapTick(ctx context.Context) {
-	for stream, minCursor := range s.subs.byStream() {
+// A nil selection runs the full retention policy. Between full scans only
+// release confirmed progress, without running age or size backstops.
+func (s *Statestore) reapTick(ctx context.Context, registered []fv1.MessageQueueTrigger, selected map[string]bool) {
+	for stream, minCursor := range s.subs.byStream(registered, selected) {
+		if ctx.Err() != nil {
+			return
+		}
+		if selected != nil {
+			if minCursor > 0 {
+				s.trimCommitted(ctx, stream, minCursor)
+			}
+			continue
+		}
 		head := s.reapStream(ctx, stream, minCursor)
 		if head < 0 {
 			continue
@@ -143,9 +186,20 @@ func (s *Statestore) reapTick(ctx context.Context) {
 		// alerting signal, with reaperInterval freshness.
 		for _, sub := range s.subs.forStream(stream) {
 			if sub.started.Load() {
-				recordLag(ctx, sub.trigger.Namespace, sub.trigger.Name, head-sub.committed.Load())
+				recordLag(ctx, sub.trigger.Namespace, sub.trigger.Name, max(0, head-sub.committed.Load()))
 			}
 		}
+	}
+}
+
+func (s *Statestore) trimCommitted(ctx context.Context, stream string, cursor int64) {
+	first, err := s.el.Read(ctx, stream, 0, 1)
+	if err != nil {
+		s.logger.Error(err, "reaper: reading stream floor", "stream", stream)
+		return
+	}
+	if len(first) != 0 && first[0].Seq <= cursor {
+		s.trim(ctx, stream, first[0].Seq-1, cursor, "mincursor")
 	}
 }
 
@@ -209,12 +263,16 @@ scan:
 	if trimTo <= floor {
 		return head // nothing new to trim
 	}
+	s.trim(ctx, stream, floor, trimTo, reason)
+	return head
+}
+
+func (s *Statestore) trim(ctx context.Context, stream string, floor, trimTo int64, reason string) {
 	if err := s.el.Trim(ctx, stream, trimTo+1); err != nil {
 		s.logger.Error(err, "reaper: trimming stream", "stream", stream, "below", trimTo+1)
-		return head
+		return
 	}
 	recordTrimmed(ctx, reason, trimTo-floor)
 	s.logger.V(1).Info("reaper: trimmed topic stream",
 		"stream", stream, "events", trimTo-floor, "reason", reason)
-	return head
 }
