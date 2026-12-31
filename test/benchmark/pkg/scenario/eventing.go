@@ -6,9 +6,11 @@ package scenario
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -21,22 +23,9 @@ import (
 	"github.com/fission/fission/test/benchmark/pkg/report"
 )
 
-// PromQL for the RFC-0027 eventing signals (summed across mqt-head replicas).
-const eventingDeliveredQuery = `sum(fission_eventing_delivered_total{condition="success"})`
-
-// eventingTopic measures the RFC-0027 zero-broker eventing loop: publishes are
-// closed-loop POSTs to the router's topic admin API (durable EventLog append —
-// E1 — so publish_* is the caller-visible publish overhead), and consumption is
-// the statestore mqt head delivering each event to a consumer function. Metric
-// families:
-//   - publish_*        : durable topic-append latency/throughput under load
-//   - consume_seconds  : time for the consumer to work through the published
-//     backlog after load stops (via the delivered counter)
-//   - consume_throughput: events/s the head delivered during that window
-//
-// It skips when the statestore mqt head is not deployed (statestore.enabled &&
-// eventing.enabled off) and the consume_* family is best-effort (Prometheus).
-// OFF the smoke subset — it needs a drain window; weekly/dispatch only.
+// eventingTopic measures durable publication under load. The final peek
+// includes consumer processing, cursor commits and retention scheduling.
+// A run-specific error topic captures exhausted deliveries.
 type eventingTopic struct {
 	duration    time.Duration
 	warmup      time.Duration
@@ -54,7 +43,10 @@ func (e *eventingTopic) Run(ctx context.Context, sc *harness.Scope) (report.Scen
 	// The consuming head must be deployed, or the trigger below never binds.
 	if _, err := env.Clients.Kube.AppsV1().Deployments(env.FissionNamespace()).
 		Get(ctx, "mqtrigger-statestore", metav1.GetOptions{}); err != nil {
-		return res, skip("statestore eventing head is not deployed (mqtrigger-statestore absent)")
+		if apierrors.IsNotFound(err) {
+			return res, skip("statestore eventing head is not deployed (mqtrigger-statestore absent)")
+		}
+		return res, fmt.Errorf("checking statestore eventing deployment: %w", err)
 	}
 
 	// Consumer function: node multi-request-per-pod, pre-warmed so delivery is
@@ -74,6 +66,7 @@ func (e *eventingTopic) Run(ctx context.Context, sc *harness.Scope) (report.Scen
 			MessageQueueType:  fv1.MessageQueueTypeStatestore,
 			MqtKind:           "fission",
 			Topic:             topic,
+			ErrorTopic:        topic + "-errors",
 			MaxRetries:        1,
 			ContentType:       "application/json",
 		},
@@ -95,21 +88,15 @@ func (e *eventingTopic) Run(ctx context.Context, sc *harness.Scope) (report.Scen
 		return res, err
 	}
 
-	// Baseline the delivered counter so consume_* reflects only this run. The
-	// counter is a CLUSTER-GLOBAL sum (no trigger label), so require it stable
-	// across two reads first — a prior scenario's backlog still draining would
-	// otherwise inflate the delta and understate consume_seconds. Residual
-	// assumption: no OTHER statestore trigger delivers during the run itself
-	// (true for the dedicated bench cluster this suite targets).
-	waitCounterStable(ctx, env, eventingDeliveredQuery, 30*time.Second)
-	deliveredBefore, deliveredBaselineOK := asyncQueryValue(ctx, env, eventingDeliveredQuery)
-
 	q := url.Values{"namespace": {env.Namespace}, "topic": {topic}, "mqtype": {fv1.MessageQueueTypeStatestore}}
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	target := env.InternalAPITarget("/v1/eventing/topic/publish?"+q.Encode(), http.MethodPost,
 		[]byte(`{"bench":true}`), headers, e.concurrency)
+	var counts publishCounts
+	started := time.Now()
 	r := loadgen.RunClosedLoop(ctx, loadgen.ClosedLoopConfig{
+		Observe:     counts.observe,
 		Doer:        target.Do,
 		Concurrency: e.concurrency,
 		WarmUp:      e.warmup,
@@ -119,18 +106,61 @@ func (e *eventingTopic) Run(ctx context.Context, sc *harness.Scope) (report.Scen
 	// is appended (E1), so this is the caller-visible publish overhead.
 	latencyMetrics(&res, "publish_", r)
 
-	// consume_* : after publishing stops, watch the delivered counter climb to
-	// the published count. Best-effort — needs Prometheus scraping the head.
-	if env.Capturer.PrometheusEnabled() && deliveredBaselineOK {
-		published := r.Total - r.Errors
-		if secs, ok := eventingConsumeSeconds(ctx, env, deliveredBefore, float64(published), 5*time.Minute); ok {
-			res.Add("consume_seconds", "s", report.Lower, secs)
-			if secs > 0 {
-				res.Add("consume_throughput", "rps", report.Higher, float64(published)/secs)
-			}
-		}
+	if r.Total == 0 || r.Total == r.Errors {
+		return res, fmt.Errorf("no successful publishes in the measured window (%d attempts)", r.Total)
 	}
+	rejected := counts.rejected.Load()
+	res.Add("publish_429_rate", "ratio", report.Lower, float64(rejected)/float64(r.Total))
+	res.Add("publish_other_error_rate", "ratio", report.Lower, float64(r.Errors-rejected)/float64(r.Total))
+
+	// The topic starts empty and includes warm-up. Wait for the confirmed
+	// tail, including any appends whose HTTP response was lost.
+	drainStart := time.Now()
+	accepted := counts.accepted.Load()
+	drained, err := waitTopicDrain(ctx, env.PeekTopic, topic, mqt.Spec.ErrorTopic, accepted)
+	if err != nil {
+		return res, err
+	}
+	res.Add("retention_drain_seconds", "s", report.Lower, drained.Sub(drainStart).Seconds())
+	res.Add("settled_throughput", "rps", report.Higher, float64(accepted)/drained.Sub(started).Seconds())
 	return res, nil
+}
+
+func waitTopicDrain(ctx context.Context, peek func(context.Context, string) (int64, bool, error), topic, errorTopic string, accepted int64) (time.Time, error) {
+	err := harness.Poll(ctx, 5*time.Minute, 2*time.Second, func(ctx context.Context) (bool, error) {
+		head, retained, err := peek(ctx, topic)
+		if err != nil {
+			return false, fmt.Errorf("checking topic retention: %w", err)
+		}
+		return head >= accepted && !retained, nil
+	})
+	if err != nil {
+		return time.Time{}, fmt.Errorf("waiting for topic drain: %w", err)
+	}
+	drained := time.Now()
+	failures, _, err := peek(ctx, errorTopic)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("checking exhausted deliveries: %w", err)
+	}
+	if failures != 0 {
+		return time.Time{}, fmt.Errorf("%d events reached the error topic", failures)
+	}
+	return drained, nil
+}
+
+// Include warm-up successes in the drain target but classify errors
+// over exactly the window used by publish_error_rate.
+type publishCounts struct {
+	accepted atomic.Int64
+	rejected atomic.Int64
+}
+
+func (p *publishCounts) observe(err error, measured bool) {
+	if err == nil {
+		p.accepted.Add(1)
+	} else if measured && errors.Is(err, loadgen.HTTPStatusError(http.StatusTooManyRequests)) {
+		p.rejected.Add(1)
+	}
 }
 
 // waitMQTriggerBound polls the trigger's BindingReady condition.
@@ -147,47 +177,6 @@ func waitMQTriggerBound(ctx context.Context, env *harness.Env, name string, time
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
-		}
-	}
-}
-
-// waitCounterStable polls until two consecutive reads of query are equal (a
-// prior workload has drained) or the timeout elapses; best-effort.
-func waitCounterStable(ctx context.Context, env *harness.Env, query string, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	prev, ok := asyncQueryValue(ctx, env, query)
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(3 * time.Second):
-		}
-		cur, ok2 := asyncQueryValue(ctx, env, query)
-		if ok && ok2 && cur == prev {
-			return
-		}
-		prev, ok = cur, ok2
-	}
-}
-
-// eventingConsumeSeconds polls the delivered counter until it has climbed by
-// `published` over the baseline, returning the elapsed time. Same conservatism
-// as asyncDrainSeconds: only a successful read that confirms the target counts
-// as done, so a Prometheus hiccup can't fabricate a ~0s consume.
-func eventingConsumeSeconds(ctx context.Context, env *harness.Env, baseline, published float64, timeout time.Duration) (float64, bool) {
-	start := time.Now()
-	deadline := start.Add(timeout)
-	for {
-		if v, ok := asyncQueryValue(ctx, env, eventingDeliveredQuery); ok && v-baseline >= published {
-			return time.Since(start).Seconds(), true
-		}
-		if time.Now().After(deadline) {
-			return 0, false
-		}
-		select {
-		case <-ctx.Done():
-			return 0, false
 		case <-time.After(2 * time.Second):
 		}
 	}

@@ -14,6 +14,9 @@ import (
 // each looping request -> record -> repeat. This models "N virtual users" and
 // measures latency under a fixed in-flight count.
 type ClosedLoopConfig struct {
+	// Observe runs concurrently on each completion. The flag uses the
+	// same warm-up boundary as the latency and error counters.
+	Observe     func(err error, measured bool)
 	Doer        Doer
 	Concurrency int           // number of concurrent workers (>=1)
 	Duration    time.Duration // measured window after warm-up
@@ -43,7 +46,11 @@ func RunClosedLoop(ctx context.Context, cfg ClosedLoopConfig) Result {
 				t0 := time.Now()
 				b, err := cfg.Doer(ctx)
 				lat := time.Since(t0)
-				if time.Now().After(warmEnd) {
+				measured := time.Now().After(warmEnd)
+				if cfg.Observe != nil {
+					cfg.Observe(err, measured)
+				}
+				if measured {
 					rec.record(Sample{Latency: lat, Err: err != nil, Bytes: b})
 				}
 			}
