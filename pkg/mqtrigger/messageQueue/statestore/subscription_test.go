@@ -120,10 +120,7 @@ func testTrigger(name, topic string, mutate func(*fv1.MessageQueueTrigger)) *fv1
 	return tr
 }
 
-// startSub subscribes and WAITS for the loop to establish its start-at-head
-// cursor before returning: Subscribe's goroutine snapshots the head
-// asynchronously, so a publish racing that snapshot is legitimately "before the
-// subscription" — tests must sequence after startup to be deterministic.
+// A successful Subscribe must make an immediate publish safe.
 func startSub(t *testing.T, s *Statestore, trigger *fv1.MessageQueueTrigger) *subscription {
 	t.Helper()
 	msub, err := s.Subscribe(t.Context(), trigger)
@@ -131,7 +128,7 @@ func startSub(t *testing.T, s *Statestore, trigger *fv1.MessageQueueTrigger) *su
 	// SAFETY: Subscribe returns a *subscription behind the interface.
 	sub := msub.(*subscription)
 	t.Cleanup(func() { _ = sub.Stop() })
-	require.Eventually(t, sub.started.Load, 5*time.Second, 5*time.Millisecond, "subscription must establish its cursor")
+	require.True(t, sub.started.Load(), "subscription must establish its cursor before returning")
 	return sub
 }
 
@@ -338,11 +335,12 @@ func TestByStreamBlocksUnstartedSubscriptions(t *testing.T) {
 type failCursorOnce struct {
 	statestore.KVStore
 	afterWrite bool
+	onCreate   bool
 	failed     atomic.Bool
 }
 
 func (kv *failCursorOnce) Set(ctx context.Context, sc statestore.Scope, key string, value []byte, opts statestore.SetOptions) error {
-	if opts.IfVersion != nil && *opts.IfVersion > 0 && kv.failed.CompareAndSwap(false, true) {
+	if opts.IfVersion != nil && (*opts.IfVersion == 0) == kv.onCreate && kv.failed.CompareAndSwap(false, true) {
 		if kv.afterWrite {
 			if err := kv.KVStore.Set(ctx, sc, key, value, opts); err != nil {
 				return err
@@ -351,6 +349,65 @@ func (kv *failCursorOnce) Set(ctx context.Context, sc statestore.Scope, key stri
 		return errors.New("cursor write interrupted")
 	}
 	return kv.KVStore.Set(ctx, sc, key, value, opts)
+}
+
+func TestBindingRequiresDurableCursor(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		afterWrite bool
+	}{
+		{"create failed", false},
+		{"create response lost", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := &fnEndpoint{}
+			server := httptest.NewServer(http.HandlerFunc(fn.handler))
+			defer server.Close()
+			s := newTestProvider(t, server.URL)
+			tr := testTrigger("orders-consumer", "orders", nil)
+			s.kv = &failCursorOnce{KVStore: s.kv, onCreate: true, afterWrite: tc.afterWrite}
+			sub, err := s.Subscribe(t.Context(), tr)
+			if sub != nil {
+				require.NoError(t, sub.Stop())
+			}
+			require.ErrorContains(t, err, "cursor write interrupted")
+			require.Nil(t, sub)
+			assert.Empty(t, s.subs.forStream(mqpub.StreamForTopic("ns", "orders")))
+
+			// A lost create response must preserve the original position.
+			if tc.afterWrite {
+				publish(t, s, "orders", "", "during retry")
+			}
+			live := startSub(t, s, tr)
+			defer func() { assert.NoError(t, live.Stop()) }()
+			publish(t, s, "orders", "", "first after binding")
+			want := []string{"first after binding"}
+			if tc.afterWrite {
+				want = []string{"during retry", "first after binding"}
+			}
+			require.Eventually(t, func() bool { return live.committed.Load() == int64(len(want)) }, 5*time.Second, 5*time.Millisecond)
+			got := fn.deliveries()
+			require.Len(t, got, len(want))
+			for i, body := range want {
+				assert.Equal(t, body, got[i].Body)
+			}
+		})
+	}
+}
+
+func TestBindingCancelled(t *testing.T) {
+	t.Parallel()
+	s := newTestProvider(t, "http://unused")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	sub, err := s.Subscribe(ctx, testTrigger("t", "orders", nil))
+	if sub != nil {
+		require.NoError(t, sub.Stop())
+	}
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, sub)
 }
 
 func TestIdleCursorRecovery(t *testing.T) {
