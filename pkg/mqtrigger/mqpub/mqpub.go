@@ -18,6 +18,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/statestore"
@@ -75,12 +78,66 @@ func StreamForTopic(namespace, topic string) string {
 type statestorePublisher struct {
 	el         statestore.EventLog
 	maxBacklog int64
+	rechecks   chan struct{}
 }
 
 // NewStatestorePublisher builds the built-in, broker-free TopicPublisher over an
 // EventLog capability, with the phase-1 DefaultMaxTopicBacklog cap.
 func NewStatestorePublisher(el statestore.EventLog) TopicPublisher {
 	return &statestorePublisher{el: el, maxBacklog: DefaultMaxTopicBacklog}
+}
+
+// NewHTTPStatestorePublisher allows one short capacity recheck on the
+// router's synchronous topic endpoint. At most 64 requests per router
+// can wait, each with at most 256 KiB of payload. Background publishers
+// keep their existing deadlines and never wait for a recheck.
+func NewHTTPStatestorePublisher(el statestore.EventLog) TopicPublisher {
+	return &statestorePublisher{el: el, maxBacklog: DefaultMaxTopicBacklog, rechecks: make(chan struct{}, 64)}
+}
+
+// backlog reads the retained length. Only a full result is a reason to
+// wait. A failed store operation must surface to the caller.
+func (p *statestorePublisher) backlog(ctx context.Context, stream string) (int64, error) {
+	head, err := p.el.Head(ctx, stream)
+	if err != nil {
+		return 0, fmt.Errorf("reading topic head: %w", err)
+	}
+	if head < p.maxBacklog {
+		return head, nil
+	}
+	first, err := p.el.Read(ctx, stream, 0, 1)
+	if err != nil {
+		return 0, fmt.Errorf("reading topic floor: %w", err)
+	}
+	if len(first) == 0 {
+		return 0, nil
+	}
+	return head - (first[0].Seq - 1), nil
+}
+
+func (p *statestorePublisher) checkCapacity(ctx context.Context, stream string) error {
+	backlog, err := p.backlog(ctx, stream)
+	if err != nil || backlog < p.maxBacklog {
+		return err
+	}
+	select {
+	case p.rechecks <- struct{}{}:
+		defer func() { <-p.rechecks }()
+		// Stagger probes so simultaneous publishers do not all read the
+		// head and floor at once when retention releases space.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait.Jitter(100*time.Millisecond, 0.25)):
+		}
+		backlog, err = p.backlog(ctx, stream)
+		if err != nil || backlog < p.maxBacklog {
+			return err
+		}
+	default:
+		// No slot available, or rechecks disabled for this publisher.
+	}
+	return fmt.Errorf("%w: %s backlog %d", ErrTopicBacklogCap, stream, backlog)
 }
 
 // Publish implements TopicPublisher: one AppendAny of one event. AppendAny is a
@@ -107,30 +164,19 @@ func (p *statestorePublisher) Publish(ctx context.Context, namespace, mqType, to
 		return fmt.Errorf("mqpub: invalid topic name: %w", err)
 	}
 	stream := StreamForTopic(namespace, topic)
-	// Backlog cap (soft — see DefaultMaxTopicBacklog): reject loudly rather than
-	// grow the shared store unboundedly. backlog = head − trim floor, where the
-	// floor is one below the first retained event (== head when fully trimmed).
-	head, err := p.el.Head(ctx, stream)
-	if err != nil {
-		recordPublish(ctx, mqType, "error")
-		return fmt.Errorf("mqpub: reading topic head %s/%s: %w", namespace, topic, err)
-	}
-	if head >= p.maxBacklog {
-		// Only pay the floor read once the lifetime head could possibly exceed
-		// the cap; below that, backlog <= head < cap always.
-		first, rerr := p.el.Read(ctx, stream, 0, 1)
-		if rerr != nil {
-			recordPublish(ctx, mqType, "error")
-			return fmt.Errorf("mqpub: reading topic floor %s/%s: %w", namespace, topic, rerr)
-		}
-		floor := head
-		if len(first) == 1 {
-			floor = first[0].Seq - 1
-		}
-		if head-floor >= p.maxBacklog {
+	// Only capacity checks may repeat. An append failure can mean a lost
+	// acknowledgment, so retrying the write could duplicate an event.
+	if err := p.checkCapacity(ctx, stream); err != nil {
+		if errors.Is(err, ErrTopicBacklogCap) {
 			recordPublish(ctx, mqType, "capped")
-			return fmt.Errorf("%w: topic %s/%s backlog %d", ErrTopicBacklogCap, namespace, topic, head-floor)
+		} else {
+			recordPublish(ctx, mqType, "error")
 		}
+		return fmt.Errorf("mqpub: checking topic %s/%s: %w", namespace, topic, err)
+	}
+	if err := ctx.Err(); err != nil {
+		recordPublish(ctx, mqType, "error")
+		return err
 	}
 	if _, err := p.el.Append(ctx, stream, statestore.AppendAny,
 		[]statestore.Event{{Type: contentType, Payload: payload}}); err != nil {

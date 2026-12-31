@@ -14,7 +14,6 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/mqtrigger/mqpub"
-	"github.com/fission/fission/pkg/router/asyncinvoke"
 	"github.com/fission/fission/pkg/utils/httpmux"
 )
 
@@ -124,18 +123,18 @@ func (ts *HTTPTriggerSet) topicPublish(w http.ResponseWriter, r *http.Request) {
 		// Caller mistakes (a typo'd ?mqtype, an invalid input the sink rejects)
 		// are 400s, not operational failures — a user typo must not land in the
 		// router's Error log or read as a gateway fault.
-		if errors.Is(err, asyncinvoke.ErrTopicUnsupported) {
+		if errors.Is(err, mqpub.ErrUnsupportedMQType) {
 			http.Error(w, "unsupported mqtype: no publish path for "+mqType+" on this install", http.StatusBadRequest)
 			return
 		}
-		// Detail stays in the router log (the DLQ API's posture) — the caller
-		// gets the one actionable distinction: the backlog cap versus a store
-		// fault.
-		ts.logger.Error(err, "topic admin publish", "namespace", namespace, "topic", topic, "mqType", mqType)
 		if errors.Is(err, mqpub.ErrTopicBacklogCap) {
-			http.Error(w, "publish failed: topic backlog cap reached (no consumer is draining this topic)", http.StatusTooManyRequests)
+			// A live consumer can be draining faster than the retention
+			// sweep. The publisher already counts capped requests.
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "publish failed: topic backlog cap reached", http.StatusTooManyRequests)
 			return
 		}
+		ts.logger.Error(err, "topic admin publish", "namespace", namespace, "topic", topic, "mqType", mqType)
 		http.Error(w, "publish failed (see router logs)", http.StatusBadGateway)
 		return
 	}
