@@ -33,6 +33,7 @@ const (
 	// ageScanPages bounds the age-backstop scan per stream per tick, so one huge
 	// backlog cannot monopolize a tick (the scan resumes next tick).
 	ageScanPages = 10
+	ageScanBatch = 32
 	// reaperTickTimeout deadlines one tick's store calls: the embedded client
 	// driver has its own HTTP timeout, but the external Postgres driver would
 	// otherwise inherit no deadline — one hung connection would wedge the single
@@ -240,7 +241,7 @@ func (s *Statestore) reapStream(ctx context.Context, stream string, minCursor in
 	from := floor
 scan:
 	for range ageScanPages {
-		evs, rerr := s.el.Read(ctx, stream, from, readBatch)
+		evs, rerr := s.el.Read(ctx, stream, from, ageScanBatch)
 		if rerr != nil {
 			s.logger.Error(rerr, "reaper: age scan", "stream", stream)
 			break

@@ -49,12 +49,12 @@ const (
 	// defaultPollInterval paces Read polls on an idle topic;
 	// MessageQueueTriggerSpec.PollingInterval (seconds) overrides per trigger.
 	defaultPollInterval = time.Second
-	// readBatch bounds one Read — and, while cursor commits are succeeding, the
-	// redelivery tail on a crash between delivery and commit (at-least-once).
-	// Under persistent commit failure the loop keeps delivering past the failed
-	// commit, so the crash-redelivery tail is bounded by the outage, not by
-	// readBatch.
-	readBatch = 32
+	// Read small events together, but keep the same crash replay window
+	// while commits succeed. A commit outage can extend that window.
+	commitBatch      = 32
+	deliveryPageSize = 4 * commitBatch
+	// An oversized first event is still returned alone to guarantee progress.
+	deliveryPageBytes = 1 << 20
 	// retryBackoff spaces delivery retries. A deliberate (small) deviation from
 	// the kafka provider's immediate retries: hammering a failing function
 	// serves nobody.

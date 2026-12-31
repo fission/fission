@@ -100,7 +100,12 @@ A new provider registered alongside kafka in `pkg/mqtrigger/messageQueue`, runni
 The classic head is one-deployment-per-MQ-type (`MESSAGE_QUEUE_TYPE` selects the provider at start), so this is a **new chart deployment** — `mqt-fission-statestore`, rendered when eventing is enabled, mirroring the existing `mqt-fission-kafka` template — not a change to the kafka head; it works in both embedded and external store modes (see Scaling for the KEDA story).
 `Subscribe(trigger)` starts one consumer loop per trigger (subscriptions are a leader-only runnable, as in the existing providers, so double-consumption is confined to leadership transitions — which at-least-once already permits):
 
-1. `events := EventLog.Read("topic/<ns>/<topic>", cursor, batch)`.
+1. Read up to 128 events with a 1 MiB payload budget.
+   A single larger event is returned alone so it can still make progress.
+   Process each page in order in batches of up to 32 events.
+   Reuse a buffered batch only if its first sequence is exactly one past the current cursor.
+   A partial delivery or a conflicting cursor update can require a fresh read.
+   The [delivery page model](specs/deliverypage.tla) checks ordering, progress, and the commit bound with a smaller page.
 2. For each event: POST the payload to the router internal listener at `utils.UrlForFunction(...)` with the `ServiceRouterInternal` HMAC signature and the trigger's `ContentType` — byte-identical to how the kafka provider delivers, so executor admission, EndpointSlice resolution, and poolmgr accounting apply unchanged.
 3. 2xx → if `ResponseTopic` is set, `Publish` the response body to it; advance the in-memory cursor.
 4. Failure → retry up to `MaxRetries` with backoff; still failing → `Publish` the original payload to `ErrorTopic` (existing mqtrigger semantics) and advance anyway — **poison isolation (E5)**: one bad event cannot wedge the subscription.
