@@ -213,11 +213,16 @@ func (kafka Kafka) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTrigg
 		return nil, err
 	}
 
-	consumer, err := sarama.NewConsumerGroup(kafka.brokers, string(trigger.UID), consumerConfig)
+	client, err := sarama.NewClient(kafka.brokers, consumerConfig)
 	if err != nil {
 		return nil, err
 	}
 
+	group, err := sarama.NewConsumerGroupFromClient(string(trigger.UID), client)
+	if err != nil {
+		return nil, errors.Join(err, client.Close())
+	}
+	consumer := subscriptionGroup{ConsumerGroup: group, client: client}
 	producer, err := sarama.NewSyncProducer(kafka.brokers, producerConfig)
 	if err != nil {
 		return nil, errors.Join(err, consumer.Close())
@@ -234,10 +239,13 @@ func (kafka Kafka) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTrigg
 	return kafka.startSubscription(ctx, trigger, consumer, producer, consumerConfig.Consumer.Group.Rebalance.Timeout)
 }
 
-func (kafka Kafka) startSubscription(ctx context.Context, trigger *fv1.MessageQueueTrigger, consumer sarama.ConsumerGroup, producer sarama.SyncProducer, startupTimeout time.Duration) (messageQueue.Subscription, error) {
+func (kafka Kafka) startSubscription(ctx context.Context, trigger *fv1.MessageQueueTrigger, consumer subscriptionGroup, producer sarama.SyncProducer, startupTimeout time.Duration) (messageQueue.Subscription, error) {
 	subCtx, cancel := context.WithCancel(ctx)
 	sub := &KafkaSubscription{cancel: cancel, done: make(chan struct{})}
 	ch := NewMqtConsumerGroupHandler(kafka.version, kafka.logger, trigger, producer, kafka.routerUrl)
+	if consumer.client != nil {
+		ch.offsets = groupOffsets{client: consumer.client, group: string(trigger.UID)}
+	}
 
 	go func() {
 		for {
