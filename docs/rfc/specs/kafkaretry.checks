@@ -1,0 +1,3 @@
+kafkaretry-restart:Independent
+kafkaretry-reinvoke:Reuse
+kafkaretry-skip:Ordered

@@ -24,8 +24,8 @@ Only a complete body of at most 1 MiB qualifies for publication.
 This limit also applies to custom Kafka producers.
 Kafka can reject smaller bodies because record metadata counts toward the producer limit.
 
-Kafka ends the claim if the read or publication fails.
-A restart can invoke the function again.
+Kafka [retries the failed step in the same partition](#kafka-partition-retries).
+An incomplete response requires another invocation.
 A persistent oversized reply can block the partition until the function returns a smaller body.
 Statestore logs and counts the failure and advances the cursor without retrying a successful invocation.
 
@@ -50,12 +50,37 @@ It excludes retention, a crash or failed commit before the first offset is durab
 In those cases Kafka can still start at the new end of the partition.
 `TestKafkaFirstOffset` checks the mark before invocation and the behavior of later offsets.
 
+## Kafka partition retries
+
+When a required output fails, the consumer holds the current record.
+Returning from the claim would end the Sarama session and cancel other partitions.
+An incomplete reply requires another invocation.
+For a complete response or error message, the consumer retries only the Kafka send.
+It retains one pending output per blocked claim until Kafka acknowledges the send or the session ends.
+An ambiguous acknowledgment can still produce duplicate messages.
+A rebalance can replay the invocation.
+
+The retry delay starts at 500 ms and doubles to a base of 30 seconds.
+Jitter adds up to 20 percent.
+Session cancellation interrupts the wait.
+`MaxRetries` still controls ordinary function failures before error topic handling.
+A permanent output failure can block that partition indefinitely.
+Operators must restore the output topic or correct the reply size.
+A retained message that exceeds the producer limit can require a restart after correcting the function.
+
+The [retry model](kafkaretry.tla) checks that one partition can make progress while the other repeatedly fails.
+It assumes fair scheduling of the healthy invocation, returning broker calls and no external rebalance.
+`TestKafkaLiveFirstReply` holds an invocation open on another partition during a short read.
+`TestDeliveryPrefix` checks that failed sends reuse the output and preserve ordering.
+`TestKafkaRetryBackoff` checks the delay range with simulated time.
+
 ## Kafka offset marking
 
 `kafkaack` models two ordered records in one partition.
 A successful invocation settles a record once its configured response topic acknowledges the output.
 An exhausted invocation settles after publishing to the error topic, or after the existing terminal drop when no error topic is configured.
-A failed publication ends the claim because a later mark would also cover the failed record.
+The model stops progress at a failed record because a later mark would also cover that record.
+Its restart represents a new attempt, including a retry within the same claim.
 `TestDeliveryPrefix` exercises both output topics.
 
 `Prefix` checks that every marked offset covers only settled records.

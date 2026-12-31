@@ -23,8 +23,8 @@ func fastOpts(retryMax int) Options {
 	return Options{RetryMax: retryMax, RetryWaitMin: time.Millisecond, RetryWaitMax: 5 * time.Millisecond}
 }
 
-func newClient(opts Options) *http.Client {
-	return &http.Client{Transport: New(http.DefaultTransport, opts)}
+func newClient(srv *httptest.Server, opts Options) *http.Client {
+	return &http.Client{Transport: New(srv.Client().Transport, opts)}
 }
 
 func TestRetriesThenSucceeds(t *testing.T) {
@@ -40,7 +40,7 @@ func TestRetriesThenSucceeds(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := newClient(fastOpts(3)).Get(srv.URL) //nolint:noctx
+	resp, err := newClient(srv, fastOpts(3)).Get(srv.URL) //nolint:noctx
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -56,11 +56,17 @@ func TestGivesUpAfterRetryMax(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := newClient(fastOpts(2)).Get(srv.URL) //nolint:noctx
+	resp, err := newClient(srv, fastOpts(2)).Get(srv.URL) //nolint:noctx
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode, "final 5xx is passed through")
 	assert.Equal(t, int32(3), attempts.Load(), "1 initial + 2 retries")
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func TestNoRetryOnSuccessOr4xx(t *testing.T) {
@@ -76,18 +82,20 @@ func TestNoRetryOnSuccessOr4xx(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var attempts atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				attempts.Add(1)
-				w.WriteHeader(tc.code)
-			}))
-			defer srv.Close()
-
-			resp, err := newClient(fastOpts(3)).Get(srv.URL) //nolint:noctx
+			// Count completed HTTP responses. A connection failure after
+			// the server receives a request is independently retryable.
+			attempts := 0
+			base := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				attempts++
+				return &http.Response{StatusCode: tc.code, Body: http.NoBody}, nil
+			})
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://example.test", http.NoBody)
+			require.NoError(t, err)
+			resp, err := New(base, fastOpts(3)).RoundTrip(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 			assert.Equal(t, tc.code, resp.StatusCode)
-			assert.Equal(t, int32(1), attempts.Load(), "must not retry")
+			assert.Equal(t, 1, attempts, "must not retry")
 		})
 	}
 }
@@ -104,7 +112,7 @@ func TestRetriesOn429(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := newClient(fastOpts(3)).Get(srv.URL) //nolint:noctx
+	resp, err := newClient(srv, fastOpts(3)).Get(srv.URL) //nolint:noctx
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -129,7 +137,7 @@ func TestRewindsBodyEachAttempt(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := newClient(fastOpts(3)).Post(srv.URL, "text/plain", strings.NewReader(payload)) //nolint:noctx
+	resp, err := newClient(srv, fastOpts(3)).Post(srv.URL, "text/plain", strings.NewReader(payload)) //nolint:noctx
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -148,7 +156,7 @@ func TestRetryMaxZeroMakesSingleAttempt(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := newClient(fastOpts(0)).Get(srv.URL) //nolint:noctx
+	resp, err := newClient(srv, fastOpts(0)).Get(srv.URL) //nolint:noctx
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, int32(1), attempts.Load(), "RetryMax=0 disables retries")
@@ -164,8 +172,8 @@ func TestContextCancellationStopsRetries(t *testing.T) {
 	defer srv.Close()
 
 	// Long backoff so cancellation, not RetryMax, ends the loop.
-	client := &http.Client{Transport: New(http.DefaultTransport, Options{RetryMax: 5, RetryWaitMin: time.Second, RetryWaitMax: time.Second})}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	client := newClient(srv, Options{RetryMax: 5, RetryWaitMin: time.Second, RetryWaitMax: time.Second})
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, http.NoBody)
