@@ -1,5 +1,21 @@
 # Queue subscription and delivery
 
+## Direct delivery
+
+Kafka accepts HTTP 200 from the function.
+Statestore accepts any 2xx response.
+Both clients return redirects to the consumer as failed attempts.
+Each retry posts to the original function URL.
+After the last attempt, the normal error topic or drop policy applies.
+Functions that previously relied on a redirect must return the result directly.
+
+The [delivery model](mqdirect.tla) checks one event with one retry and a working error topic.
+Each attempt can return 200, 204, 302, 307 or 500.
+The model checks that no attempt visits a redirect destination and only an accepted status can produce success.
+It assumes each HTTP attempt terminates.
+`TestKafkaDirectDelivery` checks signed retries after a 307.
+`TestStatestoreDirectDelivery` checks the error event after a 302.
+
 ## Response topics
 
 Kafka and statestore read at most 1 MiB plus one byte for a configured response topic.

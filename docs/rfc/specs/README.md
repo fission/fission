@@ -65,6 +65,7 @@ The text after the colon names the expected violation.
 | [`poolownership.tla`](poolownership.tla) · [checks](poolownership.checks) | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | [`poolclaim.tla`](poolclaim.tla) · [checks](poolclaim.checks) | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
 | [`readyqueue.tla`](readyqueue.tla) · [checks](readyqueue.checks) | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
+| [`mqdirect.tla`](mqdirect.tla) · [checks](mqdirect.checks) | [Direct function responses and retries](mq.md#direct-delivery) | Kafka and statestore |
 | [`mqreply.tla`](mqreply.tla) · [checks](mqreply.checks) | [Response size, completeness and settlement](mq.md#response-topics) | Kafka and statestore |
 | [`kafkaack.tla`](kafkaack.tla) · [checks](kafkaack.checks) | Kafka offset marking after output publication | Classic Kafka trigger |
 | [`watchlife.tla`](watchlife.tla) · [checks](watchlife.checks) | Kubernetes watch cancellation and reconnect | KubernetesWatchTrigger |
@@ -2290,6 +2291,8 @@ are **expected to fail** — each documents why a guard exists:
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.
 - `readyqueue-extra.cfg` signals every insertion while another consumer owns the signal and violates `Q3Exclusive`.
+- `mqdirect-follow.cfg` visits a redirect destination and violates `Direct`.
+- `mqdirect-accept.cfg` accepts a redirect and violates `Success`.
 - `mqreply-prefix.cfg` and `mqreply-short.cfg` publish incomplete replies and violate `Whole`.
 - `mqreply-unbounded.cfg` reads past the overflow byte and violates `Bounded`.
 - `mqreply-mark.cfg` marks an offset without confirmation and violates `Confirmed`.

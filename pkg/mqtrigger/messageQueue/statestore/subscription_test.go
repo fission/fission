@@ -601,3 +601,33 @@ func TestResponseTopicIntegrity(t *testing.T) {
 		})
 	}
 }
+
+func TestStatestoreDirectDelivery(t *testing.T) {
+	t.Parallel()
+	var followed atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/other" {
+			followed.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer srv.Close()
+	s := newTestProvider(t, srv.URL)
+	s.client = newSignedHTTPClient()
+	tr := testTrigger("t", "orders", nil)
+	tr.Spec.MaxRetries = 0
+	tr.Spec.ResponseTopic = "replies"
+	tr.Spec.ErrorTopic = "errors"
+	sub := newSubscription(s, tr)
+	require.True(t, sub.handle(t.Context(), statestore.Event{Seq: 1, Payload: []byte("event")}))
+	assert.Zero(t, followed.Load())
+	replies, err := s.el.Read(t.Context(), mqpub.StreamForTopic("ns", "replies"), 0, 2)
+	require.NoError(t, err)
+	assert.Empty(t, replies)
+	failures, err := s.el.Read(t.Context(), mqpub.StreamForTopic("ns", "errors"), 0, 2)
+	require.NoError(t, err)
+	require.Len(t, failures, 1)
+	assert.Equal(t, "event", string(failures[0].Payload))
+}
