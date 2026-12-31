@@ -189,9 +189,6 @@ func TestWorkflowEngineLinear(t *testing.T) {
 	// each state saw its predecessor's output.
 	codePath := framework.WriteTestData(t, "nodejs/wf-step/wf-step.js")
 	ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: fnName, Env: envName, Code: codePath})
-	// Warm the function so the run's single default attempt (no retry policy)
-	// can't be consumed by a router-cache 404 or cold-start hiccup.
-	f.Router(t).GetEventually(t, ctx, utils.UrlForFunction(fnName, ns.Name), framework.BodyContains("hops"))
 
 	wfName := "wf-linear-" + ns.ID
 	manifest := fmt.Sprintf(`
@@ -207,6 +204,9 @@ spec:
     c: {type: Task, function: {name: %[1]s}, end: true}
 `, fnName, wfName)
 	createWorkflow(t, ctx, f, ns, wfName, manifest)
+	// Warm after workflow creation to minimize idle time on the connection
+	// before the first POST. Keep the run at one attempt so failures surface.
+	f.Router(t).GetEventually(t, ctx, utils.UrlForFunction(fnName, ns.Name), framework.BodyContains("hops"))
 
 	out := ns.CLICaptureStdout(t, ctx, "workflow", "run", "--name", wfName)
 	runName := startedRunName(t, out)
@@ -257,7 +257,6 @@ func TestWorkflowEngineParallel(t *testing.T) {
 	ns.CreateEnv(t, ctx, framework.EnvOptions{Name: envName, Image: image})
 	codePath := framework.WriteTestData(t, "nodejs/wf-step/wf-step.js")
 	ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: fnName, Env: envName, Code: codePath})
-	f.Router(t).GetEventually(t, ctx, utils.UrlForFunction(fnName, ns.Name), framework.BodyContains("hops"))
 
 	wfName := "wf-parallel-" + ns.ID
 	// fan runs both branches concurrently; the join is the ordered array of
@@ -283,6 +282,7 @@ spec:
     done: {type: Succeed}
 `, fnName, wfName)
 	createWorkflow(t, ctx, f, ns, wfName, manifest)
+	f.Router(t).GetEventually(t, ctx, utils.UrlForFunction(fnName, ns.Name), framework.BodyContains("hops"))
 
 	// A run input is required: a Parallel region seeds each branch with the
 	// marshaled document, so a no-input run would hand branches the literal
@@ -339,12 +339,6 @@ func TestWorkflowEngineRetryCatch(t *testing.T) {
 	ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: failName, Env: envName, Code: failJS})
 	codePath := framework.WriteTestData(t, "nodejs/hello/hello.js")
 	ns.CreateFunction(t, ctx, framework.FunctionOptions{Name: helloName, Env: envName, Code: codePath})
-	// Warm both functions before the run: the flaky one must fail with its
-	// scripted 500 (not a router-cache 404, which is permanent and would skip
-	// the retry budget), and the recovery one must serve.
-	f.Router(t).GetEventually(t, ctx, utils.UrlForFunction(failName, ns.Name),
-		func(status int, body string) bool { return status == 500 && strings.Contains(body, "failed") })
-	f.Router(t).GetEventually(t, ctx, utils.UrlForFunction(helloName, ns.Name), framework.BodyContains("hello"))
 
 	wfName := "wf-retry-catch-" + ns.ID
 	manifest := fmt.Sprintf(`
@@ -366,6 +360,12 @@ spec:
     recover: {type: Task, function: {name: %[3]s}, end: true}
 `, failName, helloName, helloName, wfName)
 	createWorkflow(t, ctx, f, ns, wfName, manifest)
+	// Warm both functions before the run: the flaky one must fail with its
+	// scripted 500 (not a router-cache 404, which is permanent and would skip
+	// the retry budget), and the recovery one must serve.
+	f.Router(t).GetEventually(t, ctx, utils.UrlForFunction(failName, ns.Name),
+		func(status int, body string) bool { return status == 500 && strings.Contains(body, "failed") })
+	f.Router(t).GetEventually(t, ctx, utils.UrlForFunction(helloName, ns.Name), framework.BodyContains("hello"))
 
 	out := ns.CLICaptureStdout(t, ctx, "workflow", "run", "--name", wfName)
 	runName := startedRunName(t, out)

@@ -19,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -445,6 +446,21 @@ func TestTransportRecoversFromStaleConnection(t *testing.T) {
 func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 	t.Parallel()
 	var posts atomic.Int64
+	var leaked, fresh, reused, status atomic.Bool
+	logger := funcr.NewJSON(func(line string) {
+		if strings.Contains(line, "private-marker") {
+			leaked.Store(true)
+		}
+		if strings.Contains(line, `"reused":false`) {
+			fresh.Store(true)
+		}
+		if strings.Contains(line, `"reused":true`) && strings.Contains(line, `"idle_ms":`) {
+			reused.Store(true)
+		}
+		if strings.Contains(line, `"status":200`) {
+			status.Store(true)
+		}
+	}, funcr.Options{Verbosity: 1})
 	srv, connections := connCountingServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		if r.Method == http.MethodPost {
@@ -453,6 +469,7 @@ func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 			posts.Add(1)
 			panic(http.ErrAbortHandler)
 		}
+		w.Header().Set("Set-Cookie", "session=private-marker")
 		_, _ = w.Write([]byte("ok"))
 	}))
 	u, err := url.Parse(srv.URL)
@@ -463,7 +480,7 @@ func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 
 	// Warm the pool with a GET.
 	warm := &RetryingRoundTripper{
-		logger: loggerfactory.GetLogger(), resolver: &scriptedResolver{answers: []*url.URL{u}},
+		logger: logger, isDebugEnv: true, resolver: &scriptedResolver{answers: []*url.URL{u}},
 		tapper: tapper, fn: poolmgrFnForTransport(), params: params, funcTimeout: 5 * time.Second,
 	}
 	resp, err := warm.RoundTrip(httptest.NewRequest("GET", "http://router.example/fn", nil))
@@ -472,16 +489,22 @@ func TestStaleConnectionPOSTSurfacesErrorWithoutQuarantine(t *testing.T) {
 
 	resolver := &releaseTrackingResolver{answers: []*url.URL{u}}
 	rrt := &RetryingRoundTripper{
-		logger: loggerfactory.GetLogger(), resolver: resolver,
+		logger: logger, isDebugEnv: true, resolver: resolver,
 		tapper: tapper, fn: poolmgrFnForTransport(), params: params, funcTimeout: 5 * time.Second,
 	}
 	req := httptest.NewRequest("POST", "http://router.example/fn", strings.NewReader("payload"))
+	req.Header.Set("X-Fission-Auth-Signature", "private-marker")
+	req.URL.RawQuery = "key=private-marker"
 	req.ContentLength = -1 // unknown length: GetBody unset -> NOT replayable
 	resp2, err := rrt.RoundTrip(req)
 	if resp2 != nil {
 		drain(t, resp2)
 	}
 	require.Error(t, err)
+	assert.False(t, leaked.Load(), "debug log exposed HTTP metadata")
+	assert.True(t, fresh.Load(), "warm-up must report a fresh connection")
+	assert.True(t, status.Load(), "warm-up must report the response status")
+	assert.True(t, reused.Load(), "failed POST must report reuse and idle duration")
 	assert.EqualValues(t, 1, connections.Load(), "POST must reuse the warm connection")
 	assert.EqualValues(t, 1, posts.Load(), "POST must never be replayed")
 	assert.True(t, isStaleConnErr(err) || errors.Is(err, io.ErrUnexpectedEOF),
