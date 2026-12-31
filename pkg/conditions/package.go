@@ -68,3 +68,10 @@ func SetPackageBuild(s *fv1.PackageStatus, gen int64) {
 		Message:            readyMessage,
 	})
 }
+
+// FunctionPackageFailed reports a negative package observation for this
+// revision. A failure for a previous spec must not block a new deployment.
+func FunctionPackageFailed(fn *fv1.Function) bool {
+	c := Find(fn.Status.Conditions, fv1.FunctionConditionPackageReady)
+	return c != nil && c.Status == metav1.ConditionFalse && c.ObservedGeneration == fn.Generation
+}

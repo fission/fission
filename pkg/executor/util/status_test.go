@@ -51,3 +51,33 @@ func TestFunctionReadyOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestFunctionReadyPackageFailure(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		generation int64
+		want       metav1.ConditionStatus
+	}{
+		{"same revision", 2, metav1.ConditionFalse},
+		{"prior revision", 1, metav1.ConditionTrue},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			served := &fv1.Function{ObjectMeta: metav1.ObjectMeta{Name: "fn", Namespace: "default", UID: "original", Generation: 2}}
+			live := served.DeepCopy()
+			for _, kind := range []string{fv1.FunctionConditionPackageReady, fv1.FunctionConditionReady} {
+				conditions.Set(&live.Status.Conditions, metav1.Condition{Type: kind, Status: metav1.ConditionFalse,
+					ObservedGeneration: test.generation, Reason: fv1.FunctionReasonPackageFailed})
+			}
+			fc := fissionfake.NewSimpleClientset(live) //nolint:staticcheck
+			SetFunctionReady(t.Context(), logr.Discard(), fc, served, fv1.FunctionReasonReady, "delayed")
+			got, err := fc.CoreV1().Functions(live.Namespace).Get(t.Context(), live.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			c := conditions.Find(got.Status.Conditions, fv1.FunctionConditionReady)
+			require.NotNil(t, c)
+			assert.Equal(t, test.want, c.Status)
+			assert.Equal(t, served.Generation, c.ObservedGeneration)
+		})
+	}
+}

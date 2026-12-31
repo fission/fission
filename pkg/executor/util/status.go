@@ -60,7 +60,9 @@ func SetFunctionReady(ctx context.Context, logger logr.Logger, fissionClient ver
 	if cur.UID != fn.UID || cur.Generation != fn.Generation || cur.DeletionTimestamp != nil {
 		return
 	}
-	if conditions.IsAt(cur.Status.Conditions, want) {
+	// A rebuild can fail without changing the Function generation. A
+	// delayed success from the previous pod cannot clear that failure.
+	if conditions.FunctionPackageFailed(cur) || conditions.IsAt(cur.Status.Conditions, want) {
 		return
 	}
 	if !conditions.Set(&cur.Status.Conditions, want) {
