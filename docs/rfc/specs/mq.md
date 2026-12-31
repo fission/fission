@@ -33,6 +33,22 @@ The [response model](mqreply.tla) uses a two-byte limit and assumes the read and
 It checks complete replies, bounded reads, offset marking and termination.
 The Go tests `TestReadTopicResponse`, `TestResponseTopicIntegrity` and `TestIncompleteKafkaReply` exercise the production limit.
 
+## Kafka first record
+
+A fresh group starts at the end of each partition.
+Until Kafka stores a numeric offset, restarting can skip every record that arrived since the previous session started.
+Sarama reports `OffsetNewest` (−1) on a fresh claim.
+The high-water mark can already include later arrivals.
+The handler reports zero initial lag for this sentinel and measures lag from the first record when it arrives.
+
+Before invoking the function, the handler marks that first record’s own offset as the next one to read.
+A successful session commit then preserves the record if its required output fails.
+Only settlement advances the mark past the record.
+The [first record model](kafkafirst.tla) covers a failed or successful first delivery with concurrent arrivals and a successful commit on release.
+It excludes retention, a crash or failed commit before the first offset is durable, and a rebalance before receiving the first record.
+In those cases Kafka can still start at the new end of the partition.
+`TestKafkaFirstOffset` checks the mark before invocation and the behavior of later offsets.
+
 ## Kafka offset marking
 
 `kafkaack` models two ordered records in one partition.
@@ -66,8 +82,8 @@ It does not bound broker calls or the time to close clients.
 This model covers the initial assignment of one member.
 It excludes delivery failures, rebalances and offset commits.
 
-To test startup, group changes and cancellation, set `FISSION_KAFKA_TEST_BROKER` to a disposable broker that allows topic creation and deletion.
-Run `go test -race -tags=integration -count=1 -run TestKafkaLiveLifecycle ./pkg/mqtrigger/messageQueue/kafka`.
+To test startup, group changes, cancellation, first-record replay and both output topics, set `FISSION_KAFKA_TEST_BROKER` to a disposable broker that allows topic creation and deletion.
+Run `go test -race -tags=integration -count=1 -run 'TestKafkaLive(FirstReply|Lifecycle)$' ./pkg/mqtrigger/messageQueue/kafka`.
 
 ## KEDA recovery
 

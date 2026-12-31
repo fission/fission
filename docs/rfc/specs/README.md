@@ -67,6 +67,7 @@ The text after the colon names the expected violation.
 | [`readyqueue.tla`](readyqueue.tla) · [checks](readyqueue.checks) | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
 | [`mqdirect.tla`](mqdirect.tla) · [checks](mqdirect.checks) | [Direct function responses and retries](mq.md#direct-delivery) | Kafka and statestore |
 | [`mqreply.tla`](mqreply.tla) · [checks](mqreply.checks) | [Response size, completeness and settlement](mq.md#response-topics) | Kafka and statestore |
+| [`kafkafirst.tla`](kafkafirst.tla) · [checks](kafkafirst.checks) | [Replay before the first successful delivery](mq.md#kafka-first-record) | Classic Kafka trigger |
 | [`kafkaack.tla`](kafkaack.tla) · [checks](kafkaack.checks) | Kafka offset marking after output publication | Classic Kafka trigger |
 | [`watchlife.tla`](watchlife.tla) · [checks](watchlife.checks) | Kubernetes watch cancellation and reconnect | KubernetesWatchTrigger |
 | [`cronowner.tla`](cronowner.tla) · [checks](cronowner.checks) | Timer registration and queued delivery | Tenant removal, replacement and shutdown |
@@ -2296,6 +2297,9 @@ are **expected to fail** — each documents why a guard exists:
 - `mqreply-prefix.cfg` and `mqreply-short.cfg` publish incomplete replies and violate `Whole`.
 - `mqreply-unbounded.cfg` reads past the overflow byte and violates `Bounded`.
 - `mqreply-mark.cfg` marks an offset without confirmation and violates `Confirmed`.
+- `kafkafirst-omit.cfg` omits the first offset and violates `Replay`.
+- `kafkafirst-advance.cfg` marks past an unsettled record and violates `NoEarlyAck`.
+- `kafkafirst-tail.cfg` uses the moving high-water mark and violates `Replay`.
 - `kafkaack-ack.cfg` marks a failed output and violates `Prefix`.
 - `kafkaack-skip.cfg` marks past an earlier failed output and violates `Prefix`.
 - `kafkaack-cancel.cfg` ignores observed cancellation and violates `NoLateMark`.

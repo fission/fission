@@ -221,3 +221,51 @@ func TestKafkaDrainsUnusedReply(t *testing.T) {
 	assert.Zero(t, body.Len())
 	assert.Empty(t, producer.sent)
 }
+
+type freshClaim struct{ deliveryClaim }
+
+func (freshClaim) InitialOffset() int64       { return sarama.OffsetNewest }
+func (freshClaim) HighWaterMarkOffset() int64 { return 9 }
+
+type firstSession struct {
+	deliverySession
+	starts []int64
+}
+
+func (s *firstSession) MarkOffset(_ string, _ int32, offset int64, _ string) {
+	s.starts = append(s.starts, offset)
+}
+
+func TestKafkaFirstOffset(t *testing.T) {
+	t.Parallel()
+	for _, fail := range []bool{true, false} {
+		name := "success"
+		if fail {
+			name = "output failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			session := &firstSession{deliverySession: deliverySession{ctx: t.Context()}}
+			claim := freshClaim{deliveryClaim{messages: make(chan *sarama.ConsumerMessage, 2)}}
+			claim.messages <- &sarama.ConsumerMessage{Offset: 7}
+			claim.messages <- &sarama.ConsumerMessage{Offset: 8}
+			close(claim.messages)
+			producer := &deliveryProducer{fail: fail}
+			ch := NewMqtConsumerGroupHandler(sarama.V2_0_0_0, logr.Discard(), nameRefTrigger(), producer, "http://router")
+			ch.httpClient = &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) {
+				assert.Equal(t, []int64{7}, session.starts, "retain the first observed offset before invoking")
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})}
+			err := ch.ConsumeClaim(session, claim)
+			assert.Equal(t, []int64{7}, session.starts)
+			if fail {
+				require.Error(t, err)
+				assert.Empty(t, session.marks)
+				assert.Len(t, producer.sent, 1)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, []int64{7, 8}, session.marks)
+			}
+		})
+	}
+}
