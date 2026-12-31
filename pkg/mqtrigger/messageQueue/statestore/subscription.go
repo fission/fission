@@ -17,6 +17,7 @@ import (
 	"time"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/pkg/mqtrigger/messageQueue"
 	"github.com/fission/fission/pkg/mqtrigger/mqpub"
 	"github.com/fission/fission/pkg/statestore"
 	"github.com/fission/fission/pkg/utils"
@@ -357,11 +358,10 @@ func (sub *subscription) deliver(ctx context.Context, ev statestore.Event) bool 
 		}
 		var body []byte
 		var rerr error
-		reader := io.LimitReader(resp.Body, 1<<20)
 		if sub.trigger.Spec.ResponseTopic != "" && resp.StatusCode/100 == 2 {
-			body, rerr = io.ReadAll(reader)
+			body, rerr = messageQueue.ReadTopicResponse(resp.Body)
 		} else {
-			_, rerr = io.Copy(io.Discard, reader)
+			_, rerr = io.Copy(io.Discard, io.LimitReader(resp.Body, messageQueue.MaxResponseBytes))
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -373,7 +373,10 @@ func (sub *subscription) deliver(ctx context.Context, ev statestore.Event) bool 
 			continue
 		}
 		if rerr != nil {
-			sub.logger.Error(rerr, "reading delivery response; response topic skipped", "seq", ev.Seq)
+			if sub.trigger.Spec.ResponseTopic != "" {
+				recordResponseTopic(ctx, "error")
+			}
+			sub.logger.Error(rerr, "reading function response", "seq", ev.Seq, "responseTopic", sub.trigger.Spec.ResponseTopic)
 			return true // the function succeeded; the response read is best-effort
 		}
 		if sub.trigger.Spec.ResponseTopic != "" {

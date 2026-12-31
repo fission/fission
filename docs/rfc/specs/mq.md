@@ -1,5 +1,22 @@
 # Queue subscription and delivery
 
+## Response topics
+
+Kafka and statestore read at most 1 MiB plus one byte for a configured response topic.
+The extra byte detects overflow even when the function streams a response without a content length.
+Only a complete body of at most 1 MiB qualifies for publication.
+This limit also applies to custom Kafka producers.
+Kafka can reject smaller bodies because record metadata counts toward the producer limit.
+
+Kafka ends the claim if the read or publication fails.
+A restart can invoke the function again.
+A persistent oversized reply can block the partition until the function returns a smaller body.
+Statestore logs and counts the failure and advances the cursor without retrying a successful invocation.
+
+The [response model](mqreply.tla) uses a two-byte limit and assumes the read and publish operations return.
+It checks complete replies, bounded reads, offset marking and termination.
+The Go tests `TestReadTopicResponse`, `TestResponseTopicIntegrity` and `TestIncompleteKafkaReply` exercise the production limit.
+
 ## Kafka offset marking
 
 `kafkaack` models two ordered records in one partition.

@@ -57,7 +57,9 @@ func newTestClient(sink logr.LogSink, url string) *client {
 	return &client{
 		logger:      logr.New(sink),
 		executorURL: url,
-		httpClient:  &http.Client{},
+		// Closing a parallel httptest server closes idle connections on
+		// http.DefaultTransport. Give each test its own connection pool.
+		httpClient: &http.Client{Transport: &http.Transport{}},
 	}
 }
 

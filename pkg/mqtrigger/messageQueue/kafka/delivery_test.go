@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/IBM/sarama"
 	"github.com/go-logr/logr"
@@ -171,4 +172,52 @@ func TestSendMessageCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	require.ErrorIs(t, sendMessage(ctx, stalledProducer{cancel: cancel}, &sarama.ProducerMessage{}), context.Canceled)
+}
+
+func TestIncompleteKafkaReply(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		body func() io.Reader
+	}{
+		{"short read", func() io.Reader {
+			return io.MultiReader(strings.NewReader("prefix"), iotest.ErrReader(io.ErrUnexpectedEOF))
+		}},
+		{"overflow", func() io.Reader { return strings.NewReader(strings.Repeat("r", 1<<20+1)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			session := &deliverySession{ctx: t.Context()}
+			claim := deliveryClaim{messages: make(chan *sarama.ConsumerMessage, 2)}
+			claim.messages <- &sarama.ConsumerMessage{Offset: 0}
+			claim.messages <- &sarama.ConsumerMessage{Offset: 1}
+			close(claim.messages)
+			producer := &deliveryProducer{}
+			ch := NewMqtConsumerGroupHandler(sarama.V2_0_0_0, logr.Discard(), nameRefTrigger(), producer, "http://router")
+			calls := 0
+			ch.httpClient = &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(tc.body())}, nil
+			})}
+			assert.Error(t, ch.ConsumeClaim(session, claim))
+			assert.Equal(t, 1, calls)
+			assert.Empty(t, session.marks)
+			assert.Zero(t, len(producer.sent), "neither a truncated reply nor a function failure should be published")
+		})
+	}
+}
+
+func TestKafkaDrainsUnusedReply(t *testing.T) {
+	t.Parallel()
+	trigger := nameRefTrigger()
+	trigger.Spec.ResponseTopic = ""
+	producer := &deliveryProducer{}
+	ch := NewMqtConsumerGroupHandler(sarama.V2_0_0_0, logr.Discard(), trigger, producer, "http://router")
+	body := strings.NewReader(strings.Repeat("r", (1<<20)+10))
+	ch.httpClient = &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+	})}
+	require.NoError(t, ch.kafkaMsgHandler(t.Context(), &sarama.ConsumerMessage{Value: []byte("hello")}))
+	assert.Zero(t, body.Len())
+	assert.Empty(t, producer.sent)
 }
