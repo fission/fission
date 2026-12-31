@@ -13,7 +13,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
-	"net/http/httputil"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -342,7 +342,7 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 		newReq = newReq.WithContext(context.WithValue(newReq.Context(), dialTimeoutKey{}, executingTimeout))
 
 		if roundTripper.isDebugEnv {
-			debugDumpRequest(logger, newReq)
+			newReq = traceBackendConnection(logger.V(1), newReq, i)
 		}
 
 		// forward the request to the function service
@@ -366,8 +366,8 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 			rt = transport
 		}
 		resp, err := rt.RoundTrip(newReq)
-		if roundTripper.isDebugEnv {
-			debugDumpResponse(logger, resp)
+		if roundTripper.isDebugEnv && resp != nil {
+			logger.V(1).Info("round tripper response", "attempt", i, "status", resp.StatusCode, "content_length", resp.ContentLength)
 		}
 		if err == nil {
 			// return response back to user
@@ -413,7 +413,7 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 				// non-replayable ones surface here. Deliberately NOT
 				// quarantined: the failure indicts the connection, not the
 				// (possibly fine) pod, and the next attempt dials fresh.
-				logger.Info("pooled connection failed mid-request; pod may have been reaped",
+				logger.Info("backend connection failed mid-request",
 					"url", req.URL.Host, "error", err.Error())
 			default:
 				logger.Error(err, "encountered non-network dial error")
@@ -651,32 +651,19 @@ func (roundTripper *RetryingRoundTripper) closeContext() {
 	}
 }
 
-// debugDumpRequest logs a dump of the request (without body) at V(1); used
-// only when the router runs with DEBUG_ENV.
-func debugDumpRequest(logger logr.Logger, request *http.Request) {
-	if request == nil {
-		return
+// traceBackendConnection records each connection selected by net/http, including
+// internal retries. A peer can close a fresh connection too, so EOF alone cannot
+// establish reuse. Keep headers, request targets and bodies out of debug logs.
+func traceBackendConnection(logger logr.Logger, req *http.Request, attempt int) *http.Request {
+	logger = logger.WithValues("attempt", attempt, "method", req.Method)
+	logger.Info("round tripper request", "content_length", req.ContentLength)
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			logger.Info("backend connection", "reused", info.Reused, "was_idle", info.WasIdle,
+				"idle_ms", info.IdleTime.Milliseconds())
+		},
 	}
-	reqMsg, err := httputil.DumpRequest(request, false)
-	if err != nil {
-		logger.Error(err, "failed to dump request")
-	} else {
-		logger.V(1).Info("round tripper request", "request", string(reqMsg))
-	}
-}
-
-// debugDumpResponse logs a dump of the response (without body) at V(1); used
-// only when the router runs with DEBUG_ENV.
-func debugDumpResponse(logger logr.Logger, response *http.Response) {
-	if response == nil {
-		return
-	}
-	respMsg, err := httputil.DumpResponse(response, false)
-	if err != nil {
-		logger.Error(err, "failed to dump response")
-	} else {
-		logger.V(1).Info("round tripper response", "response", string(respMsg))
-	}
+	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 }
 
 // stickyKeyFromRequest extracts the RFC-0023 sticky routing key declared by
