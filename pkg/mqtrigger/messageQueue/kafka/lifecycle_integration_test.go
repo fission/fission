@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,4 +147,95 @@ func (h cancelOnSetupHandler) Setup(session sarama.ConsumerGroupSession) error {
 	err := h.ConsumerGroupHandler.Setup(session)
 	h.cancel()
 	return err
+}
+
+// A new group has no committed offset. A failed first reply must not
+// let the next session start at the new end of the partition.
+func TestKafkaLiveFirstReply(t *testing.T) {
+	broker := os.Getenv("FISSION_KAFKA_TEST_BROKER")
+	if broker == "" {
+		t.Skip("set FISSION_KAFKA_TEST_BROKER to a disposable Kafka broker")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	tr := nameRefTrigger()
+	tr.Spec.Topic = fmt.Sprintf("fission-replay-%d", time.Now().UnixNano())
+	tr.UID = types.UID(tr.Spec.Topic)
+	tr.Spec.ResponseTopic = tr.Spec.Topic + "-reply"
+	tr.Spec.ErrorTopic = tr.Spec.Topic + "-error"
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		if r.URL.Path == "/other" {
+			t.Error("followed redirect")
+			return
+		}
+		if string(body) == "second" {
+			http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+			return
+		}
+		assert.Equal(t, "first", string(body))
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "12")
+			_, _ = io.WriteString(w, "short")
+			return
+		}
+		_, _ = io.WriteString(w, "complete")
+	}))
+	defer server.Close()
+	k := Kafka{brokers: []string{broker}, version: sarama.V3_6_0_0, logger: logr.Discard(), routerUrl: server.URL}
+	cfg, err := k.producerConfig()
+	require.NoError(t, err)
+	admin, err := sarama.NewClusterAdmin(k.brokers, cfg)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, admin.Close()) }()
+	for _, topic := range []string{tr.Spec.Topic, tr.Spec.ResponseTopic, tr.Spec.ErrorTopic} {
+		require.NoError(t, admin.CreateTopic(topic, &sarama.TopicDetail{NumPartitions: 1, ReplicationFactor: 1}, false))
+		defer func() { assert.NoError(t, admin.DeleteTopic(topic)) }()
+	}
+	producer, err := sarama.NewSyncProducer(k.brokers, cfg)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, producer.Close()) }()
+	send := func(value string) {
+		t.Helper()
+		_, _, err := producer.SendMessage(&sarama.ProducerMessage{Topic: tr.Spec.Topic, Value: sarama.StringEncoder(value)})
+		require.NoError(t, err)
+	}
+	send("historical")
+	sub, err := k.Subscribe(ctx, tr)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, sub.Stop()) }()
+	send("first")
+	require.Eventually(t, func() bool { return calls.Load() >= 2 }, 15*time.Second, 50*time.Millisecond, "first message must replay after a short reply")
+	consumer, err := sarama.NewConsumer(k.brokers, cfg)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, consumer.Close()) }()
+	read := func(topic string) string {
+		t.Helper()
+		replies, err := consumer.ConsumePartition(topic, 0, sarama.OffsetOldest)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, replies.Close()) }()
+		select {
+		case reply := <-replies.Messages():
+			require.NotNil(t, reply)
+			return string(reply.Value)
+		case <-ctx.Done():
+			t.Fatalf("no reply on %s", topic)
+			return ""
+		}
+	}
+	assert.Equal(t, "complete", read(tr.Spec.ResponseTopic))
+	send("second")
+	assert.Contains(t, read(tr.Spec.ErrorTopic), "307")
+	// Offset zero predates the subscription. Both subsequent records
+	// must settle through their respective output topics.
+	require.Eventually(t, func() bool {
+		offsets, err := admin.ListConsumerGroupOffsets(string(tr.UID), map[string][]int32{tr.Spec.Topic: {0}})
+		if err != nil {
+			return false
+		}
+		block := offsets.GetBlock(tr.Spec.Topic, 0)
+		return block != nil && block.Err == sarama.ErrNoError && block.Offset == 3
+	}, 10*time.Second, 200*time.Millisecond, "expected committed next offset 3")
 }

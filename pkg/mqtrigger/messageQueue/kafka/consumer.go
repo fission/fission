@@ -141,8 +141,15 @@ func (ch MqtConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSessi
 		ch.signalReady()
 	}
 
-	// initially set message lag count
-	mqtrigger.SetMessageLagCount(trigger, triggerNamespace, topic, partition, claim.HighWaterMarkOffset()-claim.InitialOffset())
+	// A fresh claim reports OffsetNewest (-1), not the resolved start.
+	// Its current high-water mark may already include new messages.
+	start := claim.InitialOffset()
+	fresh := start == sarama.OffsetNewest
+	if fresh {
+		mqtrigger.SetMessageLagCount(trigger, triggerNamespace, topic, partition, 0)
+	} else {
+		mqtrigger.SetMessageLagCount(trigger, triggerNamespace, topic, partition, claim.HighWaterMarkOffset()-start)
+	}
 
 	// Do not move the code below to a goroutine.
 	// The `ConsumeClaim` itself is called within a goroutine
@@ -154,6 +161,14 @@ func (ch MqtConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSessi
 			}
 			if msg == nil {
 				continue
+			}
+			if fresh {
+				// Give session release a concrete next offset even if the
+				// first invocation fails. Marking the record itself keeps it
+				// pending. Only MarkMessage below advances past it.
+				session.MarkOffset(topic, claim.Partition(), msg.Offset, "")
+				mqtrigger.SetMessageLagCount(trigger, triggerNamespace, topic, partition, claim.HighWaterMarkOffset()-msg.Offset)
+				fresh = false
 			}
 			// A later mark would also commit this offset. End the claim on a
 			// failed output so the next session can replay the unmarked record.
