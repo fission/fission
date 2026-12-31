@@ -128,7 +128,7 @@ func (p *statestorePublisher) checkCapacity(ctx context.Context, stream string) 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(wait.Jitter(200*time.Millisecond, 0.25)):
+		case <-time.After(wait.Jitter(100*time.Millisecond, 0.25)):
 		}
 		backlog, err = p.backlog(ctx, stream)
 		if err != nil || backlog < p.maxBacklog {

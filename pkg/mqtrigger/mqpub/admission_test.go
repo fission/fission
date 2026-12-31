@@ -86,8 +86,8 @@ func TestTopicAdmission(t *testing.T) {
 				if tc.cancel {
 					assert.Zero(t, time.Since(start))
 				} else {
-					assert.GreaterOrEqual(t, time.Since(start), 200*time.Millisecond)
-					assert.LessOrEqual(t, time.Since(start), 250*time.Millisecond)
+					assert.GreaterOrEqual(t, time.Since(start), 100*time.Millisecond)
+					assert.LessOrEqual(t, time.Since(start), 125*time.Millisecond)
 				}
 				assert.Empty(t, p.rechecks)
 				assert.Equal(t, tc.heads, log.heads)
