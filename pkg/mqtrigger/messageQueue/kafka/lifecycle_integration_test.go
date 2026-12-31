@@ -177,8 +177,8 @@ func (h cancelOnSetupHandler) Setup(session sarama.ConsumerGroupSession) error {
 	return err
 }
 
-// A new group has no committed offset. A failed first reply must not
-// let the next session start at the new end of the partition.
+// Hold an invocation on partition 1 open while partition 0 receives a
+// short response. Retrying that record must not cancel the other invocation.
 func TestKafkaLiveFirstReply(t *testing.T) {
 	broker := os.Getenv("FISSION_KAFKA_TEST_BROKER")
 	if broker == "" {
@@ -191,12 +191,25 @@ func TestKafkaLiveFirstReply(t *testing.T) {
 	tr.UID = types.UID(tr.Spec.Topic)
 	tr.Spec.ResponseTopic = tr.Spec.Topic + "-reply"
 	tr.Spec.ErrorTopic = tr.Spec.Topic + "-error"
-	var calls atomic.Int32
+	var calls, healthyCalls atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		assert.NoError(t, err)
 		if r.URL.Path == "/other" {
 			t.Error("followed redirect")
+			return
+		}
+		if string(body) == "healthy" {
+			if healthyCalls.Add(1) == 1 {
+				close(entered)
+			}
+			select {
+			case <-release:
+				_, _ = io.WriteString(w, "healthy")
+			case <-r.Context().Done():
+				t.Error("failed reply interrupted the healthy partition")
+			}
 			return
 		}
 		if string(body) == "second" {
@@ -215,26 +228,37 @@ func TestKafkaLiveFirstReply(t *testing.T) {
 	k := Kafka{brokers: []string{broker}, version: sarama.V3_6_0_0, logger: logr.Discard(), routerUrl: server.URL}
 	cfg, err := k.producerConfig()
 	require.NoError(t, err)
+	cfg.Producer.Partitioner = sarama.NewManualPartitioner
 	admin, err := sarama.NewClusterAdmin(k.brokers, cfg)
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, admin.Close()) }()
 	for _, topic := range []string{tr.Spec.Topic, tr.Spec.ResponseTopic, tr.Spec.ErrorTopic} {
-		require.NoError(t, admin.CreateTopic(topic, &sarama.TopicDetail{NumPartitions: 1, ReplicationFactor: 1}, false))
+		partitions := int32(1)
+		if topic == tr.Spec.Topic {
+			partitions = 2
+		}
+		require.NoError(t, admin.CreateTopic(topic, &sarama.TopicDetail{NumPartitions: partitions, ReplicationFactor: 1}, false))
 		defer func() { assert.NoError(t, admin.DeleteTopic(topic)) }()
 	}
 	producer, err := sarama.NewSyncProducer(k.brokers, cfg)
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, producer.Close()) }()
-	send := func(value string) {
+	send := func(partition int32, value string) {
 		t.Helper()
-		_, _, err := producer.SendMessage(&sarama.ProducerMessage{Topic: tr.Spec.Topic, Value: sarama.StringEncoder(value)})
+		_, _, err := producer.SendMessage(&sarama.ProducerMessage{Topic: tr.Spec.Topic, Partition: partition, Value: sarama.StringEncoder(value)})
 		require.NoError(t, err)
 	}
-	send("historical")
+	send(0, "historical")
 	sub, err := k.Subscribe(ctx, tr)
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, sub.Stop()) }()
-	send("first")
+	send(1, "healthy")
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("healthy partition did not start")
+	}
+	send(0, "first")
 	require.Eventually(t, func() bool { return calls.Load() >= 2 }, 15*time.Second, 50*time.Millisecond, "first message must replay after a short reply")
 	consumer, err := sarama.NewConsumer(k.brokers, cfg)
 	require.NoError(t, err)
@@ -254,16 +278,20 @@ func TestKafkaLiveFirstReply(t *testing.T) {
 		}
 	}
 	assert.Equal(t, "complete", read(tr.Spec.ResponseTopic))
-	send("second")
+	close(release)
+	send(0, "second")
 	assert.Contains(t, read(tr.Spec.ErrorTopic), "307")
 	// Offset zero predates the subscription. Both subsequent records
 	// must settle through their respective output topics.
 	require.Eventually(t, func() bool {
-		offsets, err := admin.ListConsumerGroupOffsets(string(tr.UID), map[string][]int32{tr.Spec.Topic: {0}})
+		offsets, err := admin.ListConsumerGroupOffsets(string(tr.UID), map[string][]int32{tr.Spec.Topic: {0, 1}})
 		if err != nil {
 			return false
 		}
 		block := offsets.GetBlock(tr.Spec.Topic, 0)
-		return block != nil && block.Err == sarama.ErrNoError && block.Offset == 3
-	}, 10*time.Second, 200*time.Millisecond, "expected committed next offset 3")
+		other := offsets.GetBlock(tr.Spec.Topic, 1)
+		return block != nil && block.Err == sarama.ErrNoError && block.Offset == 3 &&
+			other != nil && other.Err == sarama.ErrNoError && other.Offset == 1
+	}, 10*time.Second, 200*time.Millisecond, "expected committed next offsets 3 and 1")
+	assert.EqualValues(t, 1, healthyCalls.Load())
 }

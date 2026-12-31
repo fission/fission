@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
+	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/go-logr/logr"
@@ -46,17 +48,18 @@ func (f deliveryTransport) RoundTrip(r *http.Request) (*http.Response, error) { 
 
 type deliveryProducer struct {
 	sarama.SyncProducer
-	sent []*sarama.ProducerMessage
-	fail bool
+	sent      []*sarama.ProducerMessage
+	failFirst bool
 }
 
 func (p *deliveryProducer) SendMessage(m *sarama.ProducerMessage) (int32, int64, error) {
 	p.sent = append(p.sent, m)
-	if p.fail {
+	if p.failFirst && len(p.sent) == 1 {
 		return 0, 0, assert.AnError
 	}
 	return 0, 0, nil
 }
+
 func TestDeliveryPrefix(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -74,20 +77,25 @@ func TestDeliveryPrefix(t *testing.T) {
 			claim.messages <- &sarama.ConsumerMessage{Offset: 0}
 			claim.messages <- &sarama.ConsumerMessage{Offset: 1}
 			close(claim.messages)
-			producer := &deliveryProducer{fail: tc.fail}
+			producer := &deliveryProducer{failFirst: tc.fail}
 			ch := NewMqtConsumerGroupHandler(sarama.V2_0_0_0, logr.Discard(), nameRefTrigger(), producer, "http://router")
+			calls := 0
 			ch.httpClient = &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) {
+				calls++
 				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader("result"))}, nil
 			})}
-			var err error
-			assert.NotPanics(t, func() { err = ch.ConsumeClaim(session, claim) })
+			synctest.Test(t, func(t *testing.T) {
+				session.ctx = t.Context()
+				require.NoError(t, ch.ConsumeClaim(session, claim))
+			})
+			assert.Equal(t, []int64{0, 1}, session.marks)
+			assert.Equal(t, 2, calls, "retrying the output must not repeat the invocation")
 			if tc.fail {
-				assert.ErrorIs(t, err, assert.AnError)
-				assert.Empty(t, session.marks)
-				require.Len(t, producer.sent, 1)
+				require.Len(t, producer.sent, 3)
+				assert.NotSame(t, producer.sent[0], producer.sent[1])
+				assert.Equal(t, producer.sent[0].Value, producer.sent[1].Value)
+				assert.Equal(t, producer.sent[0].Headers, producer.sent[1].Headers)
 			} else {
-				require.NoError(t, err)
-				assert.Equal(t, []int64{0, 1}, session.marks)
 				require.Len(t, producer.sent, 2)
 			}
 			for _, m := range producer.sent {
@@ -199,7 +207,7 @@ func TestIncompleteKafkaReply(t *testing.T) {
 				calls++
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(tc.body())}, nil
 			})}
-			assert.Error(t, ch.ConsumeClaim(session, claim))
+			cancelDuringRetry(t, session, func() error { return ch.ConsumeClaim(session, claim) })
 			assert.Equal(t, 1, calls)
 			assert.Empty(t, session.marks)
 			assert.Zero(t, len(producer.sent), "neither a truncated reply nor a function failure should be published")
@@ -250,22 +258,60 @@ func TestKafkaFirstOffset(t *testing.T) {
 			claim.messages <- &sarama.ConsumerMessage{Offset: 7}
 			claim.messages <- &sarama.ConsumerMessage{Offset: 8}
 			close(claim.messages)
-			producer := &deliveryProducer{fail: fail}
+			producer := &deliveryProducer{failFirst: fail}
 			ch := NewMqtConsumerGroupHandler(sarama.V2_0_0_0, logr.Discard(), nameRefTrigger(), producer, "http://router")
 			ch.httpClient = &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) {
 				assert.Equal(t, []int64{7}, session.starts, "retain the first observed offset before invoking")
 				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 			})}
-			err := ch.ConsumeClaim(session, claim)
-			assert.Equal(t, []int64{7}, session.starts)
 			if fail {
-				require.Error(t, err)
+				cancelDuringRetry(t, &session.deliverySession, func() error { return ch.ConsumeClaim(session, claim) })
 				assert.Empty(t, session.marks)
 				assert.Len(t, producer.sent, 1)
 			} else {
-				require.NoError(t, err)
+				require.NoError(t, ch.ConsumeClaim(session, claim))
 				assert.Equal(t, []int64{7, 8}, session.marks)
 			}
+			assert.Equal(t, []int64{7}, session.starts)
 		})
 	}
+}
+
+func cancelDuringRetry(t *testing.T, session *deliverySession, consume func() error) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		session.ctx = ctx
+		done := make(chan error, 1)
+		go func() { done <- consume() }()
+		synctest.Wait()
+		assert.Empty(t, done, "failure must keep this claim open")
+		cancel()
+		require.NoError(t, <-done)
+	})
+}
+
+func TestKafkaRetryBackoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var delays []time.Duration
+		last := time.Now()
+		err := retryDelivery(t.Context(), logr.Discard(), func() error {
+			delays = append(delays, time.Since(last))
+			last = time.Now()
+			if len(delays) == 9 {
+				return nil
+			}
+			return assert.AnError
+		})
+		require.NoError(t, err)
+		require.Len(t, delays, 9)
+		assert.Zero(t, delays[0])
+		for i, delay := range delays[1:] {
+			base := min((500*time.Millisecond)<<i, 30*time.Second)
+			assert.GreaterOrEqual(t, delay, base)
+			assert.LessOrEqual(t, delay, base+base/5)
+		}
+	})
 }

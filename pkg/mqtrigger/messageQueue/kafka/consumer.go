@@ -13,9 +13,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/mqtrigger"
@@ -141,6 +143,8 @@ func (ch MqtConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSessi
 	triggerNamespace := ch.trigger.Namespace
 	topic := claim.Topic()
 	partition := strconv.FormatInt(int64(claim.Partition()), 10)
+	// The value receiver keeps these log fields local to this claim.
+	ch.logger = ch.logger.WithValues("trigger", trigger, "namespace", triggerNamespace, "topic", topic, "partition", partition)
 	ctx := session.Context()
 	if ch.pendingClaims.Add(-1) == 0 {
 		ch.signalReady()
@@ -175,14 +179,14 @@ func (ch MqtConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSessi
 				mqtrigger.SetMessageLagCount(trigger, triggerNamespace, topic, partition, claim.HighWaterMarkOffset()-msg.Offset)
 				fresh = false
 			}
-			// A later mark would also commit this offset. End the claim on a
-			// failed output so the next session can replay the unmarked record.
-			err := ch.kafkaMsgHandler(ctx, msg)
-			if ctx.Err() != nil {
+			// Returning an error ends the entire Sarama session, including
+			// unrelated partitions. Keep this claim on the same record until
+			// its required output is complete or the session is canceled.
+			err := retryDelivery(ctx, ch.logger, func() error {
+				return ch.kafkaMsgHandler(ctx, msg)
+			})
+			if err != nil || ctx.Err() != nil {
 				return nil
-			}
-			if err != nil {
-				return err
 			}
 			session.MarkMessage(msg, "")
 			mqtrigger.IncreaseMessageCount(trigger, triggerNamespace)
@@ -283,8 +287,7 @@ func (ch *MqtConsumerGroupHandler) kafkaMsgHandler(ctx context.Context, msg *sar
 		_ = resp.Body.Close()
 		if err != nil {
 			// A function succeeded but its required output is incomplete.
-			// End the claim just as for a failed response-topic send. An
-			// error-topic acknowledgment cannot settle this offset.
+			// Only a new invocation can supply the missing body.
 			return fmt.Errorf("response for topic %s: %w", ch.trigger.Spec.ResponseTopic, err)
 		}
 		if ctx.Err() != nil {
@@ -309,30 +312,54 @@ func (ch *MqtConsumerGroupHandler) publishResponse(ctx context.Context, headers 
 			"current_version", ch.version)
 	}
 
-	err := sendMessage(ctx, ch.producer, &sarama.ProducerMessage{
+	return sendOutput(ctx, ch.logger, ch.producer, sarama.ProducerMessage{
 		Topic:   ch.trigger.Spec.ResponseTopic,
 		Value:   sarama.StringEncoder(body),
 		Headers: kafkaRecordHeaders,
 	})
-	if err != nil {
-		return fmt.Errorf("publish response to %s: %w", ch.trigger.Spec.ResponseTopic, err)
-	}
-	return nil
 }
 
 func errorHandler(ctx context.Context, logger logr.Logger, trigger *fv1.MessageQueueTrigger, producer sarama.SyncProducer, funcUrl string, err error, errorTopicHeaders []sarama.RecordHeader) error {
 	if len(trigger.Spec.ErrorTopic) > 0 {
-		e := sendMessage(ctx, producer, &sarama.ProducerMessage{
+		return sendOutput(ctx, logger, producer, sarama.ProducerMessage{
 			Topic:   trigger.Spec.ErrorTopic,
 			Value:   sarama.StringEncoder(err.Error()),
 			Headers: errorTopicHeaders,
 		})
-		if e != nil {
-			return fmt.Errorf("publish error to %s: %w", trigger.Spec.ErrorTopic, e)
-		}
-	} else {
-		// Preserve the terminal drop policy when no error topic is configured.
-		logger.Error(err, "function failed and no error topic is configured", "trigger", trigger.Name, "function_url", funcUrl)
 	}
+	// Preserve the terminal drop policy when no error topic is configured.
+	logger.Error(err, "function failed and no error topic is configured", "trigger", trigger.Name, "function_url", funcUrl)
 	return nil
+}
+
+// sendOutput retains a complete result across send failures. Each attempt
+// needs a fresh message because Sarama sets producer state on the message.
+func sendOutput(ctx context.Context, logger logr.Logger, producer sarama.SyncProducer, output sarama.ProducerMessage) error {
+	return retryDelivery(ctx, logger, func() error {
+		msg := output
+		if err := sendMessage(ctx, producer, &msg); err != nil {
+			return fmt.Errorf("publish to %s: %w", output.Topic, err)
+		}
+		return nil
+	})
+}
+
+// retryDelivery applies only to unsettled outputs. MaxRetries still
+// controls ordinary function failures before the error topic is used.
+func retryDelivery(ctx context.Context, logger logr.Logger, attempt func() error) error {
+	backoff := wait.Backoff{Duration: 500 * time.Millisecond, Factor: 2, Steps: 6, Cap: 30 * time.Second, Jitter: 0.2}
+	for ctx.Err() == nil {
+		err := attempt()
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		delay := backoff.Step()
+		logger.Error(err, "Kafka output incomplete, retrying this partition", "delay", delay)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return ctx.Err()
 }

@@ -69,6 +69,7 @@ The text after the colon names the expected violation.
 | [`mqdirect.tla`](mqdirect.tla) · [checks](mqdirect.checks) | [Direct function responses and retries](mq.md#direct-delivery) | Kafka and statestore |
 | [`mqreply.tla`](mqreply.tla) · [checks](mqreply.checks) | [Response size, completeness and settlement](mq.md#response-topics) | Kafka and statestore |
 | [`kafkafirst.tla`](kafkafirst.tla) · [checks](kafkafirst.checks) | [Replay before the first successful delivery](mq.md#kafka-first-record) | Classic Kafka trigger |
+| [`kafkaretry.tla`](kafkaretry.tla) · [checks](kafkaretry.checks) | [Partition progress and output reuse](mq.md#kafka-partition-retries) | Classic Kafka trigger |
 | [`kafkaack.tla`](kafkaack.tla) · [checks](kafkaack.checks) | Kafka offset marking after output publication | Classic Kafka trigger |
 | [`watchlife.tla`](watchlife.tla) · [checks](watchlife.checks) | Kubernetes watch cancellation and reconnect | KubernetesWatchTrigger |
 | [`cronowner.tla`](cronowner.tla) · [checks](cronowner.checks) | Timer registration and queued delivery | Tenant removal, replacement and shutdown |
@@ -398,7 +399,7 @@ It excludes missed events during a restart, cross-executor writes and pod draina
 `kafkaack` models two ordered records in one partition.
 A successful invocation settles a record once its configured response topic acknowledges the output.
 An exhausted invocation settles after publishing to the error topic, or after the existing terminal drop when no error topic is configured.
-A failed publication ends the claim because a later mark would also cover the failed record.
+A failed publication [holds the record for retry](mq.md#kafka-partition-retries) because a later mark would also cover it.
 `TestDeliveryPrefix` exercises both output topics.
 
 `Prefix` checks that every marked offset covers only settled records.
@@ -2288,6 +2289,9 @@ are **expected to fail** — each documents why a guard exists:
 - `kafkafirst-omit.cfg` omits the first offset and violates `Replay`.
 - `kafkafirst-advance.cfg` marks past an unsettled record and violates `NoEarlyAck`.
 - `kafkafirst-tail.cfg` uses the moving high-water mark and violates `Replay`.
+- `kafkaretry-restart.cfg` cancels the healthy partition and violates `Independent`.
+- `kafkaretry-reinvoke.cfg` repeats a completed invocation and violates `Reuse`.
+- `kafkaretry-skip.cfg` advances without acknowledgment and violates `Ordered`.
 - `kafkaack-ack.cfg` marks a failed output and violates `Prefix`.
 - `kafkaack-skip.cfg` marks past an earlier failed output and violates `Prefix`.
 - `kafkaack-cancel.cfg` ignores observed cancellation and violates `NoLateMark`.
