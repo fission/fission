@@ -144,9 +144,25 @@ This is a second consumer of the exact lease/settle/retry/backoff/DLQ machinery 
 
 ### Retention
 
-A reaper in the statestore mqt head trims each `topic/*` stream to `min(cursor)` over the topic's **registered subscribers** (the `MessageQueueTrigger` CRs of type statestore on that topic), so no live subscriber ever loses an unconsumed event (E3).
-Streams with no registered subscriber fall back to an age-based trim (default 24h, Helm-tunable) using the store-stamped `Event.At` — the documented, bounded loss for fire-and-forget topics, matching broker retention semantics.
-E3 needs a backstop: a registered subscriber whose consumer is down indefinitely would pin `min(cursor)` and grow the stream without bound (the EventLog sits outside the KV quota machinery), so a hard ceiling — max age (default 7d) and max events per stream, both Helm-tunable — trims even subscribed streams, counted by a dedicated metric and documented as the operational hazard it is (identical in kind to broker retention evicting a lagging consumer group).
+The elected statestore trigger manager checks for committed cursor changes every five seconds.
+For each changed topic it trims through the lowest committed cursor of **all** live subscriptions, including idle ones.
+The publisher counts retained events against the 10,000-event soft limit until this trim succeeds.
+Concurrent publishers can briefly exceed the limit.
+
+Each sweep checks the controller cache for registered triggers on the topic.
+A missing subscription, an unknown cursor, or a pending replacement with a different UID blocks cursor-based trimming for that topic.
+If the cache list fails, the sweep skips all trimming.
+The cache and the event store do not share a transaction.
+A trigger that has not reached the cache is outside this check.
+
+A full sweep every minute retries missed progress and checks age and size limits.
+The seven-day and 100,000-event backstops can discard unread events on subscribed streams.
+Streams with no live subscriptions receive no sweep and remain subject to the publisher cap.
+
+[The retention model](specs/topicretention.tla) checks two registered subscribers on a full topic.
+With a stable registry, eventual successful delivery, and fair scheduling, space becomes available again.
+The model excludes intentional backstop eviction.
+Five negative controls cover missing, replaced, and initializing subscribers, a sweep that ignores idle subscribers, and uncommitted delivery.
 
 ### Configuration and defaulting
 
@@ -172,7 +188,8 @@ Every drop path (publish failure, MaxRetries → ErrorTopic, backstop trim, egre
 
 - **E1 (durable publish)**: `Publish` returns success only after the event is durably appended (statestore) or broker-acked / durably enqueued for egress; never a fake accept.
 - **E2 (at-least-once per subscriber)**: every event at or above a trigger's starting cursor is delivered to its function at least once; the cursor advances only after terminal handling (success or MaxRetries→ErrorTopic).
-- **E3 (no premature trim)**: retention never trims above any registered subscriber's cursor; age-based trim applies only to subscriber-less streams and is documented loss.
+- **E3 (no premature trim)**: cursor-based retention never trims above any registered subscriber's committed cursor.
+  The age and size limits permit documented loss.
 - **E4 (egress honesty)**: a broker-destined publish retries per the queue budget and dead-letters visibly; the egress queue inherits the RFC-0021 conservation invariant (T1) unchanged.
 - **E5 (poison isolation)**: a message that exhausts `MaxRetries` moves to `ErrorTopic` and the cursor advances — one event cannot stall a topic.
 
@@ -186,7 +203,7 @@ Each invariant's verification vehicle, per the house convention:
 |---|---|---|
 | E1 durable publish | — (single store op) | driver conformance for `AppendAny` durability + concurrent publishers; crash-point tests |
 | E2 at-least-once per subscriber | `NoLostHandling` | rapid property test over publish/consume/crash/redeliver interleavings; kind e2e pipeline |
-| E3 no premature trim | `NoTrimBeyondHandled` | reaper unit tests (min-cursor, subscriber-less age trim, backstop metric) |
+| E3 no premature trim | `NoTrimBeyondHandled` | retention model and reaper tests for cursor, age and size limits |
 | E4 egress honesty | `queue.tla` I1/I2/I3 (existing) | egress-loop unit tests against the memory queue; T1 conservation (existing) |
 | E5 poison isolation | `PoisonToErrorTopic` | subscriber-loop unit test: MaxRetries → ErrorTopic before advance, `synctest` for backoff timing |
 | cursor safety | `CursorMonotonic` (+ blind-write negative) | KV conformance already covers `IfVersion` CAS |

@@ -97,7 +97,6 @@ func newTestProvider(t *testing.T, routerURL string) *Statestore {
 		pub:             mqpub.NewStatestorePublisher(el),
 		client:          http.DefaultClient,
 		subs:            newSubscriptionSet(),
-		reaperStop:      make(chan struct{}),
 		reaperMaxAge:    maxStreamAge,
 		reaperMaxEvents: maxStreamEvents,
 		pollOverride:    10 * time.Millisecond,
@@ -319,7 +318,7 @@ func TestByStreamBlocksUnstartedSubscriptions(t *testing.T) {
 	ss.add(unstarted("topic/ns/a"))
 	ss.add(started("topic/ns/b", 7))
 
-	got := ss.byStream()
+	got := ss.byStream(nil, nil)
 	assert.EqualValues(t, noMinCursor, got["topic/ns/a"],
 		"an unstarted subscription must block min-cursor trimming for its stream")
 	assert.EqualValues(t, 7, got["topic/ns/b"], "unrelated streams keep their floor")

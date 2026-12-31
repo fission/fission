@@ -20,7 +20,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -84,10 +83,6 @@ type Statestore struct {
 
 	subs *subscriptionSet
 
-	reaperStart sync.Once
-	// reaperStop ends the retention loop (tests; the head otherwise runs it for
-	// the process lifetime).
-	reaperStop chan struct{}
 	// reaperMaxAge/reaperMaxEvents default from the retention consts; fields so
 	// tests can exercise the backstops.
 	reaperMaxAge    time.Duration
@@ -131,15 +126,14 @@ func New(logger logr.Logger, _ messageQueue.Config, routerURL string) (messageQu
 		return nil, fmt.Errorf("statestore mq provider: kv capability: %w", err)
 	}
 	s := &Statestore{
-		logger:     logger.WithName("statestore_mq"),
-		routerURL:  routerURL,
-		caps:       caps,
-		el:         el,
-		kv:         kv,
-		pub:        mqpub.NewStatestorePublisher(el),
-		client:     newSignedHTTPClient(),
-		subs:       newSubscriptionSet(),
-		reaperStop: make(chan struct{}),
+		logger:    logger.WithName("statestore_mq"),
+		routerURL: routerURL,
+		caps:      caps,
+		el:        el,
+		kv:        kv,
+		pub:       mqpub.NewStatestorePublisher(el),
+		client:    newSignedHTTPClient(),
+		subs:      newSubscriptionSet(),
 
 		reaperMaxAge:    maxStreamAge,
 		reaperMaxEvents: maxStreamEvents,
@@ -199,7 +193,6 @@ func (s *Statestore) Subscribe(ctx context.Context, trigger *fv1.MessageQueueTri
 		defer recordLag(context.WithoutCancel(subCtx), trigger.Namespace, trigger.Name, 0)
 		sub.run(subCtx)
 	}()
-	s.reaperOnce(ctx)
 	return sub, nil
 }
 

@@ -22,7 +22,7 @@ import (
 	"github.com/fission/fission/pkg/mqtrigger/factory"
 	"github.com/fission/fission/pkg/mqtrigger/messageQueue"
 	_ "github.com/fission/fission/pkg/mqtrigger/messageQueue/kafka"
-	_ "github.com/fission/fission/pkg/mqtrigger/messageQueue/statestore"
+	statestoremq "github.com/fission/fission/pkg/mqtrigger/messageQueue/statestore"
 	"github.com/fission/fission/pkg/statestore"
 
 	// Statestore drivers the statestore MQ provider opens via STATESTORE_DRIVER:
@@ -143,6 +143,27 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	mqtMgr := mqtrigger.MakeMessageQueueTriggerManager(logger, fissionClient, mqType, mq)
 	if err := crMgr.Add(crmanager.LeaderRunnable(mqtMgr.Start)); err != nil {
 		return err
+	}
+
+	if provider, ok := mq.(*statestoremq.Statestore); ok {
+		registered := func(ctx context.Context) ([]fv1.MessageQueueTrigger, error) {
+			var triggers fv1.MessageQueueTriggerList
+			if err := crMgr.GetCache().List(ctx, &triggers); err != nil {
+				return nil, err
+			}
+			owned := triggers.Items[:0]
+			for i := range triggers.Items {
+				if mqtMgr.Owns(&triggers.Items[i]) {
+					owned = append(owned, triggers.Items[i])
+				}
+			}
+			return owned, nil
+		}
+		if err := crMgr.Add(crmanager.LeaderRunnable(func(ctx context.Context) error {
+			return provider.RunRetention(ctx, registered)
+		})); err != nil {
+			return err
+		}
 	}
 
 	r := mqtrigger.NewMessageQueueTriggerReconciler(logger, crMgr.GetClient(), mqtMgr)

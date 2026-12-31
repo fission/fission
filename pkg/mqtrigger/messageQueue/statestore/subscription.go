@@ -103,8 +103,10 @@ type subscription struct {
 	// committed is the last CAS-persisted cursor, read by the retention reaper
 	// (trim never passes it — invariant E3).
 	committed atomic.Int64
-	// started flips once the first cursor load/init succeeded; the reaper skips
-	// subscriptions that have not established their floor yet.
+	// A dirty cursor requests a progress sweep. Only the durable cursor
+	// determines what that sweep can release.
+	dirty atomic.Bool
+	// An unstarted subscription blocks cursor-based retention.
 	started atomic.Bool
 
 	// poll paces idle reads and error retries; from the trigger's
@@ -249,6 +251,7 @@ func (sub *subscription) commit(ctx context.Context, cursor, version int64) (int
 		[]byte(strconv.FormatInt(cursor, 10)), statestore.SetOptions{IfVersion: new(version)})
 	if err == nil {
 		sub.committed.Store(cursor)
+		sub.dirty.Store(true)
 		return cursor, version + 1
 	}
 	if errors.Is(err, statestore.ErrVersionConflict) {
@@ -256,6 +259,7 @@ func (sub *subscription) commit(ctx context.Context, cursor, version int64) (int
 			sub.logger.V(1).Info("cursor commit raced a newer instance; resuming from the persisted cursor",
 				"local", cursor, "persisted", c)
 			sub.committed.Store(c)
+			sub.dirty.Store(true)
 			return c, v
 		}
 	}
