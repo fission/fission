@@ -37,7 +37,8 @@ The Go tests `TestReadTopicResponse`, `TestResponseTopicIntegrity` and `TestInco
 
 A fresh group starts at the end of each partition.
 Until Kafka stores a numeric offset, restarting can skip every record that arrived since the previous session started.
-Sarama reports `OffsetNewest` (−1) on a fresh claim.
+[Subscription setup](#kafka-startup) now persists the starting position before opening claims.
+The following fallback covers a claim that still reports `OffsetNewest` (−1), for example after Sarama resets an out-of-range offset.
 The high-water mark can already include later arrivals.
 The handler reports zero initial lag for this sentinel and measures lag from the first record when it arrives.
 
@@ -65,8 +66,25 @@ The model permits replay after a lost commit and does not guarantee exactly-once
 
 ## Kafka startup
 
+A new subscription skips historical records.
+During `Setup`, the handler fetches committed offsets for the assigned partitions in one request.
+It preserves existing positions, including offset zero.
+For each missing position, it queries the partition end and marks that numeric offset.
+Sarama's `Commit` returns no error, so the handler reads the offsets back from Kafka.
+A missing, different or unreadable starting offset fails setup before any claim starts.
+A later setup can resume a partially committed assignment.
+The extra requests occur at assignment time only.
+
+The [startup model](kafkastart.tla) explores two partitions, partial commits and a crash immediately after readiness.
+A record arrives on each partition while the consumer is offline.
+`NoSkip` checks that the next session starts at the original position, including any existing backlog.
+The model assumes one owner per partition, accurate broker reads and retained data and offsets.
+It excludes outside offset changes, log truncation and records published before the partition end was sampled.
+`TestKafkaLiveLifecycle` checks the committed positions at readiness and delivers offline records after a restart.
+`TestKafkaPinStartingOffsets` checks partial and failed commits.
+
 `kafkaready` models a new consumer group with two assigned partitions and no committed offsets.
-With `OffsetNewest`, each partition skips records that arrive before Sarama selects its starting offset.
+It models the readiness barrier independently of the commit protocol, with each partition selecting its starting offset when it opens.
 The publisher sends one record per partition after `Subscribe` returns.
 `NoSkip` checks that neither record falls before its starting offset.
 `AllReady` checks that readiness coincides with the last partition opening.

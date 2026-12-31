@@ -28,6 +28,7 @@ The text after the colon names the expected violation.
 | [`workflowlate.tla`](workflowlate.tla) · [checks](workflowlate.checks) | Concurrent output and checkpoint writes during cleanup | RFC-0022 workflow engine |
 | [`workflowretention.tla`](workflowretention.tla) · [checks](workflowretention.checks) | Retention ties, stale listings and late finalizer cleanup | RFC-0022 workflow engine |
 | [`workflowregion.tla`](workflowregion.tla) · [checks](workflowregion.checks) | Failure selection on replay and timer ownership across regions | RFC-0022 workflow engine |
+| [`kafkastart.tla`](kafkastart.tla) · [checks](kafkastart.checks) | [Durable starting offsets before readiness](mq.md#kafka-startup) | Kafka trigger |
 | [`kafkaready.tla`](kafkaready.tla) · [checks](kafkaready.checks) | Kafka partition offsets at startup | MQ trigger |
 | [`mqshutdown.tla`](mqshutdown.tla) · [checks](mqshutdown.checks) | MQ consumer startup and shutdown during leadership loss | MQ trigger |
 | [`kedarepair.tla`](kedarepair.tla) · [checks](kedarepair.checks) | Missing KEDA resources and tenant removal | MQ trigger |
@@ -681,25 +682,9 @@ The queue model below checks the atomicity assumption separately.
 
 ## Kafka startup
 
-`kafkaready` models a new consumer group with two assigned partitions and no committed offsets.
-With `OffsetNewest`, each partition skips records that arrive before Sarama selects its starting offset.
-The publisher sends one record per partition after `Subscribe` returns.
-`NoSkip` checks that neither record falls before its starting offset.
-`AllReady` checks that readiness coincides with the last partition opening.
-The `setup` and `first` cases show how signaling in `Setup` or on the first claim can lose a record.
-
-The handler counts assigned partitions in `Setup` and signals when all have entered `ConsumeClaim`.
-An idle member is ready immediately.
-If a partition stays unreadable, the caller can cancel startup after one group rebalance timeout.
-`CanAbort` checks that cancellation is available after expiry even if no further claim opens.
-The `unbounded` case omits that option.
-The model assumes that cancellation and client cleanup finish.
-It does not bound broker calls or the time to close clients.
-This model covers the initial assignment of one member.
-It excludes delivery failures, rebalances and offset commits.
-
-To test startup, group changes and cancellation, set `FISSION_KAFKA_TEST_BROKER` to a disposable broker that allows topic creation and deletion.
-Run `go test -race -tags=integration -count=1 -run TestKafkaLiveLifecycle ./pkg/mqtrigger/messageQueue/kafka`.
+[Kafka startup and live broker tests](mq.md#kafka-startup) describe the offset commit and claim readiness models.
+`kafkastart` checks that a restart preserves the assigned positions after readiness.
+`kafkaready` checks the wait for all assigned partitions and startup cancellation.
 
 ## KEDA recovery
 
@@ -2297,6 +2282,9 @@ are **expected to fail** — each documents why a guard exists:
 - `mqreply-prefix.cfg` and `mqreply-short.cfg` publish incomplete replies and violate `Whole`.
 - `mqreply-unbounded.cfg` reads past the overflow byte and violates `Bounded`.
 - `mqreply-mark.cfg` marks an offset without confirmation and violates `Confirmed`.
+- `kafkastart-blind.cfg` trusts an unconfirmed commit and violates `NoSkip`.
+- `kafkastart-one.cfg` verifies only one partition and violates `Ready`.
+- `kafkastart-overwrite.cfg` replaces an existing position and violates `Preserve`.
 - `kafkafirst-omit.cfg` omits the first offset and violates `Replay`.
 - `kafkafirst-advance.cfg` marks past an unsettled record and violates `NoEarlyAck`.
 - `kafkafirst-tail.cfg` uses the moving high-water mark and violates `Replay`.

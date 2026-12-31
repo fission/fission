@@ -244,7 +244,7 @@ func TestKafkaSubscription(t *testing.T) {
 				return ctx.Err()
 			}
 			k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
-			sub, err := k.startSubscription(ctx, nameRefTrigger(), group, producer, time.Minute)
+			sub, err := k.startSubscription(ctx, nameRefTrigger(), subscriptionGroup{ConsumerGroup: group}, producer, time.Minute)
 			switch scenario {
 			case "startup cancellation":
 				require.ErrorIs(t, err, context.Canceled)
@@ -336,7 +336,7 @@ func TestKafkaSubscriptionUnreadablePartition(t *testing.T) {
 		}
 		k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
 		start := time.Now()
-		sub, err := k.startSubscription(ctx, nameRefTrigger(), group, producer, time.Minute)
+		sub, err := k.startSubscription(ctx, nameRefTrigger(), subscriptionGroup{ConsumerGroup: group}, producer, time.Minute)
 		assert.Equal(t, time.Minute, time.Since(start))
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Nil(t, sub)
@@ -359,7 +359,7 @@ func TestKafkaSubscriptionOutlivesStartupTimeout(t *testing.T) {
 			return handler.Cleanup(session)
 		}
 		k := Kafka{logger: logr.Discard(), routerUrl: "http://router"}
-		sub, err := k.startSubscription(t.Context(), nameRefTrigger(), group, &lifecycleProducer{}, time.Minute)
+		sub, err := k.startSubscription(t.Context(), nameRefTrigger(), subscriptionGroup{ConsumerGroup: group}, &lifecycleProducer{}, time.Minute)
 		require.NoError(t, err)
 		<-time.After(2 * time.Minute)
 		synctest.Wait()

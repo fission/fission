@@ -94,6 +94,27 @@ func TestKafkaLiveLifecycle(t *testing.T) {
 	first, err := k.Subscribe(ctx, tr)
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, first.Stop()) }()
+	// No post-subscription record has arrived. A process failure here
+	// must leave a durable position on every partition.
+	offsets, err := admin.ListConsumerGroupOffsets(string(tr.UID), map[string][]int32{tr.Spec.Topic: {0, 1, 2, 3}})
+	require.NoError(t, err)
+	for i := range partitions {
+		block := offsets.GetBlock(tr.Spec.Topic, int32(i))
+		require.NotNil(t, block)
+		require.Equal(t, sarama.ErrNoError, block.Err)
+		assert.EqualValues(t, 1, block.Offset, "partition %d at readiness", i)
+	}
+	require.NoError(t, first.Stop())
+	send("offline")
+	restarted, err := k.Subscribe(ctx, tr)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, restarted.Stop()) }()
+	check("offline")
+	mu.Lock()
+	for i := range partitions {
+		assert.False(t, received[fmt.Sprintf("before-%d", i)], "historical event on partition %d", i)
+	}
+	mu.Unlock()
 	send("startup")
 	check("startup")
 	second, err := k.Subscribe(ctx, tr)
@@ -106,25 +127,32 @@ func TestKafkaLiveLifecycle(t *testing.T) {
 	check("left")
 	cancel()
 	select {
-	case <-first.Done():
+	case <-restarted.Done():
 	case <-time.After(10 * time.Second):
 		t.Fatal("subscription did not stop on leadership loss")
 	}
-	require.NoError(t, first.Stop())
+	require.NoError(t, restarted.Stop())
 
 	// Cancel after assignment but before Sarama starts any claims.
 	startup, stop := context.WithTimeout(t.Context(), 20*time.Second)
 	defer stop()
 	consumerCfg, err := k.consumerConfig()
 	require.NoError(t, err)
-	group, err := sarama.NewConsumerGroup(k.brokers, string(tr.UID)+"-startup", consumerCfg)
+	client, err := sarama.NewClient(k.brokers, consumerCfg)
 	require.NoError(t, err)
+	tr.UID += "-startup"
+	raw, err := sarama.NewConsumerGroupFromClient(string(tr.UID), client)
+	if err != nil {
+		assert.NoError(t, client.Close())
+		t.Fatal(err)
+	}
+	group := subscriptionGroup{ConsumerGroup: cancelOnSetupGroup{raw, stop}, client: client}
 	startupProducer, err := sarama.NewSyncProducer(k.brokers, cfg)
 	if err != nil {
 		assert.NoError(t, group.Close())
 		t.Fatal(err)
 	}
-	sub, err := k.startSubscription(startup, tr, cancelOnSetupGroup{group, stop}, startupProducer, consumerCfg.Consumer.Group.Rebalance.Timeout)
+	sub, err := k.startSubscription(startup, tr, group, startupProducer, consumerCfg.Consumer.Group.Rebalance.Timeout)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, sub)
 }

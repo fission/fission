@@ -51,6 +51,7 @@ type MqtConsumerGroupHandler struct {
 	ready          chan struct{}
 	signalReady    func()
 	pendingClaims  *atomic.Int64
+	offsets        offsetSource
 	// httpClient invokes the function via the router. It signs each
 	// request when FISSION_INTERNAL_AUTH_SECRET is set, so the
 	// router's internal-listener HMAC verifier accepts it.
@@ -100,8 +101,8 @@ func (ch MqtConsumerGroupHandler) Setup(session sarama.ConsumerGroupSession) err
 		"generationID", session.GenerationID(),
 		"claims", fmt.Sprintf("%v", session.Claims()),
 	).Info("consumer group session setup")
-	// Sarama resolves OffsetNewest after Setup. Reporting readiness here
-	// could skip records published before each partition opens. Sarama
+	// Pin missing offsets before Sarama starts reading. Continue to
+	// wait for every assigned partition to open before readiness. Sarama
 	// starts one ConsumeClaim per assignment and joins them before the
 	// next session. An idle group member has no claims to wait for.
 	var pending int64
@@ -111,6 +112,10 @@ func (ch MqtConsumerGroupHandler) Setup(session sarama.ConsumerGroupSession) err
 	ch.pendingClaims.Store(pending)
 	if pending == 0 {
 		ch.signalReady()
+		return nil
+	}
+	if ch.offsets != nil {
+		return pinStartingOffsets(session, ch.offsets)
 	}
 	return nil
 }
