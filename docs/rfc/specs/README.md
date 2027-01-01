@@ -149,6 +149,7 @@ The text after the colon names the expected violation.
 | [`aliasowner.tla`](aliasowner.tla) · [checks](aliasowner.checks) | Alias resolution across Function replacement | RFC-0025 |
 | [`toolqueue.tla`](toolqueue.tla) · [checks](toolqueue.checks) | MCP Function and alias event ordering | RFC-0025 |
 | [`toolalias.tla`](toolalias.tla) · [checks](toolalias.checks) | MCP tool withdrawal and alias fallback | RFC-0025 |
+| [`externalroute.tla`](externalroute.tla) · [checks](externalroute.checks) | External route cleanup across tenants and delayed watch events | [RFC-0007](../0007-gateway-api-route-provider.md#route-ownership-and-cleanup) |
 | [`routeowner.tla`](routeowner.tla) · [checks](routeowner.checks) | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
 | [`claimcleanup.tla`](claimcleanup.tla) · [checks](claimcleanup.checks) | Failed specialization and Istio target cleanup | Pool manager |
 | [`podaddress.tla`](podaddress.tla) · [checks](podaddress.checks) | Pod ownership at adoption and address validation on a cache hit | Pool manager |
@@ -2567,6 +2568,9 @@ are **expected to fail** — each documents why a guard exists:
 - `toolalias-uid.cfg` reuses a deleted Function's entry and violates `SameFunction`.
 - `toolalias-alias.cfg` reuses another alias's entry and violates `SameAlias`.
 - `toolalias-withdraw.cfg` leaves an incompatible tool visible and violates `HideInvalid`.
+- `externalroute-miss.cfg` drops the delayed add and violates `Clean`.
+- `externalroute-name.cfg` deletes by name alone and violates `Preserved`.
+- `externalroute-unguarded.cfg` removes a replacement and violates `Preserved`.
 - `routeowner-public.cfg` keeps the old trigger handler and violates `PublicCurrent`.
 - `routeowner-internal.cfg` keeps the old internal handler and violates `InternalCurrent`.
 - `routeowner-pin.cfg` projects an old snapshot onto the replacement and violates `DropPin`.

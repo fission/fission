@@ -57,21 +57,43 @@ type RouteProvider interface {
     // and deletes any object this provider owns for the trigger otherwise — so every
     // registered provider sees every trigger and self-cleans on provider switch / toggle-off.
     Reconcile(ctx context.Context, trigger *fv1.HTTPTrigger) error
-    // DeleteByName removes any object this provider owns for a deleted trigger (idempotent).
-    DeleteByName(ctx context.Context, name string) error
+    // DeleteForTrigger removes any object this provider owns for a deleted trigger (idempotent).
+    DeleteForTrigger(ctx context.Context, key types.NamespacedName) error
 }
 ```
 
 - `httpTriggerReconciler` holds `providers []RouteProvider`. Its `Reconcile` loops the providers
-  (replacing the single `reconcileIngress` call); the delete path loops `DeleteByName`.
+  (replacing the single `reconcileIngress` call); the delete path loops `DeleteForTrigger`.
 - Desired-provider resolution: `RouteConfig.Provider` if set; else legacy `CreateIngress` ⇒
   `"ingress"`; else none. Each provider checks "am I the desired provider & is exposure
   requested?" → reconcile, else → delete-own. This reuses the toggle-off / provider-switch
   semantics the current `reconcileIngress` already has.
-- The `ingress` provider is the current `reconcileIngress`/`deleteIngressByName`/`GetIngressSpec`
-  moved behind the interface — no behavior change; it also serves legacy `CreateIngress`.
+- The `ingress` provider also serves legacy `CreateIngress`.
 - The `gateway` provider is registered only when `GATEWAY_API_ENABLED` is set, so an absent
   provider (no RBAC) surfaces as a clear HTTPTrigger status condition rather than RBAC errors.
+
+### Route ownership and cleanup
+
+Ingress and HTTPRoute objects share the router namespace.
+The router checks the existing `triggerName` and `triggerNamespace` labels against the namespaced trigger key.
+It also requires the `functionName` label and refuses objects that have a controller owner reference.
+The function name can change when a trigger changes targets.
+A same-name conflict prevents external route updates.
+Cleanup leaves the conflicting object in place.
+Operators must resolve conflicts or restore missing ownership labels on older routes.
+These labels identify the logical trigger by name and namespace across recreation.
+They assume trusted writers in the router namespace.
+
+Deletes include the observed UID and resource version.
+The API server can therefore reject a stale delete after a replacement or relabel.
+The router watches Ingress objects with all three labels in the router namespace.
+The chart already grants list and watch there.
+An absent cache entry needs no API call.
+A delayed add queues the owner again, including when the trigger has since disappeared.
+Gateway API remains optional and checks ownership with a direct read.
+
+The [cleanup model](specs/externalroute.tla) covers delayed observation and a replacement before deletion.
+It assumes eventual watch delivery and a stable trigger decision during cleanup.
 
 ### Gateway provider
 

@@ -46,13 +46,13 @@ func (r *httpTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	trigger := &fv1.HTTPTrigger{}
 	if err := r.client.Get(ctx, req.NamespacedName, trigger); err != nil {
 		if apierrors.IsNotFound(err) {
-			// Deleted: drop any route object it owned (idempotent by name) and
+			// Deleted: drop any route object it owned (idempotent by trigger key) and
 			// remove its route. Aggregate provider errors and return
 			// them so a transient API failure on delete is retried rather than
 			// leaking an orphaned route object.
 			var errs error
 			for _, p := range r.providers {
-				if err := p.DeleteByName(ctx, req.Name); err != nil {
+				if err := p.DeleteForTrigger(ctx, req.NamespacedName); err != nil {
 					r.logger.Error(err, "failed to delete route on trigger deletion", "provider", p.Name(), "trigger", req.Name)
 					errs = errors.Join(errs, fmt.Errorf("%s: %w", p.Name(), err))
 				}
