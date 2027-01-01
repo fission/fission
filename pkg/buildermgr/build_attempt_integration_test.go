@@ -150,6 +150,11 @@ func TestFunctionPublicationAPI(t *testing.T) {
 	require.NoError(t, err)
 	r := newTestPackageReconciler(t, fc)
 	functions := fc.CoreV1().Functions(pkg.Namespace)
+	for _, winner := range []string{"status", "edit", "both"} {
+		t.Run("baseline-"+winner, func(t *testing.T) {
+			testInitialBaseline(t, fc, winner)
+		})
+	}
 	t.Run("readiness recovery", func(t *testing.T) {
 		testReadinessRecovery(t, fc)
 	})
@@ -281,4 +286,55 @@ func testReadinessRecovery(t *testing.T, fc versioned.Interface) {
 	require.NoError(t, err)
 	assert.True(t, readinessPending(latest))
 	assert.Equal(t, again.ResourceVersion, latest.ResourceVersion)
+}
+
+// An external status writer or a spec edit can beat the first reconcile.
+// The first observed deployment must still be the comparison point.
+func testInitialBaseline(t *testing.T, fc versioned.Interface, winner string) {
+	t.Helper()
+	ctx := t.Context()
+	packages := fc.CoreV1().Packages("default")
+	functions := fc.CoreV1().Functions("default")
+	initial := ociPkg("baseline-"+winner, digestA, "")
+	initial.ResourceVersion = ""
+	observed, err := packages.Create(ctx, initial, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.Empty(t, observed.Status.BuildStatus)
+	fn := fnForPkg("consumer-"+winner, observed.Name, observed.ResourceVersion, nil)
+	fn.Spec.Environment = observed.Spec.Environment
+	_, err = functions.Create(ctx, fn, metav1.CreateOptions{})
+	require.NoError(t, err)
+	live := observed.DeepCopy()
+	if winner != "edit" {
+		live.Status.BuildStatus = fv1.BuildStatusNone
+		live.Status.BuildLog = "external"
+		live, err = packages.UpdateStatus(ctx, live, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
+	edit := func(pkg *fv1.Package) *fv1.Package {
+		pkg.Spec.Deployment = ociPkg("p", digestB, "").Spec.Deployment
+		saved, err := packages.Update(ctx, pkg, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		return saved
+	}
+	if winner != "status" {
+		edit(live)
+	}
+	_, err = setInitialBuildStatus(ctx, fc, observed)
+	require.NoError(t, err)
+	live, err = packages.Get(ctx, observed.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, PackageContentHash(initial.Spec), live.Status.ContentHash)
+	if winner != "edit" {
+		assert.Equal(t, "external", live.Status.BuildLog)
+	}
+	if winner == "status" {
+		live = edit(live)
+	}
+	r := newTestPackageReconciler(t, fc, live.DeepCopy())
+	_, err = r.Reconcile(ctx, ctrl.Request{Name: live.Name, Namespace: live.Namespace})
+	require.NoError(t, err)
+	got, err := functions.Get(ctx, fn.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, live.ResourceVersion, got.Spec.Package.PackageRef.ResourceVersion)
 }

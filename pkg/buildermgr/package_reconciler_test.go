@@ -952,3 +952,55 @@ func TestFunctionPublicationGeneration(t *testing.T) {
 		})
 	}
 }
+
+func TestInitialPackageWrite(t *testing.T) {
+	t.Parallel()
+	observed := ociPkg("initial", digestA, "")
+	observed.Status = fv1.PackageStatus{}
+	observed.UID = "original"
+	t.Run("current observation", func(t *testing.T) {
+		t.Parallel()
+		fc := newFissionFake(observed.DeepCopy())
+		saved, err := setInitialBuildStatus(t.Context(), fc, observed)
+		require.NoError(t, err)
+		require.NotNil(t, saved)
+		assert.Equal(t, PackageContentHash(observed.Spec), saved.Status.ContentHash)
+		assert.Empty(t, observed.Status)
+		actions := fc.Actions()
+		require.Len(t, actions, 1)
+		assert.Equal(t, "update", actions[0].GetVerb())
+		assert.Equal(t, "status", actions[0].GetSubresource())
+	})
+	t.Run("source build uses current input", func(t *testing.T) {
+		t.Parallel()
+		source := sourcePkg(observed.Name, "")
+		require.True(t, initializePackageStatus(observed, source))
+		assert.Equal(t, fv1.BuildStatusPending, source.Status.BuildStatus)
+		assert.Equal(t, PackageContentHash(source.Spec), source.Status.ContentHash)
+	})
+	for name, change := range map[string]func(*fv1.Package){
+		"replacement":  func(p *fv1.Package) { p.UID = "other" },
+		"deleting":     func(p *fv1.Package) { now := metav1.Now(); p.DeletionTimestamp = &now },
+		"active build": func(p *fv1.Package) { p.Status.BuildStatus = fv1.BuildStatusRunning },
+		"seeded":       func(p *fv1.Package) { p.Status.BuildStatus = fv1.BuildStatusNone; p.Status.ContentHash = "existing" },
+		"propagating": func(p *fv1.Package) {
+			p.Status.BuildStatus = fv1.BuildStatusNone
+			p.Status.Conditions = []metav1.Condition{{Type: fv1.PackageConditionReferencesUpdating, Status: metav1.ConditionTrue}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			live := observed.DeepCopy()
+			change(live)
+			fc := newFissionFake(live)
+			fc.PrependReactor("update", "packages", func(a ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), live.Name, nil)
+			})
+			saved, err := setInitialBuildStatus(t.Context(), fc, observed)
+			require.NoError(t, err)
+			assert.Nil(t, saved)
+			require.Len(t, fc.Actions(), 2)
+			assert.Equal(t, "get", fc.Actions()[1].GetVerb())
+		})
+	}
+}
