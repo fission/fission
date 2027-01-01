@@ -69,6 +69,7 @@ The text after the colon names the expected violation.
 | [`imageadoption.tla`](imageadoption.tla) · [checks](imageadoption.checks) | Idle image Deployments after executor restart | RFC-0012 pool manager |
 | [`poolownership.tla`](poolownership.tla) · [checks](poolownership.checks) | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | [`poolclaim.tla`](poolclaim.tla) · [checks](poolclaim.checks) | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
+| [`poolprobe.tla`](poolprobe.tla) · [checks](poolprobe.checks) | First readiness probe and retry for a replacement pod | Pool manager |
 | [`warmfeed.tla`](warmfeed.tla) · [checks](warmfeed.checks) | Warm pod readiness before and after queue registration | Pool manager |
 | [`readyqueue.tla`](readyqueue.tla) · [checks](readyqueue.checks) | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
 | [`mqdirect.tla`](mqdirect.tla) · [checks](mqdirect.checks) | [Direct function responses and retries](mq.md#direct-delivery) | Kafka and statestore |
@@ -2329,6 +2330,9 @@ are **expected to fail** — each documents why a guard exists:
 - `poolownership-error.cfg` treats a failed list as empty and violates `KeepUncertain`.
 - `poolclaim-double.cfg` lets two readers claim one warm pod and violates `C1SingleClaim`.
 - `poolclaim-stale.cfg` lets a stale patch claim a replacement pod and violates `C2SameIncarnation`.
+- `poolprobe-delay.cfg` skips a successful first probe opportunity and violates `P2First`.
+- `poolprobe-running.cfg` admits a running pod before the fetcher listens and violates `P1Gate`.
+- `poolprobe-retry.cfg` suppresses the next probe after an early failure and violates `P3Retry`.
 - `warmfeed-seed.cfg` misses a ready pod at startup and violates `Reachable`.
 - `warmfeed-watch.cfg` drops the readiness transition and violates `Reachable`.
 - `warmfeed-dirty.cfg` loses an event during rejection and violates `Reachable`.

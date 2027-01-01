@@ -708,3 +708,23 @@ func TestRuntimeContainerSelection(t *testing.T) {
 		})
 	}
 }
+
+func TestPoolFetcherReadiness(t *testing.T) {
+	t.Parallel()
+	spec, err := newTestGenericPool(t).genDeploymentSpec(newTestEnv())
+	require.NoError(t, err)
+	for _, c := range spec.Template.Spec.Containers {
+		if c.Name != "fetcher" {
+			continue
+		}
+		require.NotNil(t, c.ReadinessProbe)
+		require.NotNil(t, c.ReadinessProbe.HTTPGet)
+		assert.Equal(t, "/readiness-healthz", c.ReadinessProbe.HTTPGet.Path)
+		assert.Zero(t, c.ReadinessProbe.InitialDelaySeconds)
+		assert.Equal(t, int32(1), c.ReadinessProbe.PeriodSeconds)
+		require.NotNil(t, c.LivenessProbe)
+		assert.Equal(t, int32(1), c.LivenessProbe.InitialDelaySeconds)
+		return
+	}
+	require.Fail(t, "missing pool fetcher")
+}

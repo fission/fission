@@ -1,0 +1,3 @@
+poolprobe-delay:P2First
+poolprobe-running:P1Gate
+poolprobe-retry:P3Retry

@@ -51,16 +51,21 @@ var pkgTransientRetrySchedule = []time.Duration{
 // environments that survived before still do.
 const envSpecializeWaitBudget = 7 * time.Minute
 
-// envSpecializeRetryDelay returns the sleep before conn-refused retry attempt
-// i (0-based) of the env-specialize wait: 25ms doubling to a 500ms cap. Env
-// servers typically bind tens of milliseconds after the fetcher's first POST;
-// the previous 500*2i ms ramp made that common case cost a full second.
+// envSpecializeRetryDelay bounds the gap between local dial attempts while
+// the runtime starts alongside the fetcher. Keep the first two fast retries,
+// then poll every 100ms through 975ms before backing off for slow starts.
+// The caller stops retrying as soon as a connection has been established.
 func envSpecializeRetryDelay(i int) time.Duration {
-	const base, maxDelay = 25 * time.Millisecond, 500 * time.Millisecond
-	if i >= 5 {
-		return maxDelay // 25ms<<5 already exceeds the cap (and huge i would overflow the shift)
+	switch {
+	case i < 2:
+		return (25 * time.Millisecond) << i
+	case i <= 10:
+		return 100 * time.Millisecond
+	case i <= 12:
+		return (200 * time.Millisecond) << (i - 11)
+	default:
+		return 500 * time.Millisecond
 	}
-	return base << i
 }
 
 // sleepCtx sleeps for d unless ctx ends first; it reports whether the full
