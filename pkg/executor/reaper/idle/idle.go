@@ -13,6 +13,7 @@ package idle
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -55,7 +56,7 @@ type Strategy interface {
 	// ListIdle returns the candidate function services (those idle past the
 	// coarse cache pre-filter).
 	ListIdle() ([]*fscache.FuncSvc, error)
-	// Prepare runs once per tick before any candidate is processed. Returning an
+	// Prepare runs once when ListIdle finds a matching candidate. Returning an
 	// error skips the whole tick — used when an incomplete environment list
 	// could otherwise reap live objects.
 	Prepare(ctx context.Context) error
@@ -90,18 +91,32 @@ func (r *Reaper) Start(ctx context.Context) {
 }
 
 func (r *Reaper) reapOnce(ctx context.Context, s Strategy) {
+	funcSvcs, err := s.ListIdle()
+	if err != nil {
+		metrics.RecordIdleReapError(ctx, s.ExecutorType(), metrics.ReapStageList)
+		r.logger.Error(err, "error listing idle function services", "strategy", s.Name())
+		return
+	}
+
+	// The cache can be empty or contain only another executor type.
+	// Avoid listing resources across all namespaces on those ticks.
+	if !slices.ContainsFunc(funcSvcs, func(svc *fscache.FuncSvc) bool {
+		return svc.Executor == s.ExecutorType()
+	}) {
+		return
+	}
+
+	// A long run of empty ticks must not pin a previous pass's namespace
+	// snapshots. Release them after all workers finish, even on partial setup.
+	if pass, ok := s.(interface{ releaseSnapshot() }); ok {
+		defer pass.releaseSnapshot()
+	}
 	if err := s.Prepare(ctx); err != nil {
 		// Counted, not just logged: a Prepare failure skips the WHOLE pass, so
 		// nothing is reaped and no lag is sampled. Without this the likeliest
 		// way for reaping to stop dead looks exactly like a quiet cluster.
 		metrics.RecordIdleReapError(ctx, s.ExecutorType(), metrics.ReapStagePrepare)
 		r.logger.Error(err, "skipping idle reaper pass", "strategy", s.Name())
-		return
-	}
-	funcSvcs, err := s.ListIdle()
-	if err != nil {
-		metrics.RecordIdleReapError(ctx, s.ExecutorType(), metrics.ReapStageList)
-		r.logger.Error(err, "error listing idle function services", "strategy", s.Name())
 		return
 	}
 
@@ -249,6 +264,10 @@ func (s *PoolDeleteStrategy) Interval() time.Duration        { return s.interval
 
 func (s *PoolDeleteStrategy) ListIdle() ([]*fscache.FuncSvc, error) {
 	return s.fsCache.ListOldForPool(idleListAge, s.retained)
+}
+
+func (s *PoolDeleteStrategy) releaseSnapshot() {
+	s.envUIDs, s.fnByUID, s.provisionedPods = nil, nil, nil
 }
 
 func (s *PoolDeleteStrategy) Prepare(ctx context.Context) error {
@@ -479,6 +498,10 @@ func (s *ScaleDownStrategy) Interval() time.Duration        { return s.interval 
 
 func (s *ScaleDownStrategy) ListIdle() ([]*fscache.FuncSvc, error) {
 	return s.fsCache.ListOld(idleListAge)
+}
+
+func (s *ScaleDownStrategy) releaseSnapshot() {
+	s.envUIDs = nil
 }
 
 func (s *ScaleDownStrategy) Prepare(ctx context.Context) error {

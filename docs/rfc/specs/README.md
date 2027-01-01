@@ -189,6 +189,7 @@ The text after the colon names the expected violation.
 | [`deploymentwait.tla`](deploymentwait.tla) · [checks](deploymentwait.checks) | Deployment polling deadlines | Container and newdeploy executors |
 | [`scalestart.tla`](scalestart.tla) · [checks](scalestart.checks) | Cold starts and concurrent scaling | Container and newdeploy executors |
 | [`scalelookup.tla`](scalelookup.tla) · [checks](scalelookup.checks) | Cache reads during scale-to-zero | Newdeploy and container executors |
+| [`idlepass.tla`](idlepass.tla) · [checks](idlepass.checks) | Idle candidate filtering, policy reads and snapshot lifetime | Executor idle reaper |
 | [`idlescale.tla`](idlescale.tla) · [checks](idlescale.checks) | Deployment scale decisions across taps, replacement and concurrent updates | Newdeploy and container executors |
 | [`slicehandoff.tla`](slicehandoff.tla) · [checks](slicehandoff.checks) | Entry lifetime across concurrent Add and Delete handlers | RFC-0002 router |
 | [`poolwait.tla`](poolwait.tla) · [checks](poolwait.checks) | Queue admission and completion of the last pending specialization | RFC-0002 executor |
@@ -2284,6 +2285,11 @@ are **expected to fail** — each documents why a guard exists:
 - `scalelookup-stale.cfg` ignores a successful scale write and violates `NoOldHit`.
 - `scalelookup-lost.cfg` reuses the address after a lost reply and violates `NoOldHit` if the write committed.
 - `scalelookup-late.cfg` includes a replacement in the completed write and violates `ReplacementSurvives`.
+- `idlepass-eager.cfg` reads policy on an empty pass and violates `Demand`.
+- `idlepass-partial.cfg` dispatches after a failed policy read and violates `Authorized`.
+- `idlepass-foreign.cfg` dispatches another executor’s candidate and violates `Authorized`.
+- `idlepass-first.cfg` skips a second candidate and violates `Complete`.
+- `idlepass-retain.cfg` holds the snapshot after the pass and violates `Released`.
 - `idlescale-touch.cfg` ignores a tap during the deployment read and violates `S1StillIdle`.
 - `idlescale-replace.cfg` accepts an unrelated deployment under the same name and violates `S2SameDeployment`.
 - `idlescale-blind.cfg` overwrites an intervening change and violates `S3NoLostUpdate`.
