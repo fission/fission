@@ -582,53 +582,72 @@ func buildTriggerPredicate() predicate.Predicate {
 // status field through kubectl.
 func setInitialBuildStatus(ctx context.Context, fissionClient versioned.Interface, pkg *fv1.Package) (*fv1.Package, error) {
 	packages := fissionClient.CoreV1().Packages(pkg.Namespace)
-	name := pkg.Name
-
-	// Re-get on conflict: a fast user/CLI update can race this initial status
-	// write. The derived status is a pure function of the spec archives, so a
-	// retry on the fresh object is idempotent.
+	// The cached resource version guards the first write. Only a conflict
+	// requires a live read. Never mutate the observation used for retries.
 	var out *fv1.Package
+	candidate := pkg.DeepCopy()
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		fresh, gerr := packages.Get(ctx, name, metav1.GetOptions{})
-		if gerr != nil {
-			return gerr
+		fresh := candidate
+		candidate = nil
+		if fresh == nil || fresh.ResourceVersion == "" {
+			var err error
+			fresh, err = packages.Get(ctx, pkg.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
 		}
-		if fresh.UID != pkg.UID || fresh.DeletionTimestamp != nil || fresh.Status.BuildStatus != pkg.Status.BuildStatus {
+		if fresh.UID != pkg.UID || fresh.DeletionTimestamp != nil || !initializePackageStatus(pkg, fresh) {
 			return nil
 		}
-		// Preserve any Conditions a previous reconcile may have written.
-		// ContentHash is seeded here too: a Git-applied package lands on this
-		// branch (the /status subresource strips status on create) and the
-		// resulting status write does not re-enqueue, so without seeding here
-		// the package would carry an empty hash and swallow its FIRST content
-		// change as a seed (RFC-0029 §3).
-		fresh.Status = fv1.PackageStatus{
-			LastUpdateTimestamp: metav1.Time{Time: time.Now().UTC()},
-			Conditions:          fresh.Status.Conditions,
-			ContentHash:         PackageContentHash(fresh.Spec),
+		saved, err := packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
+		if err == nil {
+			out = saved
 		}
-		if !fresh.Spec.Deployment.IsEmpty() {
-			// if the deployment archive is not empty,
-			// we assume it's a deployable package no matter
-			// the source archive is empty or not.
-			fresh.Status.BuildStatus = fv1.BuildStatusNone
-		} else if !fresh.Spec.Source.IsEmpty() {
-			fresh.Status.BuildStatus = fv1.BuildStatusPending
-		} else {
-			// mark package failed since we cannot do anything with it.
-			fresh.Status.BuildStatus = fv1.BuildStatusFailed
-			fresh.Status.BuildLog = emptyPackageLog
-		}
-		fresh.Status.BuildRequestID = buildRequestID(fv1.PackageStatus{}, fresh.Status.BuildStatus)
-		conditions.SetPackageBuild(&fresh.Status, fresh.Generation)
-		var uerr error
-		out, uerr = packages.UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
-		return uerr
+		return err
 	})
-	if err != nil {
-		return nil, err
+	return out, err
+}
+
+// A concurrent writer can set "none" without a hash. That transition
+// does not enqueue another reconcile. Preserve its status and seed only
+// the missing baseline so the first deployment edit still propagates.
+func initializePackageStatus(observed, fresh *fv1.Package) bool {
+	if observed.Status.BuildStatus != "" || conditions.IsTrue(fresh.Status.Conditions, fv1.PackageConditionReferencesUpdating) {
+		return false
 	}
-	return out, nil
+	if fresh.Status.BuildStatus != "" {
+		if fresh.Status.BuildStatus != fv1.BuildStatusNone || fresh.Status.ContentHash != "" {
+			return false
+		}
+		fresh.Status.ContentHash = PackageContentHash(observed.Spec)
+		return true
+	}
+	// A supplied deployment needs the original baseline to detect edits.
+	// A new build or a failure describes the latest spec instead.
+	baseline := fresh
+	if !fresh.Spec.Deployment.IsEmpty() {
+		baseline = observed
+	}
+	fresh.Status = fv1.PackageStatus{
+		LastUpdateTimestamp: metav1.Time{Time: time.Now().UTC()},
+		Conditions:          fresh.Status.Conditions,
+		ContentHash:         PackageContentHash(baseline.Spec),
+	}
+	if !fresh.Spec.Deployment.IsEmpty() {
+		// if the deployment archive is not empty,
+		// we assume it's a deployable package no matter
+		// the source archive is empty or not.
+		fresh.Status.BuildStatus = fv1.BuildStatusNone
+	} else if !fresh.Spec.Source.IsEmpty() {
+		fresh.Status.BuildStatus = fv1.BuildStatusPending
+	} else {
+		// mark package failed since we cannot do anything with it.
+		fresh.Status.BuildStatus = fv1.BuildStatusFailed
+		fresh.Status.BuildLog = emptyPackageLog
+	}
+	fresh.Status.BuildRequestID = buildRequestID(fv1.PackageStatus{}, fresh.Status.BuildStatus)
+	conditions.SetPackageBuild(&fresh.Status, fresh.Generation)
+	return true
 }
 
 // restampReferencingFunctions points every Function that references pkg at its

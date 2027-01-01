@@ -135,6 +135,7 @@ The text after the colon names the expected violation.
 | [`readinessdelivery.tla`](readinessdelivery.tla) · [checks](readinessdelivery.checks) | Recovering interrupted Function status writes | Builder manager |
 | [`deploymentready.tla`](deploymentready.tla) · [checks](deploymentready.checks) | Deployment readiness after a Package edit | Builder manager |
 | [`pkgrollback.tla`](pkgrollback.tla) · [checks](pkgrollback.checks) | Interrupted deployment and rollback | Builder manager, RFC-0029 |
+| [`packageinit.tla`](packageinit.tla) · [checks](packageinit.checks) | First deployment edit during Package initialization | Builder manager, RFC-0029 |
 | [`buildresult.tla`](buildresult.tla) · [checks](buildresult.checks) | Package archive and status writes during source edits and rebuilds | Builder manager, RFC-0029 |
 | [`aliaswrite.tla`](aliaswrite.tla) · [checks](aliaswrite.checks) | Alias edits, rollback history and resolution waits | CLI, RFC-0025 |
 | [`aliasresult.tla`](aliasresult.tla) · [checks](aliasresult.checks) | Recovering a committed promotion or rollback | CanaryConfig, RFC-0025 |
@@ -1284,6 +1285,13 @@ The model assumes one active reconciler, the current Package CRD and eventual AP
 It excludes opted-out Functions, concurrent edits to the Functions and source builds.
 
 ## Package build results
+
+`packageinit` starts when the builder observes a deployment with empty status.
+It models a competing status writer, one deployment edit and a change of ownership.
+A stale write must retry against the current Package.
+The first observed deployment remains the baseline for the next reconciliation.
+The model assumes delivery of the edit event and successful reads after a finite number of conflicts.
+It does not cover a restart before the baseline is persisted.
 
 `buildresult` follows one build from completion to its final Package write.
 Success writes the archive and then the status.
@@ -2515,6 +2523,10 @@ are **expected to fail** — each documents why a guard exists:
 - `pkgrollback-checkstart.cfg` starts a superseded rollout and violates `Current`.
 - `pkgrollback-checkfinish.cfg` commits a superseded revision and violates `Current`.
 - `pkgrollback-stabletarget.cfg` rolls a Function again after a status-only write and violates `Stable`.
+- `packageinit-version.cfg` accepts a stale write and violates `OwnerSafe`.
+- `packageinit-owner.cfg` ignores a takeover after retry and violates `OwnerSafe`.
+- `packageinit-skip.cfg` skips the missing baseline after an external status write and violates `FirstEdit`.
+- `packageinit-latest.cfg` seeds the edited deployment and violates `FirstEdit`.
 - `buildresult-input.cfg` accepts a changed source and violates `CurrentBuild`.
 - `buildresult-generation.cfg` accepts a changed deployment and violates `CurrentBuild`.
 - `buildresult-attempt.cfg` accepts a result from a previous running attempt and violates `CurrentBuild`.
