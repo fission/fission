@@ -7,10 +7,12 @@ package harness
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
@@ -25,7 +27,7 @@ func (s *Scope) Defer(name string, fn func(context.Context) error) {
 // CreateSourcePackage creates a Package with a source archive for the builder to
 // compile. The status subresource is left unset on Create; buildermgr derives
 // "pending" from the non-empty Source and runs the build.
-func (s *Scope) CreateSourcePackage(ctx context.Context, name, envName string, srcZip []byte, buildCmd string) error {
+func (s *Scope) CreateSourcePackage(ctx context.Context, name, envName string, srcZip []byte, buildCmd string) (*fv1.Package, error) {
 	ns := s.env.Namespace
 	pkg := &fv1.Package{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
@@ -39,33 +41,56 @@ func (s *Scope) CreateSourcePackage(ctx context.Context, name, envName string, s
 		// accept it (the status subresource is stripped on Create regardless).
 		Status: fv1.PackageStatus{BuildStatus: fv1.BuildStatusPending},
 	}
-	if _, err := s.env.Clients.Fission.CoreV1().Packages(ns).Create(ctx, pkg, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("create source package %q: %w", name, err)
-	}
-	s.addCleanup("package "+name, func(c context.Context) error {
-		return ignoreNotFound(s.env.Clients.Fission.CoreV1().Packages(ns).Delete(c, name, metav1.DeleteOptions{}))
-	})
-	return nil
+	return createScoped(ctx, s, "source package", s.env.Clients.Fission.CoreV1().Packages(ns), pkg)
 }
 
-// WaitForPackageBuild polls a package until it reaches a terminal build status,
-// returning the elapsed time on success or an error (including a fast-fail on
-// BuildStatusFailed with the build log).
-func (e *Env) WaitForPackageBuild(ctx context.Context, name string, timeout time.Duration) (time.Duration, error) {
+// WaitForPackageBuild follows the Package returned by Create. A source
+// build writes its deployment into the spec, advancing generation. A
+// literal deployment needs only a status update.
+func (e *Env) WaitForPackageBuild(ctx context.Context, created *fv1.Package, timeout time.Duration) (time.Duration, error) {
 	start := time.Now()
-	err := Poll(ctx, timeout, 2*time.Second, func(ctx context.Context) (bool, error) {
-		pkg, err := e.Clients.Fission.CoreV1().Packages(e.Namespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	literal := created.Spec.Source.IsEmpty()
+	// Keep the original two-second sampling interval for build-time results.
+	delay := wait.Backoff{Duration: 2 * time.Second}
+	if literal {
+		delay = wait.Backoff{Duration: 20 * time.Millisecond, Factor: 2, Steps: 6, Cap: time.Second}
+	}
+	check := func(pkg *fv1.Package) (bool, error) {
+		if err := ctx.Err(); err != nil {
 			return false, err
+		}
+		if pkg.UID != created.UID || pkg.DeletionTimestamp != nil || (literal && pkg.Generation != created.Generation) ||
+			pkg.Spec.BuildCommand != created.Spec.BuildCommand || pkg.Spec.Environment != created.Spec.Environment ||
+			!reflect.DeepEqual(pkg.Spec.Source, created.Spec.Source) {
+			return false, fmt.Errorf("package %q changed during setup", created.Name)
 		}
 		switch pkg.Status.BuildStatus {
 		case fv1.BuildStatusSucceeded, fv1.BuildStatusNone:
+			if pkg.Spec.Deployment.IsEmpty() || (!literal && pkg.Status.BuildStatus == fv1.BuildStatusNone) {
+				return false, fmt.Errorf("package %q has no completed deployment", created.Name)
+			}
 			return true, nil
 		case fv1.BuildStatusFailed:
-			return false, fmt.Errorf("package %q build failed: %s", name, pkg.Status.BuildLog)
+			return false, fmt.Errorf("package %q build failed: %s", created.Name, pkg.Status.BuildLog)
 		default:
 			return false, nil
 		}
+	}
+	if ok, err := check(created); ok || err != nil {
+		return time.Since(start), err
+	}
+	packages := e.Clients.Fission.CoreV1().Packages(created.Namespace)
+	err := delay.DelayFunc().Until(ctx, true, true, func(ctx context.Context) (bool, error) {
+		pkg, err := packages.Get(ctx, created.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		return check(pkg)
 	})
 	return time.Since(start), err
 }

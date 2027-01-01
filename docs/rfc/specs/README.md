@@ -10,6 +10,7 @@ The text after the colon names the expected violation.
 | Spec | Models | For |
 |------|--------|-----|
 | [`benchcalls.tla`](benchcalls.tla) · [checks](benchcalls.checks) | API call counts across process restarts and stale scrapes | RFC-0020 benchmarks |
+| [`benchsetup.tla`](benchsetup.tla) · [checks](benchsetup.checks) | Package readiness and replacement during benchmark setup and cleanup | RFC-0020 benchmarks |
 | [`benchrun.tla`](benchrun.tla) · [checks](benchrun.checks) | Scenario deadlines, cancellation and checkpoint replacement | RFC-0020 benchmarks |
 | [`webhookcert.tla`](webhookcert.tla) · [checks](webhookcert.checks) | Webhook certificate reuse and independent reloads | RFC-0028 Helm upgrades |
 | [`queue.tla`](queue.tla) · [checks](queue.checks) | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
@@ -260,7 +261,16 @@ Its negative controls sum before checking identity, reuse a cached sample or omi
 `TestReadAPICounters` and `TestAPICountersDelta` check the pod proxy and comparison rules.
 The model excludes concurrent background traffic and the time between individual pod reads.
 
-`benchrun` models three scenarios so a crash can interrupt replacement of the first checkpoint.
+`benchsetup` models one literal package with a persisted or controller-supplied status.
+It checks the observation used to start a scenario and the UID used during detached cleanup.
+A package can be replaced after the readiness decision.
+The model does not assume atomic creation of the Function and Package.
+`TestCodePackageSetup` exercises the corresponding harness operations.
+
+The `benchsetup-early` and `benchsetup-identity` controls violate `ValidSample` by accepting an unready or changed package.
+The `benchsetup-name` control violates `KeepReplacement` by deleting a replacement during cleanup.
+
+The `benchrun` model covers three scenarios so a crash can interrupt replacement of the first checkpoint.
 The negative checks truncate the previous snapshot, accept a late sample or start work after observing parent cancellation.
 `TestScenarioTimeout` and `TestRunCancellation` exercise the corresponding Go paths.
 The model assumes atomic same-directory rename and excludes storage failure and drivers that ignore cancellation.

@@ -34,6 +34,18 @@ cd test/benchmark
 go build -o fission-benchmark ./cmd/fission-benchmark
 ```
 
+## Package setup and cleanup
+
+For literal code, the harness waits up to 30 seconds for a usable deployment before it creates the Function.
+The builder manager initializes package status when the API server strips it on creation.
+The harness accepts a ready status returned by older clusters on creation.
+Package setup runs before the first HTTP request.
+The source build scenario keeps its two-second sampling interval and permits the builder to publish its deployment.
+
+The harness records the UID returned by each scoped resource creation.
+If another object takes the same name, Kubernetes rejects cleanup of the replacement.
+The scope still attempts its other cleanup actions.
+
 ## Time limits and interrupted runs
 
 Use `--scenario-timeout` to limit one scenario, including all repetitions.

@@ -8,7 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
+	"time"
 
 	apiv1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -17,6 +17,29 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
+
+type scopedClient[T metav1.Object] interface {
+	Create(context.Context, T, metav1.CreateOptions) (T, error)
+	Delete(context.Context, string, metav1.DeleteOptions) error
+}
+
+// Capture the server-assigned identity before returning to the scenario.
+// Status updates can change resourceVersion during a run. A same-name
+// replacement has a different UID and must survive detached cleanup.
+func createScoped[T metav1.Object](ctx context.Context, s *Scope, kind string, c scopedClient[T], obj T) (T, error) {
+	created, err := c.Create(ctx, obj, metav1.CreateOptions{})
+	if err != nil {
+		return created, fmt.Errorf("create %s %q: %w", kind, obj.GetName(), err)
+	}
+	name, uid := created.GetName(), created.GetUID()
+	if uid == "" {
+		return created, fmt.Errorf("missing UID for %s %q", kind, name)
+	}
+	s.addCleanup(kind+" "+name, func(ctx context.Context) error {
+		return ignoreNotFound(c.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}))
+	})
+	return created, nil
+}
 
 // EnvOptions describes a benchmark environment.
 type EnvOptions struct {
@@ -61,13 +84,8 @@ func (s *Scope) CreateEnv(ctx context.Context, o EnvOptions) error {
 		// which the env builder images don't ship.
 		env.Spec.Builder = fv1.Builder{Image: o.Builder, Command: "build"}
 	}
-	if _, err := s.env.Clients.Fission.CoreV1().Environments(ns).Create(ctx, env, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("create environment %q: %w", o.Name, err)
-	}
-	s.addCleanup("env "+o.Name, func(c context.Context) error {
-		return ignoreNotFound(s.env.Clients.Fission.CoreV1().Environments(ns).Delete(c, o.Name, metav1.DeleteOptions{}))
-	})
-	return nil
+	_, err := createScoped(ctx, s, "environment", s.env.Clients.Fission.CoreV1().Environments(ns), env)
+	return err
 }
 
 // FunctionOptions describes a code (literal-package) function.
@@ -122,26 +140,18 @@ func (s *Scope) CreateCodeFunction(ctx context.Context, o FunctionOptions) error
 			Environment: fv1.EnvironmentReference{Namespace: ns, Name: o.Env},
 			Deployment:  fv1.Archive{Type: fv1.ArchiveTypeLiteral, Literal: o.Code},
 		},
-		// Set a valid BuildStatus on the submitted object: the API server strips
-		// the status subresource on Create (so we still UpdateStatus below), but
-		// older validating webhooks (<= v1.24) reject an empty BuildStatus on the
-		// submitted Package.
+		// Older webhooks validate the submitted status. Modern CRDs strip
+		// it on create and the builder manager initializes it.
 		Status: fv1.PackageStatus{BuildStatus: fv1.BuildStatusNone},
 	}
-	created, err := s.env.Clients.Fission.CoreV1().Packages(ns).Create(ctx, pkg, metav1.CreateOptions{})
+	created, err := createScoped(ctx, s, "package", s.env.Clients.Fission.CoreV1().Packages(ns), pkg)
 	if err != nil {
-		return fmt.Errorf("create package %q: %w", pkgName, err)
+		return err
 	}
-	s.addCleanup("package "+pkgName, func(c context.Context) error {
-		return ignoreNotFound(s.env.Clients.Fission.CoreV1().Packages(ns).Delete(c, pkgName, metav1.DeleteOptions{}))
-	})
-	// Close the fetcher's build-status gate. On CRDs with a status subresource
-	// Create stripped the status set above, so set it here; on CRDs without one
-	// (older releases) Create already persisted it and this 404s — best-effort,
-	// the status is already none.
-	created.Status.BuildStatus = fv1.BuildStatusNone
-	if _, err := s.env.Clients.Fission.CoreV1().Packages(ns).UpdateStatus(ctx, created, metav1.UpdateOptions{}); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: set package %q build status (continuing): %v\n", pkgName, err)
+	// The fetcher requires terminal status. Do not race the controller
+	// with a second status writer or start timing an unready package.
+	if _, err := s.env.WaitForPackageBuild(ctx, created, 30*time.Second); err != nil {
+		return fmt.Errorf("waiting for deployment package %q: %w", pkgName, err)
 	}
 
 	fn := &fv1.Function{
@@ -176,13 +186,8 @@ func (s *Scope) CreateCodeFunction(ctx context.Context, o FunctionOptions) error
 	for _, name := range o.ConfigMaps {
 		fn.Spec.ConfigMaps = append(fn.Spec.ConfigMaps, fv1.ConfigMapReference{Namespace: ns, Name: name})
 	}
-	if _, err := s.env.Clients.Fission.CoreV1().Functions(ns).Create(ctx, fn, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("create function %q: %w", o.Name, err)
-	}
-	s.addCleanup("function "+o.Name, func(c context.Context) error {
-		return ignoreNotFound(s.env.Clients.Fission.CoreV1().Functions(ns).Delete(c, o.Name, metav1.DeleteOptions{}))
-	})
-	return nil
+	_, err = createScoped(ctx, s, "function", s.env.Clients.Fission.CoreV1().Functions(ns), fn)
+	return err
 }
 
 // CreateSecret creates an opaque Secret in the scope namespace and registers its
@@ -195,13 +200,8 @@ func (s *Scope) CreateSecret(ctx context.Context, name string, data map[string]s
 		Type:       apiv1.SecretTypeOpaque,
 		StringData: data,
 	}
-	if _, err := s.env.Clients.Kube.CoreV1().Secrets(ns).Create(ctx, sec, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("create secret %q: %w", name, err)
-	}
-	s.addCleanup("secret "+name, func(c context.Context) error {
-		return ignoreNotFound(s.env.Clients.Kube.CoreV1().Secrets(ns).Delete(c, name, metav1.DeleteOptions{}))
-	})
-	return nil
+	_, err := createScoped(ctx, s, "secret", s.env.Clients.Kube.CoreV1().Secrets(ns), sec)
+	return err
 }
 
 // CreateConfigMap creates a ConfigMap in the scope namespace and registers its
@@ -212,13 +212,8 @@ func (s *Scope) CreateConfigMap(ctx context.Context, name string, data map[strin
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 		Data:       data,
 	}
-	if _, err := s.env.Clients.Kube.CoreV1().ConfigMaps(ns).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("create configmap %q: %w", name, err)
-	}
-	s.addCleanup("configmap "+name, func(c context.Context) error {
-		return ignoreNotFound(s.env.Clients.Kube.CoreV1().ConfigMaps(ns).Delete(c, name, metav1.DeleteOptions{}))
-	})
-	return nil
+	_, err := createScoped(ctx, s, "configmap", s.env.Clients.Kube.CoreV1().ConfigMaps(ns), cm)
+	return err
 }
 
 // RouteOptions describes an HTTPTrigger.
@@ -261,14 +256,8 @@ func (s *Scope) CreateRoute(ctx context.Context, o RouteOptions) error {
 			FunctionReference: ref,
 		},
 	}
-	if _, err := s.env.Clients.Fission.CoreV1().HTTPTriggers(ns).Create(ctx, trigger, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("create httptrigger %q: %w", o.Name, err)
-	}
-	name := o.Name
-	s.addCleanup("httptrigger "+name, func(c context.Context) error {
-		return ignoreNotFound(s.env.Clients.Fission.CoreV1().HTTPTriggers(ns).Delete(c, name, metav1.DeleteOptions{}))
-	})
-	return nil
+	_, err := createScoped(ctx, s, "httptrigger", s.env.Clients.Fission.CoreV1().HTTPTriggers(ns), trigger)
+	return err
 }
 
 func resourceRequirements(minCPU, maxCPU, minMem, maxMem int) apiv1.ResourceRequirements {

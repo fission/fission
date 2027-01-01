@@ -45,11 +45,12 @@ func (b *buildTime) Run(ctx context.Context, sc *harness.Scope) (report.Scenario
 		return res, err
 	}
 	pkgName := sc.Name("build-pkg")
-	if err := sc.CreateSourcePackage(ctx, pkgName, envName, srcZip, ""); err != nil {
+	pkg, err := sc.CreateSourcePackage(ctx, pkgName, envName, srcZip, "")
+	if err != nil {
 		return res, err
 	}
 
-	dur, err := env.WaitForPackageBuild(ctx, pkgName, b.timeout)
+	dur, err := env.WaitForPackageBuild(ctx, pkg, b.timeout)
 	if err != nil {
 		return res, err
 	}
