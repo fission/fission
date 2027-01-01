@@ -112,7 +112,7 @@ func incrFn(name, ns string, gen int64) *fv1.Function {
 
 func incrTrigger(name, ns string, gen int64, url, fnName string) *fv1.HTTPTrigger {
 	return &fv1.HTTPTrigger{
-		Name: name, Namespace: ns, Generation: gen, UID: types.UID("trig-" + name),
+		Name: name, Namespace: ns, Generation: gen, UID: types.UID("trig-" + name), ResourceVersion: "1",
 		Spec: fv1.HTTPTriggerSpec{
 			RelativeURL: url,
 			Methods:     []string{http.MethodGet},
@@ -776,4 +776,27 @@ func TestTenantRouteResync(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, drift)
 	check()
+}
+
+func TestTriggerStatusRequests(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	trigger := incrTrigger("trigger", "default", 2, "/hello", "fn")
+	fc := fissionfake.NewClientset(trigger)
+	ts := &HTTPTriggerSet{fissionClient: fc}
+	mark := func(tr *fv1.HTTPTrigger) {
+		ts.markTriggerCondition(ctx, tr, metav1.ConditionTrue, fv1.HTTPTriggerReasonRouteAdmitted, "accepted", "serving")
+	}
+	mark(trigger)
+	require.Len(t, fc.Actions(), 1)
+	action := fc.Actions()[0]
+	assert.Equal(t, "patch", action.GetVerb())
+	assert.Equal(t, "status", action.GetSubresource())
+	assert.Empty(t, trigger.Status.Conditions, "the informer snapshot must not change")
+	live, err := fc.CoreV1().HTTPTriggers(trigger.Namespace).Get(ctx, trigger.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	requireCondition(t, live, fv1.HTTPTriggerConditionReady, metav1.ConditionTrue, fv1.HTTPTriggerReasonRouteAdmitted)
+	fc.ClearActions()
+	mark(live)
+	assert.Empty(t, fc.Actions(), "an unchanged trigger needs no API calls")
 }

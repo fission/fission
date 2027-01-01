@@ -38,7 +38,7 @@ func incrVersion(name, ns, fnName string, uid types.UID, gen, seq int64) *fv1.Fu
 // RFC-0025 Version reference) rather than the live Function.
 func incrVersionedTrigger(name, ns string, gen int64, url, fnName, version string) *fv1.HTTPTrigger {
 	return &fv1.HTTPTrigger{
-		Name: name, Namespace: ns, Generation: gen, UID: types.UID("trig-" + name),
+		Name: name, Namespace: ns, Generation: gen, UID: types.UID("trig-" + name), ResourceVersion: "1",
 		Spec: fv1.HTTPTriggerSpec{
 			RelativeURL: url,
 			Methods:     []string{http.MethodGet},

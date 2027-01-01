@@ -36,6 +36,7 @@ The text after the colon names the expected violation.
 | [`kedarepair.tla`](kedarepair.tla) · [checks](kedarepair.checks) | Missing KEDA resources and tenant removal | MQ trigger |
 | [`kedachild.tla`](kedachild.tla) · [checks](kedachild.checks) | KEDA resource ownership during trigger replacement and cleanup | MQ trigger |
 | [`mqconsumer.tla`](mqconsumer.tla) · [checks](mqconsumer.checks) | Consumer identity across retries and trigger replacement | MQ trigger |
+| [`triggerstatus.tla`](triggerstatus.tla) · [checks](triggerstatus.checks) | Delayed admission decisions during trigger edits, replacement and deletion | Router |
 | [`mqstatus.tla`](mqstatus.tla) · [checks](mqstatus.checks) | Subscription status during provider handoff | MQ trigger |
 | [`cursoridentity.tla`](cursoridentity.tla) · [checks](cursoridentity.checks) | Topic cursor ownership during an upgrade | MQ trigger |
 | [`cursorretry.tla`](cursorretry.tla) · [checks](cursorretry.checks) | Topic cursor recovery after the last delivery | MQ trigger |
@@ -790,6 +791,12 @@ It does not bound network time or prove scheduling fairness.
 The Go tests also cover concurrent stops, repeated session setup and a late subscription result.
 
 ## Subscription status during provider handoff
+
+`triggerstatus` checks a delayed router decision against one trigger lifecycle change and one concurrent condition write.
+The three identity checks reject a replacement, a new generation and a deleting trigger.
+The other fault cases omit the resource version, discard a foreign condition or abandon a valid retry.
+`TestTriggerStatusRevision` exercises these conflicts against the Kubernetes status subresource.
+`TestTriggerStatusRequests` checks the number of requests on a transition and a repeated observation.
 
 `mqstatus` models a delayed result and one change to a trigger.
 A replacement has a new UID and the same generation.

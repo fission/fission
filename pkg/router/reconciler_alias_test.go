@@ -43,7 +43,7 @@ func incrAlias(name, ns, fnName, resolvedVersion string, gen int64) *fv1.Functio
 // RFC-0025 Alias reference).
 func incrAliasTrigger(name, ns string, gen int64, url, fnName, alias string) *fv1.HTTPTrigger {
 	return &fv1.HTTPTrigger{
-		Name: name, Namespace: ns, Generation: gen, UID: types.UID("trig-" + name),
+		Name: name, Namespace: ns, Generation: gen, UID: types.UID("trig-" + name), ResourceVersion: "1",
 		Spec: fv1.HTTPTriggerSpec{
 			RelativeURL: url,
 			Methods:     []string{http.MethodGet},
