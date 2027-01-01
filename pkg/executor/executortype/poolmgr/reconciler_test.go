@@ -7,6 +7,8 @@ package poolmgr
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -21,6 +23,7 @@ import (
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	"github.com/fission/fission/pkg/crd"
+	"github.com/fission/fission/pkg/utils"
 )
 
 type fakeFuncMgr struct {
@@ -214,7 +217,8 @@ func warmPod(name, envUID string, phase corev1.PodPhase, managed string) *corev1
 			fv1.ENVIRONMENT_UID: envUID,
 			"managed":           managed,
 		},
-		Status: corev1.PodStatus{Phase: phase},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "runtime"}, {Name: "fetcher"}}},
+		Status: corev1.PodStatus{Phase: phase, PodIP: "10.0.0.1", ContainerStatuses: []corev1.ContainerStatus{{Name: "runtime", Ready: true}, {Name: "fetcher", Ready: true}}},
 	}
 }
 
@@ -301,4 +305,56 @@ func TestRetireReplacedRuntime(t *testing.T) {
 	pod.Labels["managed"] = "false"
 	pod.Annotations = nil
 	assert.False(t, lostRuntime(pod))
+}
+
+func TestWarmPodDelivery(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"partial", "warming", "missing IP", "ready before queue"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				env := newTestEnv()
+				env.UID = "env"
+				env.Namespace = "default"
+				pod := warmPod("runtime", "env", corev1.PodRunning, "true")
+				pod.Namespace = utils.DefaultNSResolver().GetFunctionNS(env.Namespace)
+				ready := pod.Status.DeepCopy()
+				switch scenario {
+				case "partial":
+					pod.Status.ContainerStatuses = pod.Status.ContainerStatuses[:1]
+				case "warming":
+					pod.Status.ContainerStatuses[1].Ready = false
+				case "missing IP":
+					pod.Status.PodIP = ""
+				}
+				c := crClientK8s(pod)
+				gpm := &GenericPoolManager{crClient: c, nsResolver: utils.DefaultNSResolver(), logger: logr.Discard()}
+				r := &readyPodReconciler{client: c, enqueuer: gpm}
+				req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)}
+				q := newReadyPodQueue("")
+				defer q.ShutDown()
+				gpm.readyPodQueues.Store(poolKey(env.UID, ""), q)
+				gpm.seedReadyPodQueue(t.Context(), env, "", q)
+				if scenario != "ready before queue" {
+					_, err := r.Reconcile(t.Context(), req)
+					require.NoError(t, err)
+					time.Sleep(time.Second)
+					synctest.Wait()
+					require.Zero(t, q.queue.Len(), "warming pods must stay out of the queue")
+					current := &corev1.Pod{}
+					require.NoError(t, c.Get(t.Context(), req.NamespacedName, current))
+					current.Status = *ready
+					require.NoError(t, c.Status().Update(t.Context(), current))
+					_, err = r.Reconcile(t.Context(), req)
+					require.NoError(t, err)
+				}
+				synctest.Wait()
+				require.Equal(t, 1, q.queue.Len(), "the ready observation must wake a waiter without a timer")
+				key, err := q.get(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, req.String(), key)
+				q.Done(key)
+			})
+		})
+	}
 }

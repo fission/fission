@@ -88,7 +88,7 @@ type readyPodEnqueuer interface {
 	enqueueReadyPod(queueKey, podKey string)
 }
 
-// readyPodReconciler feeds warm (unspecialized, Running) pool pods into their
+// readyPodReconciler feeds ready, unspecialized pool pods into their
 // pool's readyPodQueue, which choosePod consumes on cold start. It replaces the
 // per-pool readyPod informer with a single Manager-cache Pod watch, routing each
 // pod to the right pool by its environment UID label. After a claim, the same watch
@@ -112,10 +112,9 @@ func (r *readyPodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		r.retire(podCleanupKey{ObjectKey: req.NamespacedName, UID: pod.UID})
 		return ctrl.Result{}, nil
 	}
-	// Only feed warm, Running pods. The predicate filters managed pods, but
-	// re-check defensively and gate on Running (the old informer used a
-	// status.phase=Running field selector).
-	if pod.Labels["managed"] != "true" || pod.Status.Phase != apiv1.PodRunning {
+	// Watch all managed pod updates, including status-only transitions.
+	// The queue consumes only ready observations from this same cache.
+	if pod.Labels["managed"] != "true" || !readyForClaim(pod) {
 		return ctrl.Result{}, nil
 	}
 	envUID := pod.Labels[fv1.ENVIRONMENT_UID]

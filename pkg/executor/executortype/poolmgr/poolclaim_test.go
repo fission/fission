@@ -5,9 +5,11 @@
 package poolmgr
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -18,6 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
@@ -25,6 +29,9 @@ import (
 func TestPoolClaim(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ scenario, hash string }{
+		{"partial status", ""},
+		{"wrong status name", ""},
+		{"pending with old status", ""},
 		{"C1SingleClaim", ""},
 		{"C2SameIncarnation", ""},
 		{"wrong environment", "image"},
@@ -40,7 +47,7 @@ func TestPoolClaim(t *testing.T) {
 			warm := warmPod("warm", string(env.UID), apiv1.PodRunning, "true")
 			warm.UID, warm.ResourceVersion = "first", "1"
 			warm.Status.PodIP = "10.0.0.1"
-			warm.Status.ContainerStatuses = []apiv1.ContainerStatus{{Ready: true}}
+
 			if tc.hash != "" {
 				warm.Labels[fv1.POOL_OCI_IMAGE_HASH] = tc.hash
 			}
@@ -48,6 +55,15 @@ func TestPoolClaim(t *testing.T) {
 			fallback.Name, fallback.UID, fallback.ResourceVersion = "fallback", "other", "3"
 			current := warm.DeepCopy()
 			switch tc.scenario {
+			case "wrong status name":
+				warm.Status.ContainerStatuses[1].Name = "other"
+				current = warm.DeepCopy()
+			case "partial status":
+				warm.Status.ContainerStatuses = warm.Status.ContainerStatuses[:1]
+				current = warm.DeepCopy()
+			case "pending with old status":
+				warm.Status.Phase = apiv1.PodPending
+				current = warm.DeepCopy()
 			case "C1SingleClaim":
 				current.ResourceVersion = "2"
 				current.Labels["managed"] = "false"
@@ -97,4 +113,36 @@ func TestPoolClaim(t *testing.T) {
 			require.Equal(t, current.Labels, untouched.Labels)
 		})
 	}
+}
+
+func TestWarmPodCacheRetry(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := newTestEnv()
+		env.UID = "env"
+		pod := warmPod("warm", "env", apiv1.PodRunning, "true")
+		pod.UID = "warm"
+		pod.ResourceVersion = "1"
+		reads := 0
+		base, ok := crClientK8s(pod).(client.WithWatch)
+		require.True(t, ok)
+		cached := interceptor.NewClient(base, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+				reads++
+				if reads == 1 {
+					return apierrors.NewServiceUnavailable("cache unavailable")
+				}
+				return c.Get(ctx, k, o, opts...)
+			},
+		})
+		q := newReadyPodQueue("")
+		defer q.ShutDown()
+		q.AddAfter("default/warm", 0)
+		gp := &GenericPool{logger: logr.Discard(), env: env, fnNamespace: pod.Namespace, crClient: cached, kubernetesClient: k8sfake.NewSimpleClientset(pod.DeepCopy()), readyPodQueue: q, podReadyTimeout: time.Second}
+		key, chosen, err := gp.snapshot().choosePod(t.Context(), map[string]string{"managed": "false"})
+		require.NoError(t, err)
+		q.Done(key)
+		require.Equal(t, pod.UID, chosen.UID)
+		require.Equal(t, 2, reads)
+	})
 }
