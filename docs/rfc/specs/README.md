@@ -2568,6 +2568,7 @@ are **expected to fail** — each documents why a guard exists:
 - `toolalias-uid.cfg` reuses a deleted Function's entry and violates `SameFunction`.
 - `toolalias-alias.cfg` reuses another alias's entry and violates `SameAlias`.
 - `toolalias-withdraw.cfg` leaves an incompatible tool visible and violates `HideInvalid`.
+- `externalroute-replay.cfg` skips the initial list after API installation and violates `Clean`.
 - `externalroute-miss.cfg` drops the delayed add and violates `Clean`.
 - `externalroute-name.cfg` deletes by name alone and violates `Preserved`.
 - `externalroute-unguarded.cfg` removes a replacement and violates `Preserved`.

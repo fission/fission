@@ -86,11 +86,14 @@ They assume trusted writers in the router namespace.
 
 Deletes include the observed UID and resource version.
 The API server can therefore reject a stale delete after a replacement or relabel.
-The router watches Ingress objects with all three labels in the router namespace.
+The router watches Ingress objects and, when enabled, HTTPRoute metadata with all three labels in the router namespace.
 The chart already grants list and watch there.
 An absent cache entry needs no API call.
 A delayed add queues the owner again, including when the trigger has since disappeared.
-Gateway API remains optional and checks ownership with a direct read.
+The optional HTTPRoute watch starts without blocking router readiness.
+Until its initial sync, cleanup uses live reads unless the collection returned HTTP 404.
+The reflector retries with backoff and queues existing routes when the API becomes available.
+HTTPRoute cache hits and requested Gateway routes still use live reads to check ownership.
 
 The [cleanup model](specs/externalroute.tla) covers delayed observation and a replacement before deletion.
 It assumes eventual watch delivery and a stable trigger decision during cleanup.

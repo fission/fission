@@ -59,7 +59,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	hmacauth "github.com/fission/fission/pkg/auth/hmac"
@@ -107,7 +106,7 @@ func sliceWatchNamespaces() []string {
 // Fission's own objects.
 func routerCacheOptions(mode endpointSliceCacheMode) crcache.Options {
 	opts := crmanager.FissionCacheOptions()
-	ingresses, err := labels.Parse("triggerName,triggerNamespace,functionName")
+	ingresses, err := labels.Parse(routeLabelSelector)
 	utilruntime.Must(err)
 	opts.ByObject = map[client.Object]crcache.ByObject{
 		&networkingv1.Ingress{}: {Namespaces: map[string]crcache.Config{podNamespace: {}}, Label: ingresses},
@@ -769,7 +768,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// only when GATEWAY_API_ENABLED is set, so its RBAC is needed only when
 	// opted in. A trigger that requests a provider the router did not register
 	// gets no route object (and, in a later phase, a status Condition).
-	providers, err := buildRouteProviders(logger, kubeClient, restConfig, crMgr.GetCache())
+	providers, routeSources, err := buildRouteProviders(logger, kubeClient, restConfig, crMgr)
 	if err != nil {
 		return fmt.Errorf("error building route providers: %w", err)
 	}
@@ -784,7 +783,7 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	// router's own HTTPTrigger condition writes don't loop.
 	if err := controller.RegisterTenantScopedWithRawSources(crMgr, &fv1.HTTPTrigger{},
 		&httpTriggerReconciler{logger: logger.WithName("httptrigger_reconciler"), client: crMgr.GetClient(), ts: triggers, providers: providers},
-		"router-httptrigger", 0, []source.Source{ingressSource(crMgr)}, controller.GenerationOrUIDChanged()); err != nil {
+		"router-httptrigger", 0, routeSources, controller.GenerationOrUIDChanged()); err != nil {
 		return fmt.Errorf("error registering httptrigger reconciler: %w", err)
 	}
 	if err := controller.RegisterTenantScopedWithPredicates(crMgr, &fv1.Function{},

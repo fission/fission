@@ -11,13 +11,22 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/go-logr/logr"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
+	"k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -41,25 +50,32 @@ const (
 // path and RouteConfig.Provider == "ingress"); the gateway provider is added
 // only when GATEWAY_API_ENABLED is set, so the gateway.networking.k8s.io RBAC
 // is required only when an operator opts in.
-func buildRouteProviders(logger logr.Logger, kubeClient kubernetes.Interface, restConfig *rest.Config, cache client.Reader) ([]RouteProvider, error) {
+func buildRouteProviders(logger logr.Logger, kubeClient kubernetes.Interface, restConfig *rest.Config, mgr ctrl.Manager) ([]RouteProvider, []source.Source, error) {
 	ingress := newIngressRouteProvider(logger, kubeClient)
-	ingress.cache = cache
+	ingress.cache = mgr.GetCache()
+	sources := []source.Source{ingressSource(mgr)}
 	providers := []RouteProvider{ingress}
 
 	if enabled, _ := strconv.ParseBool(os.Getenv(envGatewayAPIEnabled)); enabled {
 		gwClient, err := crd.NewClientGeneratorWithRestConfig(restConfig).GetGatewayClient()
 		if err != nil {
-			return nil, fmt.Errorf("building gateway api client: %w", err)
+			return nil, nil, fmt.Errorf("building gateway api client: %w", err)
 		}
 		defaultRefs, err := parseDefaultParentRefs(os.Getenv(envGatewayDefaultParentRef))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		providers = append(providers, newGatewayRouteProvider(logger, gwClient, defaultRefs))
+		mc, err := metadata.NewForConfig(restConfig)
+		if err != nil {
+			return nil, nil, fmt.Errorf("building gateway metadata client: %w", err)
+		}
+		gw := newGatewayRouteProvider(logger, gwClient, defaultRefs)
+		providers = append(providers, gw)
+		sources = append(sources, gw.cleanupSource(mc))
 		logger.Info("gateway api route provider enabled", "defaultParentRefs", len(defaultRefs))
 	}
 
-	return providers, nil
+	return providers, sources, nil
 }
 
 // parseDefaultParentRefs parses the GATEWAY_DEFAULT_PARENTREF env value into a
@@ -88,6 +104,8 @@ func parseDefaultParentRefs(raw string) ([]gwapiv1.ParentReference, error) {
 // live in podNamespace (the router's namespace) and are named after the
 // trigger.
 type gatewayRouteProvider struct {
+	routes            cache.SharedIndexInformer
+	apiMissing        atomic.Bool
 	logger            logr.Logger
 	client            client.Client
 	namespace         string
@@ -155,7 +173,47 @@ func (p *gatewayRouteProvider) Reconcile(ctx context.Context, trigger *fv1.HTTPT
 	return nil
 }
 
+// The optional CRD may be installed after startup. A non-blocking source
+// lets the other routes start immediately. Initial and delayed adds both
+// requeue the trigger, including when it has already been deleted.
+func (p *gatewayRouteProvider) cleanupSource(mc metadata.Interface) source.Source {
+	gvr := schema.GroupVersion(gwapiv1.GroupVersion).WithResource("httproutes")
+	p.routes = metadatainformer.NewFilteredMetadataInformer(mc, gvr, p.namespace, 0, nil, func(opts *metav1.ListOptions) {
+		opts.LabelSelector = routeLabelSelector
+	}).Informer()
+	return source.Func(func(ctx context.Context, q workqueue.TypedRateLimitingInterface[ctrl.Request]) error {
+		if err := p.routes.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
+			// This request targets the collection, never an individual name.
+			// The reflector retries with backoff even when the API is absent.
+			missing := k8serrors.IsNotFound(err)
+			p.apiMissing.Store(missing)
+			if !missing {
+				cache.DefaultWatchErrorHandler(ctx, r, err)
+			}
+		}); err != nil {
+			return err
+		}
+		_, err := p.routes.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: func(obj any) {
+			if route, ok := obj.(*metav1.PartialObjectMetadata); ok {
+				enqueueRouteOwner(route, q)
+			}
+		}})
+		if err != nil {
+			return err
+		}
+		go p.routes.RunWithContext(ctx)
+		return nil
+	})
+}
+
 func (p *gatewayRouteProvider) DeleteForTrigger(ctx context.Context, key types.NamespacedName) error {
+	// Use metadata only to skip misses. Keep live ownership checks on hits
+	// and before initial sync unless the collection returned 404.
+	if p.routes != nil && (p.routes.HasSynced() || p.apiMissing.Load()) {
+		if _, found, err := p.routes.GetStore().GetByKey(p.namespace + "/" + key.Name); err == nil && !found {
+			return nil
+		}
+	}
 	obj := &gwapiv1.HTTPRoute{}
 	if err := p.client.Get(ctx, client.ObjectKey{Namespace: p.namespace, Name: key.Name}, obj); err != nil {
 		return client.IgnoreNotFound(err)
