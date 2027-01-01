@@ -55,6 +55,7 @@ The text after the colon names the expected violation.
 | [`specwrite.tla`](specwrite.tla) · [checks](specwrite.checks) | Spec update and Package build conflicts | CLI |
 | [`specprune.tla`](specprune.tla) · [checks](specprune.checks) | Spec adoption, prune selection and delete preconditions | CLI |
 | [`conditionwait.tla`](conditionwait.tla) · [checks](conditionwait.checks) | Condition waits during resource replacement and delayed readiness | CLI and executor |
+| [`readywrite.tla`](readywrite.tla) · [checks](readywrite.checks) | Executor readiness during a conflicting status update | Executor |
 | [`functionready.tla`](functionready.tla) · [checks](functionready.checks) | Function readiness during Package publication | Builder manager and executor |
 | [`buildrequest.tla`](buildrequest.tla) · [checks](buildrequest.checks) | Package request identity across retries and watches | CLI and builder manager |
 | [`pkgstatus.tla`](pkgstatus.tla) · [checks](pkgstatus.checks) | Package build requests and prebuilt status changes | CLI |
@@ -298,6 +299,13 @@ Six negative controls remove individual checks.
 The model allows one competing event and assumes fair polling and eventual status refresh.
 It excludes timeouts and API errors.
 `TestWaitOnObject`, `TestWaitOnExplicitStatus`, `TestFunctionReadyPackageFailure` and `TestWait_FunctionCondition` cover the corresponding implementation paths.
+
+The `readywrite` model follows a cached Function status write through one conflict and a live retry.
+A metadata change must still permit readiness.
+A package failure, deletion, replacement or generation change must stop the old callback.
+A callback for a different revision can publish independently while the first write is in flight.
+This model assumes a successful retry after one conflict.
+It excludes API outages and exhausted retry budgets.
 
 The `functionready` model starts with a Function ready for its previous generation.
 A concurrent edit conflicts with the reference update or the status write.
@@ -2523,6 +2531,10 @@ are **expected to fail** — each documents why a guard exists:
 - `pkgrollback-checkstart.cfg` starts a superseded rollout and violates `Current`.
 - `pkgrollback-checkfinish.cfg` commits a superseded revision and violates `Current`.
 - `pkgrollback-stabletarget.cfg` rolls a Function again after a status-only write and violates `Stable`.
+- `readywrite-version.cfg` accepts a stale status write and violates `OnlyServed`.
+- `readywrite-recheck.cfg` retries without checking ownership or package outcome and violates `OnlyServed`.
+- `readywrite-drop.cfg` discards a metadata conflict and violates `Recovered`.
+- `readywrite-key.cfg` groups different revisions and violates `Independent`.
 - `packageinit-version.cfg` accepts a stale write and violates `OwnerSafe`.
 - `packageinit-owner.cfg` ignores a takeover after retry and violates `OwnerSafe`.
 - `packageinit-skip.cfg` skips the missing baseline after an external status write and violates `FirstEdit`.

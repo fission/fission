@@ -1,0 +1,4 @@
+readywrite-version:OnlyServed
+readywrite-recheck:OnlyServed
+readywrite-drop:Recovered
+readywrite-key:Independent
