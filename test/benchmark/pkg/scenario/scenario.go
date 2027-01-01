@@ -21,6 +21,7 @@ import (
 	"time"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/test/benchmark/pkg/cluster"
 	"github.com/fission/fission/test/benchmark/pkg/harness"
 	"github.com/fission/fission/test/benchmark/pkg/loadgen"
 	"github.com/fission/fission/test/benchmark/pkg/report"
@@ -351,7 +352,7 @@ func runOne(ctx context.Context, env *harness.Env, s Scenario, scopeLabel string
 		_ = sc.CleanupDetached(ctx, 2*time.Minute)
 	}()
 
-	before, beforeOK := apiserverCalls(ctx, env)
+	before := apiSnapshot(ctx, env)
 	out, err := s.Run(ctx, sc)
 	out.Name = s.Name()
 	out.Tags = s.Tags()
@@ -360,34 +361,28 @@ func runOne(ctx context.Context, env *harness.Env, s Scenario, scopeLabel string
 		out.Skip = err.Error()
 	} else if err != nil {
 		out.Error = err.Error()
-	} else if beforeOK {
-		// after < before means a counter reset (component restart) — drop the
-		// sample rather than report a bogus delta.
-		if after, afterOK := apiserverCalls(ctx, env); afterOK && after >= before {
-			out.Add("apiserver_calls", "count", report.Lower, after-before)
+	} else if before != nil {
+		after := apiSnapshot(ctx, env)
+		if delta, ok := after.Delta(before); ok {
+			out.Add("apiserver_calls", "count", report.Lower, delta)
+		} else if after != nil {
+			fmt.Fprintf(os.Stderr, "warning: %s: incomparable API counters, omitting apiserver_calls\n", scopeLabel)
 		}
 	}
 	res = out
 	return res
 }
 
-// apiserverCalls sums the control-plane components' client-side apiserver
-// request counters. rest_client_requests_total is registered by
-// controller-runtime's metrics registry in every fission binary, so a
-// before/after delta attributes a scenario's apiserver traffic to Fission —
-// something apiserver_request_total (which has no user-agent label) cannot.
-// Prometheus scrapes on an interval, so the delta trails by up to one scrape;
-// treat it as an attribution signal for A/B comparisons, not an exact count.
-func apiserverCalls(ctx context.Context, env *harness.Env) (float64, bool) {
-	if !env.Capturer.PrometheusEnabled() {
-		return 0, false
+func apiSnapshot(ctx context.Context, env *harness.Env) cluster.APICounters {
+	if !env.APICallCounts {
+		return nil
 	}
-	q := fmt.Sprintf(`sum(rest_client_requests_total{namespace=%q})`, env.FissionNamespace())
-	v, found, err := env.Capturer.QueryInstant(ctx, q)
-	if err != nil || !found {
-		return 0, false
+	counters, err := cluster.ReadAPICounters(ctx, env.Clients.Kube, env.FissionNamespace())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: omitting apiserver_calls: %v\n", err)
+		return nil
 	}
-	return v, true
+	return counters
 }
 
 func isSkip(err error) bool {

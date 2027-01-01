@@ -100,9 +100,25 @@ export PYTHON_RUNTIME_IMAGE=ghcr.io/fission/python-env   # scenarios skip if the
 ./fission-benchmark run \
   --tags smoke --duration 15s --warmup 5s --concurrency 20 \
   --router-url http://127.0.0.1:8888 \
+  --api-call-counts \
   --prometheus-url http://127.0.0.1:9090 \
   --out results.json
 ```
+
+Use `--api-call-counts` to include `apiserver_calls`.
+The benchmark workflow enables this option.
+It requires permission to list pods and get `pods/proxy` in the Fission namespace.
+The harness reads `/metrics` on port 8080 of each router, executor and buildermgr pod before and after each scenario.
+It compares `rest_client_requests_total` per pod and checks process start times.
+A missing component, failed read, restart, changed pod set or counter reset omits the count and prints a warning.
+A valid zero remains zero.
+The measurement includes background work in these processes.
+The reads are sequential and each snapshot has a five-second timeout.
+
+Earlier reports used the latest Prometheus scrapes.
+A short scenario could get a zero count or include a previous scenario's requests.
+Use direct measurements for both sides of a comparison.
+`--prometheus-url` alone still enables the other Prometheus metrics.
 
 The harness reads the router-internal HMAC secret from the `fission-internal-auth` Secret automatically (or `FISSION_INTERNAL_AUTH_SECRET`); the public-router data path needs no signing.
 Each scenario runs in its own dedicated set of resources and cleans them up afterwards, even on failure.

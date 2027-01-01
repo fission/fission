@@ -9,6 +9,7 @@ The text after the colon names the expected violation.
 
 | Spec | Models | For |
 |------|--------|-----|
+| [`benchcalls.tla`](benchcalls.tla) · [checks](benchcalls.checks) | API call counts across process restarts and stale scrapes | RFC-0020 benchmarks |
 | [`benchrun.tla`](benchrun.tla) · [checks](benchrun.checks) | Scenario deadlines, cancellation and checkpoint replacement | RFC-0020 benchmarks |
 | [`webhookcert.tla`](webhookcert.tla) · [checks](webhookcert.checks) | Webhook certificate reuse and independent reloads | RFC-0028 Helm upgrades |
 | [`queue.tla`](queue.tla) · [checks](queue.checks) | Queue lease/settle lifecycle: visibility timeout, re-lease, epoch-guarded ack/nack | RFC-0021 `Queue`, RFC-0024 dispatcher |
@@ -248,6 +249,12 @@ See `TestFunctionCacheMiss`, `TestFunctionCleanupRetry`, `TestFunctionDeleteAfte
 `TestFunctionFinalizerReplacement` and `TestFunctionFinalizerDrain`.
 
 ## Benchmark progress
+
+`benchcalls` checks two pods with independent counters and process identities.
+The model assumes monotonic counters within each process and a direct read at each boundary.
+Its negative controls sum before checking identity, reuse a cached sample or omit a valid count.
+`TestReadAPICounters` and `TestAPICountersDelta` check the pod proxy and comparison rules.
+The model excludes concurrent background traffic and the time between individual pod reads.
 
 `benchrun` models three scenarios so a crash can interrupt replacement of the first checkpoint.
 The negative checks truncate the previous snapshot, accept a late sample or start work after observing parent cancellation.

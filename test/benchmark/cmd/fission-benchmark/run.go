@@ -22,6 +22,7 @@ import (
 func runCmd() *cobra.Command {
 	var (
 		scenariosCSV, tagsCSV                       string
+		apiCallCounts                               bool
 		kubeconfig, fissionNS, workNS               string
 		routerURL, routerInternalURL, prometheusURL string
 		pprofCSV, artifactDir, configPath, outPath  string
@@ -84,6 +85,7 @@ func runCmd() *cobra.Command {
 				RouterURL:         routerURL,
 				RouterInternalURL: routerInternalURL,
 				PrometheusURL:     prometheusURL,
+				APICallCounts:     apiCallCounts,
 				PprofTargets:      parsePprofTargets(pprofCSV),
 				ArtifactDir:       artifactDir,
 				RunID:             runID,
@@ -120,6 +122,7 @@ func runCmd() *cobra.Command {
 	f.StringVar(&workNS, "namespace", "default", "namespace for benchmark resources")
 	f.StringVar(&routerURL, "router-url", "http://127.0.0.1:8888", "public router base URL")
 	f.StringVar(&routerInternalURL, "router-internal-url", "http://127.0.0.1:8889", "router internal listener base URL")
+	f.BoolVar(&apiCallCounts, "api-call-counts", false, "read router, executor and buildermgr metrics via the Kubernetes pod proxy at scenario boundaries")
 	f.StringVar(&prometheusURL, "prometheus-url", "", "Prometheus base URL for server-side capture (optional)")
 	f.StringVar(&pprofCSV, "pprof", "", "pprof targets, e.g. router=http://127.0.0.1:6060,executor=http://127.0.0.1:6061")
 	f.StringVar(&artifactDir, "artifact-dir", "", "directory for pprof/range-query dumps (optional)")

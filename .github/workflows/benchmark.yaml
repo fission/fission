@@ -326,8 +326,8 @@ jobs:
           forward svc/prometheus-operated 9090:9090 -n monitoring >/tmp/pf-prom.log 2>&1 &
           rpod=$(kubectl get pods -n fission -l svc=router -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
           epod=$(kubectl get pods -n fission -l svc=executor -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-          [ -n "$rpod" ] && forward pod/$rpod 6060:6060 -n fission >/tmp/pf-rpprof.log 2>&1 &
-          [ -n "$epod" ] && forward pod/$epod 6061:6060 -n fission >/tmp/pf-epprof.log 2>&1 &
+          [ -n "$rpod" ] && forward "pod/$rpod" 6060:6060 -n fission >/tmp/pf-rpprof.log 2>&1 &
+          [ -n "$epod" ] && forward "pod/$epod" 6061:6060 -n fission >/tmp/pf-epprof.log 2>&1 &
           trap "kill %1 %2 %3 %4 2>/dev/null || true" EXIT
 
           # Public load via the existing NodePort, as in the upgrade job.
@@ -346,6 +346,7 @@ jobs:
             --config config/scenarios.default.yaml \
             --router-url "$router_url" \
             --router-internal-url http://127.0.0.1:8889 \
+            --api-call-counts \
             --prometheus-url http://127.0.0.1:9090 \
             --pprof "router=http://127.0.0.1:6060,executor=http://127.0.0.1:6061" \
             --artifact-dir "$GITHUB_WORKSPACE/bench-artifacts" \
