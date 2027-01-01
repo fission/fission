@@ -7,6 +7,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"math"
 	"time"
@@ -18,8 +19,14 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
+type requestSeries struct {
+	method, code, otherLabels string
+}
+
 type processCounters struct {
-	start, calls float64
+	component string
+	start     float64
+	calls     map[requestSeries]float64
 }
 
 // APICounters records the client-go counters for each measured process.
@@ -51,6 +58,7 @@ func ReadAPICounters(ctx context.Context, kube kubernetes.Interface, namespace s
 		if err != nil {
 			return nil, fmt.Errorf("metrics from %s: %w", pod.Name, err)
 		}
+		counters.component = pod.Labels["svc"]
 		snapshot[pod.UID] = counters
 		delete(missing, pod.Labels["svc"])
 	}
@@ -71,7 +79,7 @@ func parseCounters(raw []byte) (processCounters, error) {
 	if len(start) != 1 || len(requests) == 0 {
 		return processCounters{}, fmt.Errorf("missing process start or request counters")
 	}
-	c := processCounters{start: start[0].GetGauge().GetValue()}
+	c := processCounters{start: start[0].GetGauge().GetValue(), calls: make(map[requestSeries]float64, len(requests))}
 	if !(c.start > 0) || math.IsInf(c.start, 0) {
 		return processCounters{}, fmt.Errorf("invalid process start time")
 	}
@@ -81,24 +89,63 @@ func parseCounters(raw []byte) (processCounters, error) {
 		if counter == nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 			return processCounters{}, fmt.Errorf("invalid request counter")
 		}
-		c.calls += v
+		labels := make(map[string]string)
+		for _, pair := range sample.GetLabel() {
+			labels[pair.GetName()] = pair.GetValue()
+		}
+		key := requestSeries{method: labels["method"], code: labels["code"]}
+		delete(labels, "method")
+		delete(labels, "code")
+		// Host and any future labels distinguish counters even when method
+		// and status match. Keep their values out of the diagnostic log.
+		encoded, err := json.Marshal(labels, json.Deterministic(true))
+		if err != nil {
+			return processCounters{}, fmt.Errorf("encode counter labels: %w", err)
+		}
+		key.otherLabels = string(encoded)
+		if _, exists := c.calls[key]; exists {
+			return processCounters{}, fmt.Errorf("duplicate request counter")
+		}
+		c.calls[key] = v
 	}
 	return c, nil
 }
 
-// Delta rejects changed membership, process restarts and counter resets
-// before summing. Growth on another pod could mask a reset after summing.
+// Delta returns the total number of requests across comparable snapshots.
 func (after APICounters) Delta(before APICounters) (float64, bool) {
+	total, _, ok := after.Breakdown(before)
+	return total, ok
+}
+
+// Breakdown checks every existing series before combining hosts and replicas.
+// A new series starts at zero. A missing or decreasing series makes the
+// measurement unreliable even when other counters on that pod grew.
+func (after APICounters) Breakdown(before APICounters) (float64, map[string]float64, bool) {
 	if len(before) == 0 || len(after) != len(before) {
-		return 0, false
+		return 0, nil, false
 	}
 	var total float64
+	byOperation := make(map[string]float64)
 	for uid, a := range after {
 		b, ok := before[uid]
-		if !ok || a.start != b.start || a.calls < b.calls {
-			return 0, false
+		if !ok || a.start != b.start || a.component != b.component {
+			return 0, nil, false
 		}
-		total += a.calls - b.calls
+		for key, old := range b.calls {
+			if current, exists := a.calls[key]; !exists || current < old {
+				return 0, nil, false
+			}
+		}
+		for key, current := range a.calls {
+			diff := current - b.calls[key]
+			if diff != 0 {
+				byOperation[a.component+"/"+key.method+"/"+key.code] += diff
+				total += diff
+			}
+		}
 	}
-	return total, !math.IsNaN(total) && !math.IsInf(total, 0)
+	if math.IsNaN(total) || math.IsInf(total, 0) {
+		return 0, nil, false
+	}
+	return total, byOperation, true
 }

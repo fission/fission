@@ -265,9 +265,11 @@ See `TestFunctionCacheMiss`, `TestFunctionCleanupRetry`, `TestFunctionDeleteAfte
 ## Benchmark progress
 
 `benchcalls` checks two pods with independent counters and process identities.
-The model assumes monotonic counters within each process and a direct read at each boundary.
-Its negative controls sum before checking identity, reuse a cached sample or omit a valid count.
-`TestReadAPICounters` and `TestAPICountersDelta` check the pod proxy and comparison rules.
+Each series present at the first read must still exist and must not decrease.
+A new series contributes its full value.
+The model assumes direct reads at both boundaries.
+The negative controls sum across pods or within a pod too early, ignore new series, reuse a cached sample or omit a valid count.
+`TestReadAPICounters`, `TestAPICounterSeries` and `TestAPICountersDelta` check the pod proxy and comparison rules.
 The model excludes concurrent background traffic and the time between individual pod reads.
 
 `benchsetup` models one literal package with a persisted or controller-supplied status.
