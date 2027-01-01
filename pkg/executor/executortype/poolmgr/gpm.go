@@ -1023,7 +1023,7 @@ func (gpm *GenericPoolManager) handleGetPool(req *request) {
 		// Publish the pool's readyPodQueue so the Pod reconciler can feed it
 		// warm pods. Keyed by pool key, read lock-free from the reconciler.
 		gpm.readyPodQueues.Store(key, pool.readyPodQueue)
-		// Seed the queue with already-Running warm pods. The reconciler only
+		// Seed the queue with pods that are ready. The reconciler only
 		// sees pods that change after the queue is published, so existing pods
 		// (executor restart, or adopting an existing pool deployment) would
 		// otherwise never be enqueued — mirrors the old informer's list-on-sync.
@@ -1160,29 +1160,19 @@ func (gpm *GenericPoolManager) processReplicaSet(ctx context.Context, rs *appsv1
 	return gpm.poolPodC.processRS(ctx, rs)
 }
 
-// readyPodEnqueueDelay debounces a warm pod's entry into its readyPodQueue.
-// The 2021-era value was 100ms (#1890, an informer-settle guard with no stated
-// derivation); today choosePod re-reads the pod from the cache and claims it
-// with a verified relabel patch, and a pod dequeued too early lands on the
-// not-ready requeue path (expoDelay backoff) and self-corrects — so the delay
-// only needs to cover the common cache-settle case, not guarantee it. Every
-// 10ms here is 10ms of pool-refill latency added to each queued cold start
-// once the pool is exhausted (visible in the cold-burst benchmark scenarios).
-const readyPodEnqueueDelay = 10 * time.Millisecond
-
 // enqueueReadyPod adds a warm pod's key to its pool's readyPodQueue (looked up
 // by pool key — env UID, plus image hash for per-image pools). Driven by the
 // readyPod reconciler. A pool that no longer exists (race with destroy) is
 // simply skipped — its queue is gone and choosePod won't run.
 func (gpm *GenericPoolManager) enqueueReadyPod(queueKey, podKey string) {
 	if q, ok := gpm.readyPodQueues.Load(queueKey); ok {
-		q.(*readyPodQueue).AddAfter(podKey, readyPodEnqueueDelay)
+		q.(*readyPodQueue).AddAfter(podKey, 0)
 	}
 }
 
-// seedReadyPodQueue enqueues an environment's already-Running warm pods into a
+// seedReadyPodQueue enqueues an environment's ready pods into a
 // freshly-published readyPodQueue, so choosePod isn't left blocked on an empty
-// queue when pods were Running before the queue existed (executor restart, or
+// queue when pods were ready before the queue existed (executor restart, or
 // adopting an existing pool deployment). The readyPodQueue dedups, so any overlap
 // with the reconciler's own events is harmless. imageHash scopes the seed to
 // one pool's pods: per-image pools select on their POOL_OCI_IMAGE_HASH label;
@@ -1219,14 +1209,14 @@ func (gpm *GenericPoolManager) seedReadyPodQueue(ctx context.Context, env *fv1.E
 	}
 	for i := range podList.Items {
 		pod := &podList.Items[i]
-		if pod.Status.Phase != apiv1.PodRunning {
+		if !readyForClaim(pod) {
 			continue
 		}
 		key, err := k8sCache.MetaNamespaceKeyFunc(pod)
 		if err != nil {
 			continue
 		}
-		queue.AddAfter(key, readyPodEnqueueDelay)
+		queue.AddAfter(key, 0)
 	}
 }
 

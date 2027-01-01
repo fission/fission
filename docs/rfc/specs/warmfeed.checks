@@ -1,0 +1,4 @@
+warmfeed-seed:Reachable
+warmfeed-watch:Reachable
+warmfeed-dirty:Reachable
+warmfeed-stale:SafeClaim

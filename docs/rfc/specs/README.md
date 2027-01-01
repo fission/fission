@@ -67,6 +67,7 @@ The text after the colon names the expected violation.
 | [`imageadoption.tla`](imageadoption.tla) · [checks](imageadoption.checks) | Idle image Deployments after executor restart | RFC-0012 pool manager |
 | [`poolownership.tla`](poolownership.tla) · [checks](poolownership.checks) | Warm pod selection and idle OCI pool cleanup | Pool manager |
 | [`poolclaim.tla`](poolclaim.tla) · [checks](poolclaim.checks) | Competing exclusive pod claims under informer lag and name reuse | Pool manager |
+| [`warmfeed.tla`](warmfeed.tla) · [checks](warmfeed.checks) | Warm pod readiness before and after queue registration | Pool manager |
 | [`readyqueue.tla`](readyqueue.tla) · [checks](readyqueue.checks) | Warm pod queue notification, cancellation and exclusive consumption | Pool manager |
 | [`mqdirect.tla`](mqdirect.tla) · [checks](mqdirect.checks) | [Direct function responses and retries](mq.md#direct-delivery) | Kafka and statestore |
 | [`mqreply.tla`](mqreply.tla) · [checks](mqreply.checks) | [Response size, completeness and settlement](mq.md#response-topics) | Kafka and statestore |
@@ -397,6 +398,14 @@ A failed list preserves all candidates.
 The model assumes one visible pod, a consistent scan and expired idle windows.
 It excludes informer lag during a scan and concurrent claims after the read.
 See `poolclaim` for the patch version check and `TestPoolClaim` and `TestReapSharedImage` for the Go tests.
+
+The `warmfeed` model follows a pod through a partial status report, readiness and one possible regression.
+The queue can start before or after the first ready event.
+A worker must recheck the pod before claiming it.
+If readiness returns while the worker rejects a stale key, the queue must deliver the key again.
+The model assumes successful cache reads, eventual watch delivery and a pod that becomes stable.
+It treats a successful versioned claim as atomic.
+`TestWarmPodDelivery` and `TestPoolClaim` cover the corresponding Go paths.
 
 ## Retiring a version
 
@@ -2298,6 +2307,10 @@ are **expected to fail** — each documents why a guard exists:
 - `poolownership-error.cfg` treats a failed list as empty and violates `KeepUncertain`.
 - `poolclaim-double.cfg` lets two readers claim one warm pod and violates `C1SingleClaim`.
 - `poolclaim-stale.cfg` lets a stale patch claim a replacement pod and violates `C2SameIncarnation`.
+- `warmfeed-seed.cfg` misses a ready pod at startup and violates `Reachable`.
+- `warmfeed-watch.cfg` drops the readiness transition and violates `Reachable`.
+- `warmfeed-dirty.cfg` loses an event during rejection and violates `Reachable`.
+- `warmfeed-stale.cfg` accepts a stale key after readiness regresses and violates `SafeClaim`.
 - `readyqueue-blocking.cfg` waits for a pod after cancellation and violates `Q1Cancelable`.
 - `readyqueue-cancel.cfg` loses the signal when its owner cancels and violates `Q2Reachable`.
 - `readyqueue-batch.cfg` leaves the second queued key unreachable and violates `Q2Reachable`.

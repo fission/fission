@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -82,6 +83,20 @@ func (gp poolSnapshot) ownsWarmPod(pod *apiv1.Pod) bool {
 		hash == gp.ociImageHash && hasHash == (gp.ociImageHash != "")
 }
 
+// A Running pod can still be missing the fetcher's status. Check each
+// regular container by name because the status list can arrive out of order.
+func readyForClaim(pod *apiv1.Pod) bool {
+	if pod.Status.Phase != apiv1.PodRunning || !utils.IsReadyPod(pod) || len(pod.Spec.Containers) != len(pod.Status.ContainerStatuses) {
+		return false
+	}
+	for _, container := range pod.Spec.Containers {
+		if !slices.ContainsFunc(pod.Status.ContainerStatuses, func(status apiv1.ContainerStatus) bool { return status.Name == container.Name }) {
+			return false
+		}
+	}
+	return true
+}
+
 // choosePod picks a ready pod from the pool and relabels it, waiting if necessary.
 // returns the key and pod API object.
 func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]string) (string, *apiv1.Pod, error) {
@@ -96,7 +111,7 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 	}
 	waitCtx, cancel := context.WithDeadline(ctx, podTimeout)
 	defer cancel()
-	expoDelay := 100 * time.Millisecond
+	retryDelay := 100 * time.Millisecond
 	logger := otelUtils.LoggerWithTraceID(ctx, gp.logger)
 	// The executor Manager cache is synced before the API server serves, so no
 	// per-pool cache-sync wait is needed here anymore.
@@ -120,10 +135,13 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 				gp.readyPodQueue.AddAfter(key, 0)
 				return "", nil, ctx.Err()
 			}
-			// Not in the cache (e.g. already specialized and relabelled out of the
-			// poolmgr-managed set, or deleted): skip this stale key.
-			logger.V(1).Info("ready pod not found in cache; skipping", "key", key, "err", err)
 			gp.readyPodQueue.Done(key)
+			if !apierrors.IsNotFound(err) {
+				// A transient cache error need not cause another pod event.
+				logger.Error(err, "failed to read warm pod", "key", key)
+				gp.readyPodQueue.AddAfter(key, retryDelay)
+				retryDelay = min(2*retryDelay, time.Second)
+			}
 			continue
 		}
 		if !gp.ownsWarmPod(pod) {
@@ -131,35 +149,10 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			gp.readyPodQueue.Done(key)
 			continue
 		}
-		if utils.IsPodTerminated(pod) {
-			logger.Error(nil, "pod is terminated", "key", key)
+		if !readyForClaim(pod) {
+			// Readiness can regress after enqueue. The next ready event
+			// adds the key again, even if it arrives before Done.
 			gp.readyPodQueue.Done(key)
-			continue
-		}
-		if !utils.IsReadyPod(pod) {
-			// Normal transient: the generic pod is still warming up. It is
-			// requeued with exponential backoff and re-checked, so this is an
-			// expected retry, not an error (it was logged at Error with a nil
-			// error, which flooded the executor log during pool warm-up).
-			//
-			// Distinguish "no container statuses yet" (the race that causes
-			// fetcher i/o timeouts — kubelet has not reported container status
-			// so the fetcher HTTP server may not be listening) from "container
-			// reported but not Ready" (normal warmup) so the log line is
-			// actionable when debugging.
-			if len(pod.Status.ContainerStatuses) == 0 {
-				logger.Info("pod not ready: containerStatuses empty (kubelet has not reported yet)",
-					"key", key, "pod", pod.Name, "podIP", pod.Status.PodIP,
-					"phase", pod.Status.Phase, "delay", expoDelay)
-			} else {
-				ready, total := utils.PodContainerReadyStatus(pod)
-				logger.V(1).Info("pod not ready, pod will be checked again",
-					"key", key, "delay", expoDelay,
-					"readyContainers", ready, "totalContainers", total)
-			}
-			gp.readyPodQueue.Done(key)
-			gp.readyPodQueue.AddAfter(key, expoDelay)
-			expoDelay *= 2
 			continue
 		}
 		chosenPod := pod.DeepCopy()
@@ -189,13 +182,13 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				// ending retry loop when the request canceled
 				gp.readyPodQueue.Done(key)
-				gp.readyPodQueue.AddAfter(key, expoDelay)
+				gp.readyPodQueue.AddAfter(key, retryDelay)
 				return "", nil, fmt.Errorf("failed to relabel pod: %w", err)
 			} else if err != nil {
-				logger.Error(err, "failed to relabel pod", "pod", chosenPod.Name, "delay", expoDelay)
+				logger.Error(err, "failed to relabel pod", "pod", chosenPod.Name, "delay", retryDelay)
 				gp.readyPodQueue.Done(key)
-				gp.readyPodQueue.AddAfter(key, expoDelay)
-				expoDelay *= 2
+				gp.readyPodQueue.AddAfter(key, retryDelay)
+				retryDelay = min(2*retryDelay, time.Second)
 				continue
 			}
 			otelUtils.SpanTrackEvent(ctx, "podRelabel", otelUtils.GetAttributesForPod(chosenPod)...)
@@ -206,7 +199,7 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			for k, v := range newLabels {
 				if newPod.Labels[k] != v {
 					gp.readyPodQueue.Done(key)
-					gp.readyPodQueue.AddAfter(key, expoDelay)
+					gp.readyPodQueue.AddAfter(key, retryDelay)
 					return "", nil, fmt.Errorf("value of necessary labels '%s' mismatch: want '%s', get '%v'",
 						k, v, newPod.Labels[k])
 				}
@@ -214,7 +207,7 @@ func (gp poolSnapshot) choosePod(ctx context.Context, newLabels map[string]strin
 			for k, v := range annotations {
 				if newPod.Annotations[k] != v {
 					gp.readyPodQueue.Done(key)
-					gp.readyPodQueue.AddAfter(key, expoDelay)
+					gp.readyPodQueue.AddAfter(key, retryDelay)
 					return "", nil, fmt.Errorf("value of necessary annotations '%s' mismatch: want '%s', get '%v'",
 						k, v, newPod.Annotations[k])
 				}
