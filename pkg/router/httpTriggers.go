@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -446,11 +447,10 @@ func triggerConfigError(trigger *fv1.HTTPTrigger) (reason string, err error) {
 // install; status=False with reason=MuxBuildFailed when buildMuxes errors
 // out, so users polling conditions don't see a stale True after a failure.
 //
-// Fast-path: the trigger snapshot from the informer is checked against
-// the desired condition; we only Get + UpdateStatus when this trigger
-// would actually transition (matches the user's "key transitions only"
-// expectation). The incremental apply path runs on every reconciled
-// trigger/function event, so the fast path is what keeps API traffic bounded.
+// A mux result belongs to the trigger UID and generation that produced it.
+// Use its cached resource version for the first patch. After a conflict,
+// read directly so retries can preserve other writers' conditions without
+// certifying a newer route with the result of an older evaluation.
 func (ts *HTTPTriggerSet) markTriggerCondition(ctx context.Context, trigger *fv1.HTTPTrigger, status metav1.ConditionStatus, reason, admittedMessage, readyMessage string) {
 	if ts.routeTable != nil && !ts.routeTable.AdmitsNamespace(trigger.Namespace) {
 		return
@@ -470,24 +470,37 @@ func (ts *HTTPTriggerSet) markTriggerCondition(ctx context.Context, trigger *fv1
 		Type: fv1.HTTPTriggerConditionReady, Status: status,
 		ObservedGeneration: trigger.Generation, Reason: reason, Message: readyMessage,
 	}
-	if conditions.IsAt(trigger.Status.Conditions, wantAdmitted) &&
-		conditions.IsAt(trigger.Status.Conditions, wantReady) {
-		return
-	}
-	cur, err := ts.fissionClient.CoreV1().HTTPTriggers(trigger.Namespace).Get(ctx, trigger.Name, metav1.GetOptions{})
-	if err != nil {
-		ts.logger.V(1).Info("httptrigger status: get failed", "name", trigger.Name, "namespace", trigger.Namespace, "error", err)
-		return
-	}
-	wantAdmitted.ObservedGeneration = cur.Generation
-	wantReady.ObservedGeneration = cur.Generation
-	if conditions.IsAt(cur.Status.Conditions, wantAdmitted) &&
-		conditions.IsAt(cur.Status.Conditions, wantReady) {
-		return
-	}
-	conditions.Set(&cur.Status.Conditions, wantAdmitted)
-	conditions.Set(&cur.Status.Conditions, wantReady)
-	if _, err := ts.fissionClient.CoreV1().HTTPTriggers(trigger.Namespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
-		ts.logger.V(1).Info("httptrigger status: update failed", "name", trigger.Name, "namespace", trigger.Namespace, "error", err)
+	triggers := ts.fissionClient.CoreV1().HTTPTriggers(trigger.Namespace)
+	cur := trigger
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if cur == nil {
+			live, err := triggers.Get(ctx, trigger.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			cur = live
+		}
+		if cur.UID != trigger.UID || cur.Generation != trigger.Generation || cur.DeletionTimestamp != nil {
+			return nil
+		}
+		if conditions.IsAt(cur.Status.Conditions, wantAdmitted) && conditions.IsAt(cur.Status.Conditions, wantReady) {
+			return nil
+		}
+
+		base := &fv1.HTTPTrigger{ResourceVersion: cur.ResourceVersion, Status: cur.Status}
+		next := base.DeepCopy()
+		conditions.Set(&next.Status.Conditions, wantAdmitted)
+		conditions.Set(&next.Status.Conditions, wantReady)
+		patch := client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})
+		data, err := patch.Data(next)
+		if err != nil {
+			return err
+		}
+		cur = nil
+		_, err = triggers.Patch(ctx, trigger.Name, patch.Type(), data, metav1.PatchOptions{}, "status")
+		return err
+	})
+	if err != nil && !kerrors.IsNotFound(err) {
+		ts.logger.V(1).Info("httptrigger status: patch failed", "name", trigger.Name, "namespace", trigger.Namespace, "error", err)
 	}
 }

@@ -1,0 +1,6 @@
+triggerstatus-uid:Current
+triggerstatus-generation:Current
+triggerstatus-delete:Current
+triggerstatus-blind:Preserve
+triggerstatus-overwrite:Preserve
+triggerstatus-drop:Retry
