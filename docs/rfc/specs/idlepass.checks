@@ -1,0 +1,5 @@
+idlepass-eager:Demand
+idlepass-partial:Authorized
+idlepass-foreign:Authorized
+idlepass-first:Complete
+idlepass-retain:Released

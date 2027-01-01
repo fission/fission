@@ -64,6 +64,7 @@ type fakeStrategy struct {
 	execType fv1.ExecutorType
 	idle     []*fscache.FuncSvc
 	prepErr  error
+	prepares int
 
 	mu     sync.Mutex
 	reaped []string
@@ -73,7 +74,10 @@ func (f *fakeStrategy) Name() string                          { return "fake" }
 func (f *fakeStrategy) ExecutorType() fv1.ExecutorType        { return f.execType }
 func (f *fakeStrategy) Interval() time.Duration               { return time.Hour }
 func (f *fakeStrategy) ListIdle() ([]*fscache.FuncSvc, error) { return f.idle, nil }
-func (f *fakeStrategy) Prepare(_ context.Context) error       { return f.prepErr }
+func (f *fakeStrategy) Prepare(_ context.Context) error {
+	f.prepares++
+	return f.prepErr
+}
 func (f *fakeStrategy) Reap(_ context.Context, fsvc *fscache.FuncSvc) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -115,6 +119,63 @@ func TestReapLag(t *testing.T) {
 	}
 }
 
+func TestEmptyPoolReap(t *testing.T) {
+	t.Parallel()
+	fc := fscache.MakeFunctionServiceCache(logr.Discard())
+	api := fissionfake.NewClientset()
+	kube := k8sfake.NewSimpleClientset()
+	s := NewPoolDeleteStrategy(logr.Discard(), api, fc, kube, time.Minute, time.Second, false, nil)
+	NewReaper(logr.Discard(), s).reapOnce(t.Context(), s)
+	assert.Empty(t, api.Actions())
+	assert.Empty(t, kube.Actions())
+}
+
+func TestPoolPassReleasesSnapshot(t *testing.T) {
+	t.Parallel()
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%t", fail), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				fc := fscache.MakeFunctionServiceCache(logr.Discard())
+				api := fissionfake.NewClientset()
+				kube := k8sfake.NewSimpleClientset()
+				if fail {
+					kube.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+						return true, nil, assert.AnError
+					})
+				}
+				s := NewPoolDeleteStrategy(logr.Discard(), api, fc, kube, time.Minute, time.Second, false, nil)
+				svc := fsvc("pod", fv1.ExecutorTypePoolmgr)
+				svc.Environment = &fv1.Environment{}
+				fc.AddUnreservedFunc(t.Context(), *svc, 1, 0)
+				fc.MarkAvailable(crd.CacheKeyUGFromMeta(svc.Function), svc.Address)
+				synctest.Sleep(idleListAge + time.Second)
+				NewReaper(logr.Discard(), s).reapOnce(t.Context(), s)
+				require.NotEmpty(t, kube.Actions())
+				assert.Nil(t, s.envUIDs)
+				assert.Nil(t, s.fnByUID)
+				assert.Nil(t, s.provisionedPods)
+			})
+		})
+	}
+}
+
+func TestReaperCandidatePasses(t *testing.T) {
+	t.Parallel()
+	s := &fakeStrategy{execType: fv1.ExecutorTypeNewdeploy}
+	r := NewReaper(logr.Discard(), s)
+	s.idle = []*fscache.FuncSvc{fsvc("pool", fv1.ExecutorTypePoolmgr)}
+	r.reapOnce(t.Context(), s)
+	assert.Zero(t, s.prepares)
+	s.idle = append(s.idle, fsvc("first", s.execType))
+	r.reapOnce(t.Context(), s)
+	assert.Equal(t, 1, s.prepares)
+	s.prepErr = assert.AnError
+	r.reapOnce(t.Context(), s)
+	assert.Equal(t, 2, s.prepares)
+	assert.Equal(t, []string{"first"}, s.reaped)
+}
+
 func TestReaperReapOnce_FiltersByExecutorType(t *testing.T) {
 	t.Parallel()
 	s := &fakeStrategy{
@@ -130,6 +191,7 @@ func TestReaperReapOnce_FiltersByExecutorType(t *testing.T) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	assert.Equal(t, 1, s.prepares)
 	sort.Strings(s.reaped)
 	assert.Equal(t, []string{"nd1", "nd2"}, s.reaped, "only matching executor type is reaped")
 }
@@ -624,7 +686,16 @@ func TestReaperMetrics(t *testing.T) {
 			fscache.MakeFunctionServiceCache(logr.Discard()), k8sfake.NewSimpleClientset(),
 			2*time.Minute, 5*time.Second, true)
 
-		NewReaper(logr.Discard(), s).reapOnce(t.Context(), s)
+		r := NewReaper(logr.Discard(), s)
+		r.reapOnce(t.Context(), s)
+		assert.Empty(t, fc.Actions())
+		assert.InDelta(t, before, sampleCount(errs, prepareFail), 0.001)
+		synctest.Test(t, func(t *testing.T) {
+			_, err := s.fsCache.Add(*newFsvc())
+			require.NoError(t, err)
+			synctest.Sleep(idleListAge + time.Second)
+			r.reapOnce(t.Context(), s)
+		})
 		assert.InDelta(t, before+1, sampleCount(errs, prepareFail), 0.001,
 			"a Prepare failure must increment the error counter at stage=prepare")
 	})
