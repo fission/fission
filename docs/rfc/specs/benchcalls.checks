@@ -1,3 +1,5 @@
 benchcalls-sum:Comparable
 benchcalls-cached:Accurate
 benchcalls-omit:Complete
+benchcalls-pod:Comparable
+benchcalls-new:Accurate

@@ -363,7 +363,8 @@ func runOne(ctx context.Context, env *harness.Env, s Scenario, scopeLabel string
 		out.Error = err.Error()
 	} else if before != nil {
 		after := apiSnapshot(ctx, env)
-		if delta, ok := after.Delta(before); ok {
+		if delta, details, ok := after.Breakdown(before); ok {
+			fmt.Fprintf(os.Stderr, "apiserver_calls %s total=%.0f %v\n", scopeLabel, delta, details)
 			out.Add("apiserver_calls", "count", report.Lower, delta)
 		} else if after != nil {
 			fmt.Fprintf(os.Stderr, "warning: %s: incomparable API counters, omitting apiserver_calls\n", scopeLabel)

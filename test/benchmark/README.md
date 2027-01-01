@@ -121,7 +121,11 @@ Use `--api-call-counts` to include `apiserver_calls`.
 The benchmark workflow enables this option.
 It requires permission to list pods and get `pods/proxy` in the Fission namespace.
 The harness reads `/metrics` on port 8080 of each router, executor and buildermgr pod before and after each scenario.
-It compares `rest_client_requests_total` per pod and checks process start times.
+It compares each `rest_client_requests_total` label set per pod and checks the component and process start time.
+New series count from zero.
+If a series disappears or decreases, growth in another series cannot hide the loss.
+For each valid repetition, stderr shows the total and nonzero counts by component, HTTP method and response code.
+Host labels stay out of the log.
 A missing component, failed read, restart, changed pod set or counter reset omits the count and prints a warning.
 A valid zero remains zero.
 The measurement includes background work in these processes.
