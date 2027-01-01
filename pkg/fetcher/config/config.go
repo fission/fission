@@ -252,7 +252,14 @@ func stateKeyspace(fn *fv1.Function, env *fv1.Environment) string {
 // pod will run; it scopes whether the per-namespace derived key is required (see
 // internalAuthEnvVars).
 func (cfg *Config) AddFetcherToPodSpec(podSpec *apiv1.PodSpec, mainContainerName, namespace string) error {
-	return cfg.addFetcherToPodSpecWithCommand(podSpec, mainContainerName, namespace, cfg.fetcherCommand())
+	return cfg.addFetcherToPodSpecWithCommand(podSpec, mainContainerName, namespace, cfg.fetcherCommand(), 1)
+}
+
+// AddPoolFetcherToPodSpec lets kubelet probe a new pool pod immediately.
+// The fetcher can accept specialization as soon as its readiness endpoint
+// succeeds. A failed first probe leaves the pod out of the ready queue.
+func (cfg *Config) AddPoolFetcherToPodSpec(podSpec *apiv1.PodSpec, mainContainerName, namespace string) error {
+	return cfg.addFetcherToPodSpecWithCommand(podSpec, mainContainerName, namespace, cfg.fetcherCommand(), 0)
 }
 
 func (cfg *Config) AddSpecializingFetcherToPodSpec(podSpec *apiv1.PodSpec, mainContainerName, namespace string, fn *fv1.Function, env *fv1.Environment) error {
@@ -275,6 +282,7 @@ func (cfg *Config) AddSpecializingFetcherToPodSpec(podSpec *apiv1.PodSpec, mainC
 			"-specialize-on-startup",
 			"-specialize-request", string(specializePayload),
 		),
+		1,
 	)
 }
 
@@ -351,7 +359,7 @@ func (cfg *Config) volumesWithMounts() ([]apiv1.Volume, []apiv1.VolumeMount) {
 	return volumes, mounts
 }
 
-func (cfg *Config) addFetcherToPodSpecWithCommand(podSpec *apiv1.PodSpec, mainContainerName, namespace string, command []string) error {
+func (cfg *Config) addFetcherToPodSpecWithCommand(podSpec *apiv1.PodSpec, mainContainerName, namespace string, command []string, readinessDelay int32) error {
 	volumes, mounts := cfg.volumesWithMounts()
 	c := apiv1.Container{
 		Name:                   "fetcher",
@@ -362,7 +370,7 @@ func (cfg *Config) addFetcherToPodSpecWithCommand(podSpec *apiv1.PodSpec, mainCo
 		VolumeMounts:           mounts,
 		Resources:              cfg.resourceRequirements,
 		ReadinessProbe: &apiv1.Probe{
-			InitialDelaySeconds: 1,
+			InitialDelaySeconds: readinessDelay,
 			PeriodSeconds:       1,
 			FailureThreshold:    30,
 			HTTPGet: &apiv1.HTTPGetAction{
