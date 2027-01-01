@@ -33,6 +33,7 @@ func TestSpecializeRuntimeRetry(t *testing.T) {
 		duration                  time.Duration
 		cause                     error
 	}{
+		{"late bind", 2, 11, 200, 875 * time.Millisecond, nil},
 		{"refused", 2, 2, 200, 25 * time.Millisecond, nil},
 		{"v1", 1, 2, 200, 25 * time.Millisecond, nil},
 		{"dial", 2, 2, 200, 25 * time.Millisecond, nil},
@@ -55,6 +56,7 @@ func TestSpecializeRuntimeRetry(t *testing.T) {
 				want, err := json.Marshal(load)
 				require.NoError(t, err)
 				attempts := 0
+				start := time.Now()
 				f.httpClient = &http.Client{Transport: archiveTransport(func(r *http.Request) (*http.Response, error) {
 					attempts++
 					body, err := io.ReadAll(r.Body)
@@ -67,6 +69,9 @@ func TestSpecializeRuntimeRetry(t *testing.T) {
 					} else {
 						assert.Equal(t, string(want), string(body))
 						assert.Equal(t, "/v2/specialize", r.URL.Path)
+					}
+					if tc.name == "late bind" && time.Since(start) < 800*time.Millisecond {
+						return nil, syscall.ECONNREFUSED
 					}
 					if attempts == 1 {
 						switch tc.name {
@@ -112,7 +117,6 @@ func TestSpecializeRuntimeRetry(t *testing.T) {
 					ctx, cancel = context.WithTimeout(ctx, time.Millisecond)
 					defer cancel()
 				}
-				start := time.Now()
 				code, err := f.SpecializePod(ctx, FunctionFetchRequest{Package: pkg.ObjectMeta, Filename: "out", FetchType: fv1.FETCH_SOURCE}, load)
 				assert.Equal(t, tc.attempts, attempts)
 				assert.Equal(t, tc.duration, time.Since(start))

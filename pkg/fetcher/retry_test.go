@@ -13,13 +13,9 @@ import (
 
 func TestEnvSpecializeRetryDelay(t *testing.T) {
 	t.Parallel()
-	want := []time.Duration{
-		25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond,
-		200 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond,
-		500 * time.Millisecond,
-	}
-	for i, w := range want {
-		assert.Equalf(t, w, envSpecializeRetryDelay(i), "attempt %d", i)
+	want := []int{25, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 200, 400, 500}
+	for i, ms := range want {
+		assert.Equalf(t, time.Duration(ms)*time.Millisecond, envSpecializeRetryDelay(i), "attempt %d", i)
 	}
 	// Large attempt indices must stay capped (no overflow back below the cap).
 	assert.Equal(t, 500*time.Millisecond, envSpecializeRetryDelay(1000))
