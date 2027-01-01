@@ -13,6 +13,8 @@ import (
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
 
+const routeLabelSelector = "triggerName,triggerNamespace,functionName"
+
 // RouteProvider reconciles the external route object (Ingress, Gateway API
 // HTTPRoute, …) that exposes an HTTPTrigger outside the cluster. Providers are
 // level-based and idempotent: the router registers all enabled providers and

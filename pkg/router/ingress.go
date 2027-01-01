@@ -116,8 +116,12 @@ func ingressSource(mgr ctrl.Manager) source.Source {
 }
 
 func enqueueIngressOwner(_ context.Context, e event.TypedCreateEvent[*networkingv1.Ingress], q workqueue.TypedRateLimitingInterface[ctrl.Request]) {
-	key := types.NamespacedName{Namespace: e.Object.Labels["triggerNamespace"], Name: e.Object.Name}
-	if ownsRoute(e.Object, key) && (utils.ClusterTenancyEnabled() || utils.DefaultNSResolver().IsTenant(key.Namespace)) {
+	enqueueRouteOwner(e.Object, q)
+}
+
+func enqueueRouteOwner(obj v1.Object, q workqueue.TypedRateLimitingInterface[ctrl.Request]) {
+	key := types.NamespacedName{Namespace: obj.GetLabels()["triggerNamespace"], Name: obj.GetName()}
+	if ownsRoute(obj, key) && (utils.ClusterTenancyEnabled() || utils.DefaultNSResolver().IsTenant(key.Namespace)) {
 		q.Add(ctrl.Request{NamespacedName: key})
 	}
 }

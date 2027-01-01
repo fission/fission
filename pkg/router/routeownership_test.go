@@ -5,20 +5,28 @@
 package router
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	networkingv1 "k8s.io/api/networking/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	metadatafake "k8s.io/client-go/metadata/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -118,4 +126,62 @@ func TestIngressWatchScope(t *testing.T) {
 		}
 		assert.True(t, found)
 	}
+}
+
+func TestGatewayCleanupAfterLateAPIInstall(t *testing.T) {
+	t.Setenv("FISSION_TENANCY_MODE", "cluster")
+	synctest.Test(t, func(t *testing.T) {
+		key := types.NamespacedName{Name: "demo", Namespace: "tenant-a"}
+		obj := &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+			Name: key.Name, Namespace: podNamespace, UID: "seen", ResourceVersion: "12",
+			Labels: map[string]string{"triggerName": key.Name, "triggerNamespace": key.Namespace, "functionName": "original"},
+		}}
+		reads := 0
+		live := gatewayFake(t).WithObjects(obj).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+				reads++
+				return c.Get(ctx, k, o, opts...)
+			},
+		}).Build()
+		p := newGatewayRouteProvider(logr.Discard(), live, nil)
+		mc := metadatafake.NewSimpleMetadataClient(runtime.NewScheme())
+		installed := false
+		mc.PrependReactor("list", "httproutes", func(a ktesting.Action) (bool, runtime.Object, error) {
+			assert.Equal(t, podNamespace, a.GetNamespace())
+			list, ok := a.(ktesting.ListAction)
+			if assert.True(t, ok) {
+				assert.Equal(t, "functionName,triggerName,triggerNamespace", list.GetListRestrictions().Labels.String())
+			}
+			if !installed {
+				return true, nil, kerrors.NewNotFound(a.GetResource().GroupResource(), "")
+			}
+			return true, &metav1.List{Items: []runtime.RawExtension{{Object: &metav1.PartialObjectMetadata{ObjectMeta: obj.ObjectMeta}}}}, nil
+		})
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+		defer q.ShutDown()
+		src := p.cleanupSource(mc)
+		other := types.NamespacedName{Name: "other", Namespace: key.Namespace}
+		require.NoError(t, p.DeleteForTrigger(t.Context(), other))
+		assert.Equal(t, 1, reads, "use a live read before the first list")
+		reads = 0
+		require.NoError(t, src.Start(t.Context(), q))
+		synctest.Wait()
+		require.True(t, p.apiMissing.Load())
+		for range 50 {
+			require.NoError(t, p.DeleteForTrigger(t.Context(), key))
+		}
+		assert.Zero(t, reads)
+		installed = true
+		require.Eventually(t, func() bool { return p.routes.HasSynced() && q.Len() == 1 }, time.Minute, time.Second)
+		req, closed := q.Get()
+		require.False(t, closed)
+		defer q.Done(req)
+		require.Equal(t, key, req.NamespacedName)
+		require.NoError(t, p.DeleteForTrigger(t.Context(), other))
+		assert.Zero(t, reads)
+		require.NoError(t, p.DeleteForTrigger(t.Context(), key))
+		assert.Equal(t, 1, reads)
+		_, err := getHTTPRoute(t, live, p.namespace, key.Name)
+		assert.True(t, kerrors.IsNotFound(err))
+	})
 }
