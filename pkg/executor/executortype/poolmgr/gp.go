@@ -61,6 +61,7 @@ type (
 		// crClient is the executor Manager's cache-backed client; choosePod reads
 		// warm pods from it (replacing the per-pool readyPod informer's lister).
 		crClient              client.Client
+		readyWriter           executorUtil.ReadyWriter
 		readyPodQueue         *readyPodQueue
 		poolInstanceID        string // small random string to uniquify pod names
 		instanceID            string // poolmgr instance id
@@ -371,7 +372,7 @@ func (gp poolSnapshot) getFuncSvc(ctx context.Context, fn *fv1.Function, reserve
 	// detached read off the shared object (symmetric with the scalars captured above).
 	fnReady := fn.DeepCopy()
 	gp.runDetached(ctx, "set function ready", func(dctx context.Context) {
-		executorUtil.SetFunctionReady(dctx, gp.logger, gp.fissionClient, fnReady, fv1.FunctionReasonReady, "function is serving via specialized pod "+ref.Name)
+		gp.readyWriter.Set(dctx, gp.logger, gp.fissionClient, gp.crClient, fnReady, "function is serving via specialized pod "+ref.Name)
 	})
 	return fsvc, nil
 }
