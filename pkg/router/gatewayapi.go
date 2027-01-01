@@ -14,7 +14,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,8 +41,10 @@ const (
 // path and RouteConfig.Provider == "ingress"); the gateway provider is added
 // only when GATEWAY_API_ENABLED is set, so the gateway.networking.k8s.io RBAC
 // is required only when an operator opts in.
-func buildRouteProviders(logger logr.Logger, kubeClient kubernetes.Interface, restConfig *rest.Config) ([]RouteProvider, error) {
-	providers := []RouteProvider{newIngressRouteProvider(logger, kubeClient)}
+func buildRouteProviders(logger logr.Logger, kubeClient kubernetes.Interface, restConfig *rest.Config, cache client.Reader) ([]RouteProvider, error) {
+	ingress := newIngressRouteProvider(logger, kubeClient)
+	ingress.cache = cache
+	providers := []RouteProvider{ingress}
 
 	if enabled, _ := strconv.ParseBool(os.Getenv(envGatewayAPIEnabled)); enabled {
 		gwClient, err := crd.NewClientGeneratorWithRestConfig(restConfig).GetGatewayClient()
@@ -109,7 +111,7 @@ func (p *gatewayRouteProvider) Name() string { return string(fv1.RouteProviderGa
 // the trigger requests a different provider or no external route.
 func (p *gatewayRouteProvider) Reconcile(ctx context.Context, trigger *fv1.HTTPTrigger) error {
 	if desiredRouteProvider(trigger) != fv1.RouteProviderGateway {
-		return p.DeleteByName(ctx, trigger.Name)
+		return p.DeleteForTrigger(ctx, client.ObjectKeyFromObject(trigger))
 	}
 
 	desired := util.GetHTTPRouteSpec(p.namespace, trigger, p.defaultParentRefs)
@@ -121,7 +123,7 @@ func (p *gatewayRouteProvider) Reconcile(ctx context.Context, trigger *fv1.HTTPT
 	err := p.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if k8serrors.IsNotFound(err) {
 		err := p.client.Create(ctx, desired)
-		if err != nil && !k8serrors.IsAlreadyExists(err) {
+		if err != nil {
 			return err
 		}
 		p.logger.V(1).Info("created httproute successfully for trigger", "trigger", trigger.Name)
@@ -129,6 +131,10 @@ func (p *gatewayRouteProvider) Reconcile(ctx context.Context, trigger *fv1.HTTPT
 	}
 	if err != nil {
 		return err
+	}
+
+	if !ownsRoute(existing, client.ObjectKeyFromObject(trigger)) {
+		return fmt.Errorf("HTTPRoute %s/%s does not belong to HTTPTrigger %s/%s", p.namespace, trigger.Name, trigger.Namespace, trigger.Name)
 	}
 
 	changes := false
@@ -149,12 +155,13 @@ func (p *gatewayRouteProvider) Reconcile(ctx context.Context, trigger *fv1.HTTPT
 	return nil
 }
 
-// DeleteByName removes the HTTPRoute with the given name from the provider's
-// namespace. Idempotent: a missing HTTPRoute is not an error.
-func (p *gatewayRouteProvider) DeleteByName(ctx context.Context, name string) error {
-	err := p.client.Delete(ctx, &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: p.namespace, Name: name}})
-	if err != nil && !k8serrors.IsNotFound(err) {
-		return err
+func (p *gatewayRouteProvider) DeleteForTrigger(ctx context.Context, key types.NamespacedName) error {
+	obj := &gwapiv1.HTTPRoute{}
+	if err := p.client.Get(ctx, client.ObjectKey{Namespace: p.namespace, Name: key.Name}, obj); err != nil {
+		return client.IgnoreNotFound(err)
 	}
-	return nil
+	if !ownsRoute(obj, key) {
+		return nil
+	}
+	return client.IgnoreNotFound(p.client.Delete(ctx, obj, client.Preconditions{UID: &obj.UID, ResourceVersion: &obj.ResourceVersion}))
 }

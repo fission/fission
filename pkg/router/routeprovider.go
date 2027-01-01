@@ -7,6 +7,9 @@ package router
 import (
 	"context"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 )
 
@@ -24,10 +27,20 @@ type RouteProvider interface {
 	// desired state: created/updated when the trigger requests this provider,
 	// deleted otherwise.
 	Reconcile(ctx context.Context, trigger *fv1.HTTPTrigger) error
-	// DeleteByName removes any object this provider owns for a trigger of the
-	// given name. Idempotent (a missing object is not an error), so it is safe
-	// to call on the reconciler's delete path where the trigger is already gone.
-	DeleteByName(ctx context.Context, name string) error
+	// DeleteForTrigger removes the route only if it belongs to this
+	// namespaced trigger. The trigger itself may already be gone.
+	DeleteForTrigger(context.Context, types.NamespacedName) error
+}
+
+// The router namespace is shared by tenants. Match the labels installed by
+// util.GetDeployLabels, including on pre-upgrade routes. The function may
+// change during an update, so require the label but not its previous value.
+func ownsRoute(obj metav1.Object, key types.NamespacedName) bool {
+	labels := obj.GetLabels()
+	_, hasFunction := labels["functionName"]
+	return hasFunction && key.Namespace != "" && obj.GetName() == key.Name &&
+		labels["triggerName"] == key.Name && labels["triggerNamespace"] == key.Namespace &&
+		metav1.GetControllerOf(obj) == nil
 }
 
 // desiredRouteProvider returns the provider that should own this trigger's
