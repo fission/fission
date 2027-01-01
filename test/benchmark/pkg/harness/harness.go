@@ -27,6 +27,7 @@ import (
 
 // Config parameterises a benchmark Env.
 type Config struct {
+	APICallCounts     bool
 	Kubeconfig        string // empty -> KUBECONFIG/in-cluster
 	FissionNamespace  string // control-plane namespace (default "fission")
 	WorkNamespace     string // namespace for benchmark CRs (default "default")
@@ -40,12 +41,13 @@ type Config struct {
 
 // Env is the shared per-run context handed to every scenario.
 type Env struct {
-	Clients     *cluster.Clients
-	Capturer    *cluster.Capturer
-	Images      Images
-	Namespace   string // work namespace
-	ArtifactDir string // optional output dir for captures
-	RunID       string
+	APICallCounts bool
+	Clients       *cluster.Clients
+	Capturer      *cluster.Capturer
+	Images        Images
+	Namespace     string // work namespace
+	ArtifactDir   string // optional output dir for captures
+	RunID         string
 
 	fissionNamespace  string
 	routerURL         string
@@ -74,6 +76,7 @@ func New(ctx context.Context, cfg Config) (*Env, error) {
 		master = nil
 	}
 	return &Env{
+		APICallCounts:     cfg.APICallCounts,
 		Clients:           clients,
 		Capturer:          &cluster.Capturer{PrometheusURL: cfg.PrometheusURL, PprofTargets: cfg.PprofTargets},
 		Images:            LoadImages(),
