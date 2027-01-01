@@ -128,20 +128,31 @@ type functionReconciler struct {
 // stale in that case so the caller also skips dispatch of the obsolete spec.
 func (r *functionReconciler) updateFinalizerWithRetry(ctx context.Context, observed *fv1.Function, mutate func(*fv1.Function) bool) (stale bool, err error) {
 	key := client.ObjectKeyFromObject(observed)
+	// The first patch uses the resource version already in the cache.
+	candidate := observed
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		fn := &fv1.Function{}
-		if err := r.apiReader.Get(ctx, key, fn); err != nil {
-			return err
+		fn := candidate
+		candidate = nil
+		if fn == nil || fn.ResourceVersion == "" {
+			fn = &fv1.Function{}
+			if err := r.apiReader.Get(ctx, key, fn); err != nil {
+				return err
+			}
 		}
 		if fn.UID != observed.UID || fn.Generation != observed.Generation ||
 			fn.DeletionTimestamp.IsZero() != observed.DeletionTimestamp.IsZero() {
 			stale = true
 			return nil
 		}
-		if !mutate(fn) {
+		// Only metadata belongs in this diff. A full typed update can drop
+		// spec fields added by a newer CRD during a rolling upgrade.
+		base := &fv1.Function{ObjectMeta: fn.ObjectMeta}
+		target := base.DeepCopy()
+		if !mutate(target) {
 			return nil
 		}
-		return r.client.Update(ctx, fn)
+		patch := client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})
+		return r.client.Patch(ctx, target, patch)
 	})
 	if apierrors.IsNotFound(err) {
 		return true, nil

@@ -52,6 +52,7 @@ The text after the colon names the expected violation.
 | [`poolhandoff.tla`](poolhandoff.tla) · [checks](poolhandoff.checks) | Slot assignment and cancellation during specialization | RFC-0002 executor |
 | [`poollookup.tla`](poollookup.tla) · [checks](poollookup.checks) | Cancelled pool requests and late replies | Pool manager |
 | [`poollifecycle.tla`](poollifecycle.tla) · [checks](poollifecycle.checks) | Pool size zero, runtime updates and delayed requests | Pool manager |
+| [`fnfinal.tla`](fnfinal.tla) · [checks](fnfinal.checks) | Function finalizer patches during a schema upgrade or concurrent edit | Executor |
 | [`funcdispatch.tla`](funcdispatch.tla) · [checks](funcdispatch.checks) | Function deletion, backend transitions and finalizer retries | Executor |
 | [`specwrite.tla`](specwrite.tla) · [checks](specwrite.checks) | Spec update and Package build conflicts | CLI |
 | [`specprune.tla`](specprune.tla) · [checks](specprune.checks) | Spec adoption, prune selection and delete preconditions | CLI |
@@ -241,6 +242,13 @@ These checks cover enabled actions, without assuming that Kubernetes calls finis
 See `TestPoolLookupCancellation`.
 
 ## Function deletion
+
+The `fnfinal` model checks addition and removal of the executor finalizer.
+A concurrent writer can add another finalizer, replace the Function, edit the spec or start deletion.
+The executor must preserve fields that its Go types cannot represent.
+The model assumes one conflicting edit and a successful live read on retry.
+It excludes retry exhaustion and API outages.
+See `TestFunctionFinalizerPatch` and `TestFunctionFinalizerSchemaUpgrade`.
 
 The `funcdispatch` model follows one Function key after a successful reconcile.
 A cache miss requires API confirmation before cleanup.
@@ -2288,6 +2296,10 @@ are **expected to fail** — each documents why a guard exists:
 - `poollifecycle-stale.cfg` keeps an old Environment cached and violates `CurrentCache`.
 - `poollifecycle-early.cfg` skips an existing image pool and violates `OnlyCurrentImage`.
 - `poollifecycle-late.cfg` admits an outdated request and violates `NoStaleRequest`.
+- `fnfinal-full.cfg` replaces the typed object and violates `PreserveSpec`.
+- `fnfinal-version.cfg` omits the version check and violates `KeepOther`.
+- `fnfinal-owner.cfg` retries against a changed Function and violates `SkipStale`.
+- `fnfinal-drop.cfg` abandons a metadata conflict and violates `Converge`.
 - `funcdispatch-miss.cfg` accepts a cache miss as proof of deletion and violates `LivePreserved`.
 - `funcdispatch-retry.cfg` forgets a failed cleanup target and violates `RetryPossible`.
 - `funcdispatch-switch.cfg` skips the previous backend and violates `ReleasedClean`.
