@@ -455,8 +455,16 @@ func (p *Provisioner) reconcileFunctionLocked(ctx context.Context, fn *fv1.Funct
 		return
 	}
 	if ready < target {
-		delta := target - ready
-		p.fireEagerSpecializations(ctx, fn, delta)
+		// The per-function lock serializes admissions, but a previous
+		// reconcile can still have workers specializing pods. Reserve
+		// their slots without reporting those pods as ready.
+		missing := target - ready
+		if state, ok := p.inflight.Load(fn.UID); ok {
+			missing -= int(state.(*warmupState).running.Load())
+		}
+		if missing > 0 {
+			p.fireEagerSpecializations(ctx, fn, missing)
+		}
 	} else if ready > target {
 		excess := ready - target
 		if err := p.clearProvisionedLabels(ctx, fn, excess); err != nil {

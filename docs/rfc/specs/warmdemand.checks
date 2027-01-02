@@ -1,0 +1,3 @@
+warmdemand-ignore:NoExcess
+warmdemand-double:FillSlots
+warmdemand-uncapped:Bounded

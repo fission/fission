@@ -825,6 +825,47 @@ func TestProvisioner_fireEagerSpecializations_pacing(t *testing.T) {
 // reconcileFunction — warming branch (ready < target)
 // ---------------------------------------------------------------------------
 
+func TestProvisionerOutstandingWarmups(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		running, target int
+	}{
+		{"repeat reconcile", 1, 1},
+		{"remaining demand", 1, 3},
+		{"target reduced", 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				fn := provisionedFnWithUID("fn", "u1", tc.target)
+				block := make(chan struct{})
+				gpm := &fakeGPM{block: block, err: errors.New("pool exhausted")}
+				p := newTestProvisionerWithGPM(t, gpm, fn)
+				p.config.MaxInflightPerFunction = 4
+				p.fireEagerSpecializations(t.Context(), fn, tc.running)
+				synctest.Wait()
+				assert.EqualValues(t, tc.running, gpm.concurrent.Load())
+
+				p.reconcileFunction(t.Context(), fn)
+				p.reconcileFunction(t.Context(), fn)
+				synctest.Wait()
+				want := max(tc.running, tc.target)
+				assert.EqualValues(t, want, gpm.calls.Load())
+				assert.Zero(t, getFnStatus(t, p, fn.Name).ProvisionedReady)
+
+				close(block)
+				synctest.Wait()
+				assert.Zero(t, gpm.concurrent.Load())
+				// Failed workers release their slots for the next reconcile.
+				p.reconcileFunction(t.Context(), fn)
+				synctest.Wait()
+				assert.EqualValues(t, want+tc.target, gpm.calls.Load())
+			})
+		})
+	}
+}
+
 func TestProvisioner_reconcileFunction_warming(t *testing.T) {
 	const uid = "u1"
 	fn := provisionedFnWithUID("fn", uid, 3)
