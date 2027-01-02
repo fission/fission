@@ -5,6 +5,7 @@
 package routetable
 
 import (
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -51,25 +52,43 @@ type Conflict struct {
 	Winner types.NamespacedName
 }
 
+// Installation identifies the registrations captured for one public mux.
+// The table keeps a RouteSpec pointer for handler swaps and replaces it on
+// shape changes, even when the handler reference itself is reused.
+type Installation struct {
+	entries map[types.UID]*RouteSpec
+}
+
+// TriggerState reports whether this revision is still in the table and
+// whether its registration was included in the installed mux.
+func (t *Table) TriggerState(installed Installation, uid types.UID, generation int64) (current, serving bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	spec := t.public[uid]
+	current = spec != nil && spec.TriggerGen == generation
+	return current, current && installed.entries[uid] == spec
+}
+
 // Materialization is everything a mux build needs, derived atomically under
 // one table lock.
 type Materialization struct {
-	Routes      []Route
-	Conflicts   []Conflict
-	HomeClaimed bool // a user trigger claims GET / exactly (suppresses the GKE fallback)
+	Installation Installation
+	Routes       []Route
+	Conflicts    []Conflict
+	HomeClaimed  bool // a user trigger claims GET / exactly (suppresses the GKE fallback)
 }
 
 // Materialization flattens the public table into precedence-ordered route
 // registrations plus the conflicts the ordering shadowed.
 func (t *Table) Materialization() Materialization {
 	t.mu.Lock()
+	m := Materialization{Installation: Installation{entries: maps.Clone(t.public)}}
 	specs := make([]RouteSpec, 0, len(t.public))
 	for _, spec := range t.public {
 		specs = append(specs, *spec)
 	}
 	t.mu.Unlock()
 
-	var m Materialization
 	var exact, prefix []Route
 	for i := range specs {
 		spec := &specs[i]
@@ -168,51 +187,32 @@ func (t *Table) Materialization() Materialization {
 // its dual registration are shadowed.
 func findConflicts(routes []Route) []Conflict {
 	type key struct {
-		exact bool
-		host  string
-		path  string
+		exact              bool
+		host, path, method string
 	}
-	winners := make(map[key]Route)
+	// Record the first registration for each HTTP method. Even a partially
+	// shadowed trigger can own another method. Method tokens are ASCII and
+	// httpmux matches them case-insensitively.
+	winners := make(map[key]int, len(routes))
 	var conflicts []Conflict
 	seenLoser := make(map[types.NamespacedName]struct{})
-	for _, r := range routes {
-		k := key{exact: r.Exact, host: r.Host, path: r.Path}
-		w, taken := winners[k]
-		if !taken {
-			winners[k] = r
-			continue
+	for i, r := range routes {
+		first := i
+		for _, method := range r.Methods {
+			k := key{exact: r.Exact, host: r.Host, path: r.Path, method: strings.ToUpper(method)}
+			if winner, taken := winners[k]; !taken {
+				winners[k] = i
+			} else if routes[winner].Owner != r.Owner {
+				first = min(first, winner)
+			}
 		}
-		if w.Owner == r.Owner {
-			continue // the same trigger cannot conflict with itself
-		}
-		if !methodsOverlap(w.Methods, r.Methods) {
-			// Disjoint methods both serve (rule 4: methods filter, not
-			// rank) — not a conflict. The winner stays the method-space
-			// reference point; ties among three-plus routes with mixed
-			// methods resolve pairwise against the first registration.
-			continue
-		}
-		if _, dup := seenLoser[r.Owner]; dup {
+		if _, dup := seenLoser[r.Owner]; first == i || dup {
 			continue
 		}
 		seenLoser[r.Owner] = struct{}{}
-		conflicts = append(conflicts, Conflict{
-			Loser:  r.Owner,
-			Winner: w.Owner,
-		})
+		conflicts = append(conflicts, Conflict{Loser: r.Owner, Winner: routes[first].Owner})
 	}
 	return conflicts
-}
-
-// methodsOverlap reports whether two method sets share an element. An empty
-// set matches no request, so it cannot conflict with anything.
-func methodsOverlap(a, b []string) bool {
-	for _, m := range a {
-		if slices.Contains(b, m) {
-			return true
-		}
-	}
-	return false
 }
 
 // String renders a route for logs.

@@ -36,6 +36,7 @@ The text after the colon names the expected violation.
 | [`kedarepair.tla`](kedarepair.tla) · [checks](kedarepair.checks) | Missing KEDA resources and tenant removal | MQ trigger |
 | [`kedachild.tla`](kedachild.tla) · [checks](kedachild.checks) | KEDA resource ownership during trigger replacement and cleanup | MQ trigger |
 | [`mqconsumer.tla`](mqconsumer.tla) · [checks](mqconsumer.checks) | Consumer identity across retries and trigger replacement | MQ trigger |
+| [`muxadmit.tla`](muxadmit.tla) · [checks](muxadmit.checks) | Trigger admission across public mux builds and retries | Router |
 | [`triggerstatus.tla`](triggerstatus.tla) · [checks](triggerstatus.checks) | Delayed admission decisions during trigger edits, replacement and deletion | Router |
 | [`mqstatus.tla`](mqstatus.tla) · [checks](mqstatus.checks) | Subscription status during provider handoff | MQ trigger |
 | [`cursoridentity.tla`](cursoridentity.tla) · [checks](cursoridentity.checks) | Topic cursor ownership during an upgrade | MQ trigger |
@@ -791,6 +792,13 @@ It does not bound network time or prove scheduling fairness.
 The Go tests also cover concurrent stops, repeated session setup and a late subscription result.
 
 ## Subscription status during provider handoff
+
+`muxadmit` checks the admission decision for two successive registrations of a trigger.
+A repeat reconciliation, late arrival, rejection or shadowed route must never produce an early positive decision.
+Failed builds and superseded snapshots must leave a newer registration pending.
+The model treats the conflict result as an input.
+`TestConflictMethodOwners` checks the first matching registration for each method.
+`TestTriggerAdmissionWaitsForInstallation` exercises the publication order in the router.
 
 `triggerstatus` checks a delayed router decision against one trigger lifecycle change and one concurrent condition write.
 The three identity checks reject a replacement, a new generation and a deleting trigger.

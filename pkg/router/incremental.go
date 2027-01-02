@@ -231,27 +231,12 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 	}
 	routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", res.String())))
 
-	switch res {
-	case routetable.ShapeChanged:
-		// The route becomes observable only after the debounced materialize;
-		// queue the condition so it is marked after the swap (the mux swap
-		// is where the route becomes live).
-		ts.queuePendingCondition(trigger)
+	// Even NoChange can refer to a route waiting for the first mux swap.
+	if !ts.awaitInstallation(trigger) {
+		ts.markInstalledTrigger(ctx, trigger)
+	}
+	if res == routetable.ShapeChanged {
 		ts.signalMaterialize()
-	default:
-		// NoChange / HandlerSwapped: the route is already live (the swap is
-		// immediate). Mark right away — UNLESS the trigger is currently
-		// shadowed by a route conflict: its RouteConflict condition is owned
-		// by reportConflicts, and flipping it to True here would assert the
-		// opposite of observable routing (the resync re-applies every
-		// trigger, so without this guard a shadowed loser would self-mark
-		// serving within a minute of being reported).
-		if ts.isConflictLoser(key) {
-			break
-		}
-		ts.markTriggerCondition(ctx, trigger, metav1.ConditionTrue, fv1.HTTPTriggerReasonRouteAdmitted,
-			"router accepted the trigger and installed its mux entry",
-			"trigger is serving")
 	}
 	ts.updateRoutesGauge()
 	return res, nil
@@ -608,48 +593,87 @@ func (ts *HTTPTriggerSet) signalMaterialize() {
 	})
 }
 
-// queuePendingCondition records a trigger whose RouteAdmitted condition
-// should be marked after the next materialize (when its route is actually
-// observable). Latest snapshot wins.
-func (ts *HTTPTriggerSet) queuePendingCondition(trigger *fv1.HTTPTrigger) {
+// awaitInstallation keeps the latest pending revision through repeats,
+// handler swaps and failed builds. Check and enqueue under the same lock
+// as the swap so a signal cannot be consumed between them.
+func (ts *HTTPTriggerSet) awaitInstallation(trigger *fv1.HTTPTrigger) bool {
 	ts.pendingMu.Lock()
 	defer ts.pendingMu.Unlock()
-	if ts.pendingConditions == nil {
-		ts.pendingConditions = make(map[types.UID]*fv1.HTTPTrigger)
+	current, installed := ts.routeTable.TriggerState(ts.installed, trigger.UID, trigger.Generation)
+	if current && !installed {
+		if ts.pendingConditions == nil {
+			ts.pendingConditions = make(map[types.UID]*fv1.HTTPTrigger)
+		}
+		ts.pendingConditions[trigger.UID] = trigger
 	}
-	ts.pendingConditions[trigger.UID] = trigger
+	return !installed
 }
 
-// drainPendingConditions returns and clears the queued triggers.
-func (ts *HTTPTriggerSet) drainPendingConditions() []*fv1.HTTPTrigger {
+// installedDecision reads the conflict winner and registration together.
+// A zero winner means this installed route is not shadowed.
+func (ts *HTTPTriggerSet) installedDecision(trigger *fv1.HTTPTrigger) (types.NamespacedName, bool) {
 	ts.pendingMu.Lock()
 	defer ts.pendingMu.Unlock()
-	out := make([]*fv1.HTTPTrigger, 0, len(ts.pendingConditions))
-	for _, tr := range ts.pendingConditions {
-		out = append(out, tr)
+	_, installed := ts.routeTable.TriggerState(ts.installed, trigger.UID, trigger.Generation)
+	return ts.conflictLosers[client.ObjectKeyFromObject(trigger)].Winner, installed
+}
+
+func conflictMessage(winner types.NamespacedName) string {
+	return "route conflicts with trigger " + winner.String() + " on at least one HTTP method"
+}
+
+// A status conflict can outlive the mux decision or a failed resolution.
+// Recheck the original decision against the current registration on retry.
+func (ts *HTTPTriggerSet) decisionStillCurrent(trigger *fv1.HTTPTrigger, reason, message string) bool {
+	if ts.routeTable == nil {
+		return true
 	}
-	ts.pendingConditions = nil
-	return out
+	winner, installed := ts.installedDecision(trigger)
+	switch reason {
+	case fv1.HTTPTriggerReasonRouteAdmitted:
+		return installed && winner.Name == ""
+	case fv1.HTTPTriggerReasonRouteConflict:
+		return installed && winner.Name != "" && message == conflictMessage(winner)
+	case fv1.HTTPTriggerReasonMuxBuildFail:
+		return !installed
+	default:
+		// Rejected triggers have already been removed from the table.
+		return ts.routeTable.TriggerOwner(client.ObjectKeyFromObject(trigger)) == ""
+	}
 }
 
-// isConflictLoser reports whether a trigger is currently shadowed by a route
-// conflict (phase 2). Reads happen on the reconciler/resync goroutines while
-// materialize writes, hence the lock.
-func (ts *HTTPTriggerSet) isConflictLoser(key types.NamespacedName) bool {
-	ts.pendingMu.Lock()
-	defer ts.pendingMu.Unlock()
-	_, shadowed := ts.conflictLosers[key]
-	return shadowed
+func (ts *HTTPTriggerSet) markInstalledTrigger(ctx context.Context, trigger *fv1.HTTPTrigger) {
+	winner, installed := ts.installedDecision(trigger)
+	if !installed {
+		return
+	}
+	if winner.Name != "" {
+		ts.markTriggerCondition(ctx, trigger, metav1.ConditionFalse, fv1.HTTPTriggerReasonRouteConflict,
+			conflictMessage(winner),
+			"trigger is shadowed on overlapping methods by "+winner.String())
+		return
+	}
+	ts.markTriggerCondition(ctx, trigger, metav1.ConditionTrue, fv1.HTTPTriggerReasonRouteAdmitted,
+		"router accepted the trigger and installed its mux entry",
+		"trigger is serving")
 }
 
-// setConflictLosers swaps in the current shadow set and returns the previous
-// one (for cleared-conflict detection).
-func (ts *HTTPTriggerSet) setConflictLosers(current map[types.NamespacedName]routetable.Conflict) map[types.NamespacedName]routetable.Conflict {
+// pendingBatch drops rejected or superseded entries and leaves later arrivals
+// queued. A failed build reports the failure without consuming the batch.
+func (ts *HTTPTriggerSet) pendingBatch(failed bool) []*fv1.HTTPTrigger {
 	ts.pendingMu.Lock()
 	defer ts.pendingMu.Unlock()
-	prev := ts.conflictLosers
-	ts.conflictLosers = current
-	return prev
+	var batch []*fv1.HTTPTrigger
+	for uid, tr := range ts.pendingConditions {
+		current, installed := ts.routeTable.TriggerState(ts.installed, uid, tr.Generation)
+		if !current || installed {
+			delete(ts.pendingConditions, uid)
+		}
+		if current && (failed || installed) {
+			batch = append(batch, tr)
+		}
+	}
+	return batch
 }
 
 // updateRoutesGauge publishes the table sizes.
@@ -710,7 +734,7 @@ func (ts *HTTPTriggerSet) buildIncrementalMuxes(featureConfig *config.FeatureCon
 // changes were in this batch. Registration goes through the same helpers as
 // the one-shot buildMuxes (routeshape.go), so the two paths cannot drift.
 //
-// A failed materialize is STICKY: the drained conditions are re-queued, the
+// A failed materialize is STICKY: the pending conditions stay queued, the
 // dirty flag stays set, and the resync loop re-signals every tick until a
 // build succeeds — the consumed signal must not strand the table's state out
 // of the mux (a stale mux self-reports routes it does not serve).
@@ -720,16 +744,11 @@ func (ts *HTTPTriggerSet) materialize(ctx context.Context) {
 		ts.logger.Error(err, "error reading feature config; mux materialization failed (will retry)")
 		materializeFailures.Add(ctx, 1)
 		ts.materializeDirty.Store(true)
-		for _, trigger := range ts.drainPendingConditions() {
+		for _, trigger := range ts.pendingBatch(true) {
 			ts.markTriggerCondition(ctx, trigger,
 				metav1.ConditionFalse, fv1.HTTPTriggerReasonMuxBuildFail,
 				"router failed to build mux: "+err.Error(),
 				"trigger is not serving due to router mux error")
-			// Re-queue so the retry's success flips the condition to True;
-			// consuming the batch here would leave a serving route marked
-			// failed (or, worse, a non-serving route later marked True by
-			// the resync's NoChange path).
-			ts.queuePendingCondition(trigger)
 		}
 		return
 	}
@@ -737,7 +756,16 @@ func (ts *HTTPTriggerSet) materialize(ctx context.Context) {
 	m := ts.routeTable.Materialization()
 	publicMux, internalMux := ts.buildIncrementalMuxes(featureConfig, m)
 
-	ts.updateRouter(publicMux.Handler())
+	current := make(map[types.NamespacedName]routetable.Conflict, len(m.Conflicts))
+	for _, c := range m.Conflicts {
+		current[c.Loser] = c
+	}
+	handler := publicMux.Handler()
+	ts.pendingMu.Lock()
+	prev := ts.conflictLosers
+	ts.updateRouter(handler)
+	ts.installed, ts.conflictLosers = m.Installation, current
+	ts.pendingMu.Unlock()
 	if ts.internalMutableRouter != nil {
 		ts.internalMutableRouter.updateRouter(internalMux.Handler())
 	}
@@ -747,20 +775,13 @@ func (ts *HTTPTriggerSet) materialize(ctx context.Context) {
 	// The mux now serves user routes — report ready (gates /readyz).
 	ts.ready.Store(true)
 
-	ts.reportConflicts(ctx, m.Conflicts)
+	ts.reportConflicts(ctx, current, prev)
 
-	// Mark the batch's triggers admitted now that their routes are
-	// observable (the conditions are marked after the mux swap so they reflect
-	// observable state). A trigger that is
-	// shadowed by a conflict keeps the False condition reportConflicts set.
-	for _, trigger := range ts.drainPendingConditions() {
-		if ts.isConflictLoser(types.NamespacedName{Namespace: trigger.Namespace, Name: trigger.Name}) {
-			continue
+	// reportConflicts already handled the shadowed registrations.
+	for _, trigger := range ts.pendingBatch(false) {
+		if _, shadowed := current[client.ObjectKeyFromObject(trigger)]; !shadowed {
+			ts.markInstalledTrigger(ctx, trigger)
 		}
-		ts.markTriggerCondition(ctx, trigger,
-			metav1.ConditionTrue, fv1.HTTPTriggerReasonRouteAdmitted,
-			"router accepted the trigger and installed its mux entry",
-			"trigger is serving")
 	}
 }
 
@@ -768,14 +789,8 @@ func (ts *HTTPTriggerSet) materialize(ctx context.Context) {
 // across materializations: current losers are marked False naming their
 // winner; triggers that stopped losing (their winner was deleted or
 // reshaped) flip back to True.
-func (ts *HTTPTriggerSet) reportConflicts(ctx context.Context, conflicts []routetable.Conflict) {
-	current := make(map[types.NamespacedName]routetable.Conflict, len(conflicts))
-	for _, c := range conflicts {
-		current[c.Loser] = c
-	}
-	prev := ts.setConflictLosers(current)
-
-	for _, c := range conflicts {
+func (ts *HTTPTriggerSet) reportConflicts(ctx context.Context, current, prev map[types.NamespacedName]routetable.Conflict) {
+	for _, c := range current {
 		if _, known := prev[c.Loser]; !known {
 			ts.logger.Info("route conflict: trigger is shadowed by an identical route shape",
 				"trigger", c.Loser.String(), "winner", c.Winner.String())
@@ -790,16 +805,13 @@ func (ts *HTTPTriggerSet) reportConflicts(ctx context.Context, conflicts []route
 			}
 			continue
 		}
-		ts.markTriggerCondition(ctx, trigger,
-			metav1.ConditionFalse, fv1.HTTPTriggerReasonRouteConflict,
-			fmt.Sprintf("route is shadowed: trigger %s registered the same route shape and wins by precedence (oldest first)", c.Winner.String()),
-			"trigger is not serving; its route shape is owned by "+c.Winner.String())
+		ts.markInstalledTrigger(ctx, trigger)
 	}
 	for loser := range prev {
 		if _, still := current[loser]; still {
 			continue
 		}
-		ts.logger.Info("route conflict cleared: trigger is serving again", "trigger", loser.String())
+		ts.logger.Info("route conflict cleared", "trigger", loser.String())
 		trigger := &fv1.HTTPTrigger{}
 		if err := ts.client.Get(ctx, loser, trigger); err != nil {
 			if !apierrors.IsNotFound(err) {
@@ -807,10 +819,7 @@ func (ts *HTTPTriggerSet) reportConflicts(ctx context.Context, conflicts []route
 			}
 			continue
 		}
-		ts.markTriggerCondition(ctx, trigger,
-			metav1.ConditionTrue, fv1.HTTPTriggerReasonRouteAdmitted,
-			"router accepted the trigger and installed its mux entry",
-			"trigger is serving")
+		ts.markInstalledTrigger(ctx, trigger)
 	}
 }
 
