@@ -338,7 +338,7 @@ func TestProvisionerConfigFromEnv(t *testing.T) {
 		{
 			"enabled, defaults",
 			map[string]string{"EXECUTOR_PROVISIONED_CONCURRENCY_ENABLED": "true"},
-			ProvisionerConfig{MaxPerFunction: 20, MaxInflightPerFunction: 4, ReconcileInterval: 30 * time.Second},
+			ProvisionerConfig{MaxPerFunction: 20, MaxInflightPerFunction: 2, ReconcileInterval: 30 * time.Second},
 			true, false,
 		},
 		{
@@ -360,7 +360,7 @@ func TestProvisionerConfigFromEnv(t *testing.T) {
 				"EXECUTOR_PROVISIONED_MAX_INFLIGHT_PER_FUNCTION": "",
 				"EXECUTOR_PROVISIONED_RECONCILE_INTERVAL":        "notaduration",
 			},
-			ProvisionerConfig{MaxPerFunction: 20, MaxInflightPerFunction: 4, ReconcileInterval: 30 * time.Second},
+			ProvisionerConfig{MaxPerFunction: 20, MaxInflightPerFunction: 2, ReconcileInterval: 30 * time.Second},
 			true, false,
 		},
 	}
