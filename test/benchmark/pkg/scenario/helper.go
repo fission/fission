@@ -7,6 +7,7 @@ package scenario
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/fission/fission/test/benchmark/pkg/harness"
@@ -28,9 +29,11 @@ func measureColdStart(ctx context.Context, sc *harness.Scope, envName, label str
 	fnOpts.Env = envName
 	route := "/" + fnOpts.Name
 	if err := iter.CreateCodeFunction(ctx, fnOpts); err != nil {
+		fmt.Fprintf(os.Stderr, "cold-start setup failed phase=function iteration=%d name=%s error_type=%T\n", i, fnOpts.Name, err)
 		return 0, false
 	}
 	if err := iter.CreateRoute(ctx, harness.RouteOptions{Function: fnOpts.Name, URL: route}); err != nil {
+		fmt.Fprintf(os.Stderr, "cold-start setup failed phase=route iteration=%d name=%s error_type=%T\n", i, fnOpts.Name, err)
 		return 0, false
 	}
 	return measureFirstSuccess(ctx, env.RouterURL()+route, 3*time.Minute)
