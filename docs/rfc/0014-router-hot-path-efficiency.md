@@ -66,7 +66,11 @@ Sizing (the current `MaxIdleConns: 100` never mattered because the transport nev
 
 - `MaxIdleConnsPerHost`: new env `ROUTER_ROUND_TRIP_MAX_IDLE_CONNS_PER_HOST`, default 32 — each poolmgr pod is its own host (`ip:8888`), and the Go default of 2 would throttle per-pod reuse well below `requestsPerPod` ceilings.
 - `MaxIdleConns`: 1024 (explicit bound for fd hygiene).
-- `IdleConnTimeout`: 90s → **30s**, shorter than the poolmgr idle-reap window (120s), bounding how long a pooled conn can outlive its pod.
+- The router retires idle connections after **4s**.
+  The [Node 22 server](https://github.com/nodejs/node/blob/v22.x/lib/_http_server.js) advertises a 5s idle timeout and adds a 1s buffer before closing the socket.
+  In [the workflow integration run](https://github.com/fission/fission/actions/runs/53242616749/job/164881192576), a POST reused a socket after 6000 ms idle and failed with a broken pipe.
+  Retiring idle connections early reduces this risk without replaying a POST.
+  Sparse traffic can require more dials.
 
 **Pooled conns vs dead pods** is the one real behavioral shift: today a dead pod fails at dial (refused/timeout → quarantine/retry ladder); with pooling, a stale conn fails at write/read instead.
 Graceful reaps send FIN, which evicts the conn from the pool before reuse; the residual race is covered by Go's automatic retry of replayable requests on a reused-conn failure; a non-replayable POST surfaces the error to the caller (a 500 via the proxy error handler, logged with a distinct 'pooled connection failed mid-request' line; bare EOF is included in that class — Go deliberately does not retry possibly-executed requests) — documented and pinned by unit tests.
@@ -105,7 +109,7 @@ Behavior delta: N informer `Get`s per rebuild instead of cache hits — in-memor
 |---|---|---|
 | `ROUTER_ROUND_TRIP_MAX_IDLE_CONNS_PER_HOST` | 32 | new; tuning, not gating |
 | `ROUTER_ROUND_TRIP_DISABLE_KEEP_ALIVE` | false | pre-existing; becomes the meaningful escape hatch |
-| `IdleConnTimeout` | 30s | internal constant, rationale documented |
+| `IdleConnTimeout` | 4s | internal constant, rationale documented |
 
 No new feature gate: the change is internal, and the keep-alive escape hatch already exists.
 
@@ -154,12 +158,11 @@ As designed; independent of phases 1–2 (sequenced last to keep perf-sensitive 
 ## Open questions
 
 - Should `MaxIdleConnsPerHost` derive from poolmgr `requestsPerPod` ceilings instead of a flat default?
-- Is the 30s `IdleConnTimeout` right once RFC-0002's drain-aware reaping (unlabel → grace → delete) is considered — should it key off the drain grace floor (30s) explicitly?
 
 ## Risks (top 3, with mitigations)
 
 1. **Pooled conns to dead pods change the error mode** (highest): write/read failures replace dial failures for stale conns.
-   Mitigations: FIN-driven pool eviction covers graceful reaps; 30s idle timeout; TCP keepalive; Go's replayable-request auto-retry; the integration test above; the `disableKeepAlive` escape hatch.
+   Mitigations: FIN-driven pool eviction covers graceful reaps; 4s idle timeout; TCP keepalive; Go's replayable-request auto-retry; the integration test above; the `disableKeepAlive` escape hatch.
 2. **Dial-ladder semantic drift**: mitigated by the context-value design (ladder values unchanged), the classification pin test, and the frozen transport test matrices.
 3. **Pool sizing wrong by default**: too low throttles hot pods, too high holds fds across thousands of pods — mitigated by the env knob and k6 evidence before/after.
 
