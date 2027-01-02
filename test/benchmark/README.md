@@ -129,6 +129,9 @@ Host labels stay out of the log.
 A missing component, failed read, restart, changed pod set or counter reset omits the count and prints a warning.
 A valid zero remains zero.
 The measurement includes background work in these processes.
+The workflow combines the `kind-ci` and `benchmark` Skaffold profiles for HEAD.
+The benchmark cluster has no Gateway API CRDs, so the second profile disables the HTTPRoute watch.
+Earlier HEAD runs can include background requests that returned HTTP 404 for the missing API.
 The reads are sequential and each snapshot has a five-second timeout.
 
 Earlier reports used the latest Prometheus scrapes.
