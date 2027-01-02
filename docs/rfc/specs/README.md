@@ -175,6 +175,7 @@ The text after the colon names the expected violation.
 | [`routecheck.tla`](routecheck.tla) · [checks](routecheck.checks) | Dual-stack executor probe timeouts and recovery | Executor |
 | [`executorha.tla`](executorha.tla) · [checks](executorha.checks) | Executor rollout readiness and leader endpoint ownership | Executor |
 | [`warmhandoff.tla`](warmhandoff.tla) · [checks](warmhandoff.checks) | Provisioner shutdown and timer callbacks during an executor handoff | RFC-0026 |
+| [`warmdemand.tla`](warmdemand.tla) · [checks](warmdemand.checks) | Eager worker admission across repeated reconciles | RFC-0026 |
 | [`warmup.tla`](warmup.tla) · [checks](warmup.checks) | Provisioner workers across disable and re-enable | RFC-0026 |
 | [`cpuadmission.tla`](cpuadmission.tla) · [checks](cpuadmission.checks) | CPU admission during a metrics outage | Pool manager |
 | [`cpuscope.tla`](cpuscope.tla) · [checks](cpuscope.checks) | Pool CPU measurements after pod replacement | Pool manager |
@@ -1901,6 +1902,19 @@ The successor represents a process starting after a graceful shutdown.
 The model assumes cooperative cancellation and excludes lease expiry during a network partition and writes already submitted to Kubernetes.
 `TestProvisionerLeaderHandoff` runs two provisioners against shared fake clients.
 `TestProvisionerJoinsFiredCallback` delays an API response across cancellation.
+
+## Outstanding demand during warm-up
+
+`warmdemand` models one function with targets from one to three pods and two worker slots.
+A reconcile reserves one slot of demand for each running worker.
+A target reduction allows existing workers to finish.
+`NoExcess` forbids new admissions beyond observed demand.
+`FillSlots` checks that each pass uses available slots while demand remains.
+`Bounded` checks the worker cap.
+Negative controls ignore workers, count them twice or remove the cap.
+`TestProvisionerOutstandingWarmups` checks repeated passes, reduced targets and failed workers.
+The model assumes accurate ready counts and serialized admission.
+It excludes informer lag, multiple provisioners and elapsed time.
 
 ## Provisioner workers during a schedule change
 
