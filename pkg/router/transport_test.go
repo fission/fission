@@ -609,6 +609,64 @@ func TestSoftStrikeOncePerRequest(t *testing.T) {
 
 // A cached Service can outlive its last pod. Use the real address cache so
 // re-resolving without evicting the refused entry cannot pass this test.
+// TestRoundTripScaleToZeroRefusalRetriesAtBaseInterval verifies that a refused
+// connection on a scale-to-zero container/newdeploy function is retried at the
+// base retry interval instead of with exponential backoff. The exponential
+// ladder burned ~25s and then returned the raw dial error (HTTP 500) while the
+// Service endpoints were still waking up (#3183).
+func TestRoundTripScaleToZeroRefusalRetriesAtBaseInterval(t *testing.T) {
+	t.Parallel()
+	dead, err := url.Parse("http://127.0.0.1:1")
+	require.NoError(t, err)
+
+	for _, fromCache := range []bool{true, false} {
+		resolver := &scriptedResolver{answers: []*url.URL{dead}, fromCache: fromCache}
+		rrt := newTestRRT(resolver, &nopTapper{}, 6, 5)
+		fn := &fv1.Function{Name: "fn", Namespace: "default"}
+		fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypeContainer
+		fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale = 0
+		rrt.fn = fn
+
+		req := httptest.NewRequest("GET", "http://router.example/fission-function/fn", nil)
+		start := time.Now()
+		_, err := rrt.RoundTrip(req)
+		require.Error(t, err)
+		elapsed := time.Since(start)
+
+		// Five waits at the 50ms base interval (~300ms with jitter) instead of
+		// 50+100+200+400+800ms = 1.55s.
+		assert.Less(t, elapsed, time.Second, "fromCache=%v", fromCache)
+		if fromCache {
+			assert.GreaterOrEqual(t, resolver.invalidated.Load(), int64(1))
+		} else {
+			assert.Zero(t, resolver.invalidated.Load())
+		}
+	}
+}
+
+// TestRoundTripFixedScaleRefusalStillBacksOff verifies the exponential backoff
+// remains in place for non-scale-to-zero functions.
+func TestRoundTripFixedScaleRefusalStillBacksOff(t *testing.T) {
+	t.Parallel()
+	dead, err := url.Parse("http://127.0.0.1:1")
+	require.NoError(t, err)
+	resolver := &scriptedResolver{answers: []*url.URL{dead}, fromCache: true}
+	rrt := newTestRRT(resolver, &nopTapper{}, 5, 5)
+	fn := &fv1.Function{Name: "fn", Namespace: "default"}
+	fn.Spec.InvokeStrategy.ExecutionStrategy.ExecutorType = fv1.ExecutorTypeContainer
+	fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale = 1
+	rrt.fn = fn
+
+	req := httptest.NewRequest("GET", "http://router.example/fission-function/fn", nil)
+	start := time.Now()
+	_, err = rrt.RoundTrip(req)
+	require.Error(t, err)
+	elapsed := time.Since(start)
+
+	// Four waits: 50+100+200+400ms = 750ms minimum.
+	assert.GreaterOrEqual(t, elapsed, 700*time.Millisecond)
+}
+
 func TestRoundTripRefusedIdleService(t *testing.T) {
 	t.Parallel()
 	for _, backend := range []fv1.ExecutorType{fv1.ExecutorTypeContainer, fv1.ExecutorTypeNewdeploy} {

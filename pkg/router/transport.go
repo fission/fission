@@ -204,6 +204,12 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 	transport, otelTransport := roundTripper.params.sharedTransport()
 
 	executingTimeout := roundTripper.params.timeout
+	// Scale-to-zero container/newdeploy Services refuse connections while the
+	// deployment is waking up. That refusal is the expected transient, not a
+	// slow backend, so its retry interval stays at the base timeout instead of
+	// escalating exponentially (which used to add up to ~25s, #3183).
+	scaleToZeroService := roundTripper.fn.GetExecutorType() != fv1.ExecutorTypePoolmgr &&
+		roundTripper.fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale == 0
 
 	// wrap the req.Body with another ReadCloser interface.
 	if req.Body != nil {
@@ -307,7 +313,10 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 				if err := waitForRetry(ctx, executingTimeout); err != nil {
 					return nil, err
 				}
-				executingTimeout = executingTimeout * time.Duration(roundTripper.params.timeoutExponent)
+				// A missing address is a resolve race, not a slow backend:
+				// keep the base retry interval instead of backing off for tens
+				// of seconds.
+				executingTimeout = roundTripper.params.timeout
 				continue
 			}
 			if otelUtils.SpanIsRecording(ctx) {
@@ -382,10 +391,9 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 		netErr := network.Adapter(err)
 		isNetDialErr := netErr != nil && netErr.IsDialError()
 		isNetTimeoutErr := netErr != nil && netErr.IsTimeoutError()
+		scaleToZeroRefusal := scaleToZeroService && isNetDialErr && netErr.IsConnRefusedError()
 		refusedService := roundTripper.urlFromCache && roundTripper.release == nil &&
-			isNetDialErr && netErr.IsConnRefusedError() &&
-			roundTripper.fn.GetExecutorType() != fv1.ExecutorTypePoolmgr &&
-			roundTripper.fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale == 0
+			scaleToZeroRefusal
 		if refusedService {
 			roundTripper.resolver.Invalidate(roundTripper.fn, roundTripper.serviceURL, InvalidateRefusedService)
 			retryCounter = 0
@@ -494,7 +502,15 @@ func (roundTripper *RetryingRoundTripper) RoundTrip(req *http.Request) (*http.Re
 		if err := waitForRetry(ctx, executingTimeout); err != nil {
 			return nil, err
 		}
-		executingTimeout = executingTimeout * time.Duration(roundTripper.params.timeoutExponent)
+		if scaleToZeroRefusal {
+			// A refused connection on a scale-to-zero Service is the wake-up
+			// transient (endpoint still propagating). Retry at the base
+			// interval; doubling the wait here is what turned a ~2s cold start
+			// into a ~27s response or a 500 when the budget ran out (#3183).
+			executingTimeout = roundTripper.params.timeout
+		} else {
+			executingTimeout = executingTimeout * time.Duration(roundTripper.params.timeoutExponent)
+		}
 	}
 
 	e := errors.New("unable to get service url for connection")

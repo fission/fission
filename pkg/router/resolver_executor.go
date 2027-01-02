@@ -176,7 +176,21 @@ func (r *executorResolver) coalescedResolve(ctx context.Context, fn *fv1.Functio
 				if err != nil {
 					return svcEntryRecord{}, err
 				}
-				return svcEntryRecord{svcURL: svcURL, cacheHit: true}, nil
+				if svcURL != nil {
+					return svcEntryRecord{svcURL: svcURL, cacheHit: true}, nil
+				}
+				// The leader failed, or its publication was invalidated before
+				// this follower read the cache. Returning a nil URL here sends
+				// the transport into a blind backoff loop (previously tens of
+				// seconds before a 500, #3183). Resolve directly instead so the
+				// follower surfaces the leader's failure or gets a fresh
+				// address.
+				svcURL, err = r.requestAddress(ctx, fn)
+				if err != nil {
+					return svcEntryRecord{}, err
+				}
+				r.fmap.assign(&fn.ObjectMeta, svcURL)
+				return svcEntryRecord{svcURL: svcURL, cacheHit: false}, nil
 			}
 			svcURL, err := r.requestAddress(ctx, fn)
 			if err != nil {
@@ -237,6 +251,11 @@ func (r *executorResolver) requestAddress(ctx context.Context, fn *fv1.Function)
 	svcURL, err := url.Parse(rawURL)
 	if err != nil {
 		// svcURL is nil on a parse error — log the raw string, not svcURL.String().
+		logger.Error(err, "error parsing service url", "service_url", rawURL)
+		return nil, err
+	}
+	if svcURL.Host == "" {
+		err := fmt.Errorf("executor returned an empty service address for function %s/%s", fn.Namespace, fn.Name)
 		logger.Error(err, "error parsing service url", "service_url", rawURL)
 		return nil, err
 	}
