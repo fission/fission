@@ -1,0 +1,6 @@
+muxadmit-repeat:OnlyInstalled
+muxadmit-late:OnlyInstalled
+muxadmit-reject:OnlyInstalled
+muxadmit-shadow:OnlyInstalled
+muxadmit-fail:KeepPending
+muxadmit-drop:KeepPending

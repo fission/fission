@@ -167,3 +167,66 @@ func TestMaterializationHomeClaim(t *testing.T) {
 	applySpec(t, tbl, pSpec("home", t0, func(s *RouteSpec) { s.ExactPath = "/" }))
 	assert.True(t, tbl.Materialization().HomeClaimed)
 }
+
+func TestConflictMethodOwners(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		methods [][]string
+		want    []string
+	}{
+		{"later duplicate", [][]string{{"GET"}, {"POST"}, {"POST"}}, []string{"c:b"}},
+		{"case insensitive", [][]string{{"get"}, {"GET"}}, []string{"b:a"}},
+		{"partial shadow", [][]string{{"GET"}, {"GET", "POST"}, {"POST"}}, []string{"b:a", "c:b"}},
+		{"first registration wins", [][]string{{"GET"}, {"POST"}, {"POST", "GET"}}, []string{"c:a"}},
+		{"no methods", [][]string{nil, {"POST", "POST"}, {"post"}}, []string{"c:b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := New()
+			for i, methods := range tc.methods {
+				applySpec(t, tbl, pSpec(string(rune('a'+i)), time.Time{}, func(s *RouteSpec) {
+					s.ExactPath = "/dup"
+					s.Methods = methods
+				}))
+			}
+			var got []string
+			for _, c := range tbl.Materialization().Conflicts {
+				got = append(got, c.Loser.Name+":"+c.Winner.Name)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestInstalledTriggerShape(t *testing.T) {
+	t.Parallel()
+	tbl := New()
+	s := pSpec("route", time.Time{}, func(s *RouteSpec) { s.ExactPath = "/old" })
+	applySpec(t, tbl, s)
+	installed := tbl.Materialization().Installation
+	check := func(generation int64, current, installedHere bool) {
+		t.Helper()
+		gotCurrent, gotInstalled := tbl.TriggerState(installed, s.TriggerUID, generation)
+		assert.Equal(t, current, gotCurrent)
+		assert.Equal(t, installedHere, gotInstalled)
+	}
+	check(1, true, true)
+	next := *s
+	next.TriggerGen++
+	require.Equal(t, HandlerSwapped, tbl.ApplyTrigger(&next, func() http.Handler { return tagHandler("updated") }))
+	check(1, false, false)
+	check(2, true, true)
+	changed := next
+	changed.ExactPath = "/new"
+	changed.TriggerGen++
+	applySpec(t, tbl, &changed)
+	check(3, true, false)
+	installed = tbl.Materialization().Installation
+	check(3, true, true)
+	tbl.DeleteTrigger(s.TriggerUID)
+	check(3, false, false)
+	rebuilt := changed
+	applySpec(t, tbl, &rebuilt)
+	check(3, true, false)
+}

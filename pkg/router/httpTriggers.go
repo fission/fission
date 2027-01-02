@@ -91,10 +91,9 @@ type HTTPTriggerSet struct {
 	// pendingConditions holds triggers whose shape change is waiting on the
 	// debounced materialize; their RouteAdmitted conditions are marked after
 	// the swap so conditions reflect observable state. conflictLosers tracks
-	// the triggers currently shadowed by a route conflict (phase 2): written
-	// by materialize, read by the apply path (reconcilers + resync) through
-	// isConflictLoser, so both maps share pendingMu.
+	// the shadowed triggers in the same installed public mux.
 	pendingMu         sync.Mutex
+	installed         routetable.Installation
 	pendingConditions map[types.UID]*fv1.HTTPTrigger
 	conflictLosers    map[types.NamespacedName]routetable.Conflict
 	// materializeDirty is set when a materialize attempt fails, so the
@@ -483,8 +482,15 @@ func (ts *HTTPTriggerSet) markTriggerCondition(ctx context.Context, trigger *fv1
 		if cur.UID != trigger.UID || cur.Generation != trigger.Generation || cur.DeletionTimestamp != nil {
 			return nil
 		}
-		if conditions.IsAt(cur.Status.Conditions, wantAdmitted) && conditions.IsAt(cur.Status.Conditions, wantReady) {
+		if cur != trigger && !ts.decisionStillCurrent(cur, reason, admittedMessage) {
 			return nil
+		}
+		if conditions.IsAt(cur.Status.Conditions, wantAdmitted) && conditions.IsAt(cur.Status.Conditions, wantReady) {
+			// A different winner is a meaningful change even when the
+			// losing trigger's generation and reason are unchanged.
+			if reason != fv1.HTTPTriggerReasonRouteConflict || conditions.Find(cur.Status.Conditions, wantAdmitted.Type).Message == wantAdmitted.Message {
+				return nil
+			}
 		}
 
 		base := &fv1.HTTPTrigger{ResourceVersion: cur.ResourceVersion, Status: cur.Status}
