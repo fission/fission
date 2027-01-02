@@ -5,6 +5,7 @@
 package router
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -674,4 +675,54 @@ func TestServiceRefusalLastAttempt(t *testing.T) {
 			assert.Equal(t, tc.want, resolver.invalidated.Load())
 		})
 	}
+}
+
+// Keep the peer open so a server FIN cannot hide use of an expired socket.
+func TestRuntimeIdleConnection(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		params := newTestParams(1, 1)
+		tr, _ := params.sharedTransport()
+		defer tr.CloseIdleConnections()
+		var dials atomic.Int32
+		tr.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				reader := bufio.NewReader(server)
+				for {
+					req, err := http.ReadRequest(reader)
+					if err != nil {
+						return
+					}
+					_, err = io.Copy(io.Discard, req.Body)
+					_ = req.Body.Close()
+					if !assert.NoError(t, err) {
+						return
+					}
+					if _, err := io.WriteString(server, "HTTP/1.1 204 No Content\r\n\r\n"); !assert.NoError(t, err) {
+						return
+					}
+				}
+			}()
+			return client, nil
+		}
+		post := func() {
+			t.Helper()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://runtime:8888/", strings.NewReader("{}"))
+			require.NoError(t, err)
+			resp, err := tr.RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusNoContent, resp.StatusCode)
+		}
+		post()
+		time.Sleep(time.Second)
+		post()
+		assert.Equal(t, int32(1), dials.Load(), "reuse the warm socket")
+		time.Sleep(5 * time.Second)
+		post()
+		assert.Equal(t, int32(2), dials.Load(), "dial before Node can close the idle socket")
+	})
 }
