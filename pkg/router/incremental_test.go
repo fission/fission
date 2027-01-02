@@ -5,6 +5,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -631,6 +632,80 @@ func TestIncrementalConflictLoserSurvivesHandlerSwap(t *testing.T) {
 	_, err = ts.resync(t.Context(), false)
 	require.NoError(t, err)
 	assertLoserFalse("after resync")
+}
+
+// afterLookupReader delivers a watch event after a cache read captured a
+// miss, but before the caller can register the unresolved dependency.
+type afterLookupReader struct {
+	client.Reader
+	after func()
+}
+
+func (r *afterLookupReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := r.Reader.Get(ctx, key, obj, opts...)
+	if err != nil && r.after != nil {
+		after := r.after
+		r.after = nil
+		after()
+	}
+	return err
+}
+
+func TestIncrementalCreateDuringLookup(t *testing.T) {
+	t.Parallel()
+	trigger := incrTrigger("early", "default", 1, "/early", "late-fn")
+	ts, cl := newIncrementalTS(t, trigger)
+	fc := fissionfake.NewSimpleClientset(trigger)
+	ts.fissionClient = fc
+	fn := incrFn("late-fn", "default", 1)
+	reader := &afterLookupReader{Reader: cl, after: func() {
+		require.NoError(t, cl.Create(t.Context(), fn))
+		_, err := ts.applyFunctionIncremental(t.Context(), fn)
+		require.NoError(t, err)
+	}}
+	ts.resolver.reader = reader
+	_, err := ts.applyTriggerIncremental(t.Context(), trigger)
+	require.NoError(t, err)
+	require.Nil(t, reader.after)
+	ts.materialize(t.Context())
+	public, _ := muxes(ts)
+	assert.True(t, muxMatches(public, http.MethodGet, "/early"), "the route must serve without a resync")
+	got, err := fc.CoreV1().HTTPTriggers("default").Get(t.Context(), "early", metav1.GetOptions{})
+	require.NoError(t, err)
+	requireCondition(t, got, fv1.HTTPTriggerConditionRouteAdmitted, metav1.ConditionTrue, fv1.HTTPTriggerReasonRouteAdmitted)
+}
+
+func TestIncrementalLookupSkipsChangedTrigger(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"deleted", "replaced", "edited"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			trigger := incrTrigger("early", "default", 1, "/early", "late-fn")
+			ts, cl := newIncrementalTS(t, trigger)
+			ts.resolver.reader = &afterLookupReader{Reader: cl, after: func() {
+				require.NoError(t, cl.Create(t.Context(), incrFn("late-fn", "default", 1)))
+				next := trigger.DeepCopy()
+				switch change {
+				case "deleted":
+					require.NoError(t, cl.Delete(t.Context(), next))
+				case "replaced":
+					require.NoError(t, cl.Delete(t.Context(), next))
+					next.UID = "replacement"
+					next.ResourceVersion = ""
+					require.NoError(t, cl.Create(t.Context(), next))
+				case "edited":
+					next.Generation++
+					next.Spec.RelativeURL = "/other"
+					require.NoError(t, cl.Update(t.Context(), next))
+				}
+			}}
+			_, err := ts.applyTriggerIncremental(t.Context(), trigger)
+			require.NoError(t, err)
+			ts.materialize(t.Context())
+			public, _ := muxes(ts)
+			assert.False(t, muxMatches(public, http.MethodGet, "/early"))
+		})
+	}
 }
 
 // TestIncrementalFunctionCreatedAfterTrigger pins the unresolved-index

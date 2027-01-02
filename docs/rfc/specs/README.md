@@ -159,6 +159,7 @@ The text after the colon names the expected violation.
 | [`toolqueue.tla`](toolqueue.tla) · [checks](toolqueue.checks) | MCP Function and alias event ordering | RFC-0025 |
 | [`toolalias.tla`](toolalias.tla) · [checks](toolalias.checks) | MCP tool withdrawal and alias fallback | RFC-0025 |
 | [`externalroute.tla`](externalroute.tla) · [checks](externalroute.checks) | External route cleanup across tenants and delayed watch events | [RFC-0007](../0007-gateway-api-route-provider.md#route-ownership-and-cleanup) |
+| [`routewake.tla`](routewake.tla) · [checks](routewake.checks) | Function creation during trigger lookup | RFC-0013 |
 | [`routeowner.tla`](routeowner.tla) · [checks](routeowner.checks) | Function replacement and pinned route ownership | RFC-0013 and RFC-0025 |
 | [`claimcleanup.tla`](claimcleanup.tla) · [checks](claimcleanup.checks) | Failed specialization and Istio target cleanup | Pool manager |
 | [`podaddress.tla`](podaddress.tla) · [checks](podaddress.checks) | Pod ownership at adoption and address validation on a cache hit | Pool manager |
@@ -1495,6 +1496,18 @@ A known target from another Function or a snapshot without Tool settings require
 The model treats reconciliation as atomic and excludes API failures and tool name conflicts.
 `TestAliasToolOwnership` checks registry and condition updates.
 `TestAliasToolWithdrawalAndRecovery` checks the SDK tool list over HTTP.
+
+## Function creation during trigger lookup
+
+`routewake` interleaves a trigger lookup, dependency registration and a second lookup with one Function creation.
+The cache exposes the Function before the router processes its create event.
+The router must admit the route without a periodic resync.
+Removing the second read loses a create event before registration.
+Removing the index loses a create event after both reads.
+`TestIncrementalCreateDuringLookup` checks the first race.
+`TestIncrementalFunctionCreatedAfterTrigger` checks the second.
+The model assumes a stable trigger and successful cache operations.
+`TestIncrementalLookupSkipsChangedTrigger` separately checks deletion, replacement and edits before recovery.
 
 ## Route ownership after Function replacement
 
