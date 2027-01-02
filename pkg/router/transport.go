@@ -558,10 +558,10 @@ const (
 	// (which throttles reuse and caps RPS); override via
 	// ROUTER_ROUND_TRIP_MAX_IDLE_CONNS_PER_HOST.
 	defaultMaxIdleConnsPerHost = 256
-	// transportIdleConnTimeout is deliberately shorter than the poolmgr idle
-	// reap window (120s) and aligned with the RFC-0002 drain grace floor
-	// (30s), bounding how long a pooled connection can outlive its pod.
-	transportIdleConnTimeout = 30 * time.Second
+	// Retire idle sockets before Node's 5s keep-alive timeout. A POST
+	// racing the peer close can fail after a partial write and cannot
+	// safely be replayed. Active requests are unaffected.
+	transportIdleConnTimeout = 4 * time.Second
 	// defaultDialTimeout caps a dial whose request context carries no
 	// dialTimeoutKey. RoundTrip always sets the key; this is the defensive
 	// bound for any future caller that forgets — without it, a streaming
