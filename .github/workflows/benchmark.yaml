@@ -51,6 +51,7 @@ on:
     paths:
       - "**.go"
       - "charts/**"
+      - "skaffold.yaml"
       - "test/**"
       - go.mod
       - go.sum
@@ -60,6 +61,7 @@ on:
     paths:
       - "**.go"
       - "charts/**"
+      - "skaffold.yaml"
       - "test/**"
       - go.mod
       - go.sum
@@ -277,12 +279,26 @@ jobs:
             --version "${ver#v}" -n fission --skip-crds --wait --timeout 8m \
             --set routerServiceType=NodePort \
             --set router.replicas=1 \
+            --set debugEnv=false \
+            --set router.displayAccessLog=false \
             --set pprof.enabled=true \
             --set prometheus.serviceEndpoint=http://prometheus-operated.monitoring.svc.cluster.local:9090 \
             --set serviceMonitor.enabled=true \
             --set podMonitor.enabled=true \
             --set serviceMonitor.additionalServiceMonitorLabels.release=prometheus \
             --set podMonitor.additionalPodMonitorLabels.release=prometheus
+
+      - name: Verify router logging settings
+        run: |
+          set -euo pipefail
+          kubectl -n fission get deployment router -o json |
+            jq -e '
+              [.spec.template.spec.containers[] | select(.name == "router") | .env[]
+                | select(.name == "DEBUG_ENV" or .name == "DISPLAY_ACCESS_LOG")
+                | {name, value}] | sort_by(.name) == [
+                  {name: "DEBUG_ENV", value: "false"},
+                  {name: "DISPLAY_ACCESS_LOG", value: "false"}
+                ]'
 
       - name: Harden in-cluster DNS
         timeout-minutes: 6
