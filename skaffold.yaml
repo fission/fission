@@ -221,6 +221,16 @@ profiles:
       - op: add
         path: /manifests/helm/releases/0/setValues/executor.provisionedConcurrency.reconcileInterval
         value: "10s"
+  # Compose with kind-ci for benchmarks. The benchmark cluster has no
+  # Gateway API CRDs, so an HTTPRoute watch would keep retrying a 404.
+  - name: benchmark
+    patches:
+      - op: replace
+        path: /manifests/helm/releases/0/setValues/gatewayAPI.enabled
+        value: "false"
+      - op: replace
+        path: /manifests/helm/releases/0/setValues/gatewayAPI.defaultParentRef
+        value: ""
   # Exercise fetcher downloads even on clusters that support image volumes.
   - name: oci-fetcher
     patches:
