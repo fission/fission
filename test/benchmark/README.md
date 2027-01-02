@@ -140,6 +140,10 @@ The measurement includes background work in these processes.
 The workflow combines the `kind-ci` and `benchmark` Skaffold profiles for HEAD.
 The benchmark cluster has no Gateway API CRDs, so the second profile disables the HTTPRoute watch.
 Earlier HEAD runs can include background requests that returned HTTP 404 for the missing API.
+The benchmark profile also disables debug logging and router access logs to match the release charts.
+CI checks the router deployment in both installations before measuring traffic.
+Earlier HEAD runs with verbose logging include per-request connection tracing and access log overhead.
+Compare those results separately.
 The reads are sequential and each snapshot has a five-second timeout.
 
 Earlier reports used the latest Prometheus scrapes.

@@ -225,6 +225,13 @@ profiles:
   # Gateway API CRDs, so an HTTPRoute watch would keep retrying a 404.
   - name: benchmark
     patches:
+      # Match released charts. Integration tests still need verbose logs.
+      - op: replace
+        path: /manifests/helm/releases/0/setValues/debugEnv
+        value: "false"
+      - op: replace
+        path: /manifests/helm/releases/0/setValues/router.displayAccessLog
+        value: "false"
       - op: replace
         path: /manifests/helm/releases/0/setValues/gatewayAPI.enabled
         value: "false"
