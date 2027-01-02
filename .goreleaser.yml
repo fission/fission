@@ -59,9 +59,6 @@ builds:
       - darwin
     binary: fission
     dir: ./cmd/fission-cli
-    ignore:
-      - goos: windows
-        goarch: arm64
   - <<: *build-linux
     id: pre-upgrade-checks
     binary: pre-upgrade-checks
