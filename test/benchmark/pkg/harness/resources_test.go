@@ -152,3 +152,37 @@ func TestSourcePackageObservation(t *testing.T) {
 		})
 	}
 }
+
+func TestRepeatedProvisioningNames(t *testing.T) {
+	t.Parallel()
+	names := map[string]bool{}
+	for _, run := range []string{"run-1798886244", "run-1798886245"} {
+		fc := fissionfake.NewSimpleClientset() //nolint:staticcheck
+		fc.PrependReactor("create", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+			obj := a.(ktesting.CreateAction).GetObject().(metav1.Object)
+			obj.SetUID("test-id")
+			return false, nil, nil
+		})
+		env := Env{Namespace: "default", RunID: run, Clients: &cluster.Clients{Fission: fc}}
+		assert.Equal(t, "fn-warm-path-"+run, env.NewScope("warm-path").Name("fn"))
+		for _, label := range []string{"provisioned-warm-starvation-r0", "provisioned-warm-starvation-r1"} {
+			for _, phase := range []string{"baseline-i0", "treatment-i0", "treatment-i1"} {
+				sc := env.NewScope(label).SubScope(phase)
+				name := sc.Name("fn")
+				require.NoError(t, sc.CreateCodeFunction(t.Context(), FunctionOptions{Name: name, Env: "python", Code: []byte("code")}))
+				client := fc.CoreV1()
+				fn, err := client.Functions(env.Namespace).Get(t.Context(), name, metav1.GetOptions{})
+				require.NoError(t, err)
+				ref := fn.Spec.Package.PackageRef
+				assert.NoError(t, ref.Validate())
+				_, err = client.Packages(env.Namespace).Get(t.Context(), ref.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				for _, resource := range []string{name, sc.Name("route"), ref.Name} {
+					assert.NoError(t, fv1.ValidateKubeName("resource", resource))
+					assert.False(t, names[resource], resource)
+					names[resource] = true
+				}
+			}
+		}
+	}
+}

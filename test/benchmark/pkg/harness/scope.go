@@ -6,9 +6,12 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"sync"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Scope is a per-scenario resource lifecycle: resources it creates register a
@@ -42,9 +45,21 @@ func (s *Scope) SubScope(suffix string) *Scope {
 }
 
 // Name returns a scenario- and run-unique resource name with the given prefix,
-// kept within DNS-1123 limits by the short prefixes/IDs callers use.
+// including nested iteration and repetition labels.
 func (s *Scope) Name(prefix string) string {
-	return fmt.Sprintf("%s-%s-%s", prefix, s.label, s.env.RunID)
+	return resourceName(fmt.Sprintf("%s-%s-%s", prefix, s.label, s.env.RunID))
+}
+
+// Preserve short names. Hash the full name so different runs, repetitions
+// and iterations stay distinct even when the suffix has to be shortened.
+func resourceName(name string) string {
+	const limit = validation.DNS1123LabelMaxLength
+	if len(name) <= limit {
+		return name
+	}
+	const digestBytes = 8
+	sum := sha256.Sum256([]byte(name))
+	return fmt.Sprintf("%s-%x", name[:limit-1-2*digestBytes], sum[:digestBytes])
 }
 
 func (s *Scope) addCleanup(name string, fn func(context.Context) error) {

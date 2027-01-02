@@ -133,7 +133,7 @@ func (s *Scope) CreateCodeFunction(ctx context.Context, o FunctionOptions) error
 		o.FunctionTimeout = 60
 	}
 
-	pkgName := o.Name + "-pkg"
+	pkgName := resourceName(o.Name + "-pkg")
 	pkg := &fv1.Package{
 		ObjectMeta: metav1.ObjectMeta{Name: pkgName, Namespace: ns},
 		Spec: fv1.PackageSpec{
