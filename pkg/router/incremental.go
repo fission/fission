@@ -147,26 +147,42 @@ func (ts *HTTPTriggerSet) applyTriggerIncremental(ctx context.Context, trigger *
 	}
 
 	rr, err := ts.resolver.resolve(ctx, *trigger)
-	if err != nil {
+	if errors.Is(err, errFunctionNotFound) {
+		res, ok := ts.routeTable.RejectTrigger(key, observed, referencedFunctions(trigger), referencedAliases(trigger))
+		if !ok {
+			return res, changedOwner()
+		}
+		if res == routetable.ShapeChanged {
+			ts.signalMaterialize()
+		}
+		ts.updateRoutesGauge()
+
+		// A creation can reach the cache and finish its cascade between
+		// the first lookup and RejectTrigger indexing this dependency.
+		// Read once more with the index in place. Later events will find
+		// the trigger through the index, even if this read still misses.
+		rr, err = ts.resolver.resolve(ctx, *trigger)
 		if errors.Is(err, errFunctionNotFound) {
-			// The referenced function does not exist: drop the route (it
-			// would 404 anyway) and say so on the trigger. The unresolved
-			// index keeps the trigger→function edge alive, so the function's
-			// create event re-admits the route immediately via the cascade.
-			res, ok := ts.routeTable.RejectTrigger(key, observed, referencedFunctions(trigger), referencedAliases(trigger))
-			if !ok {
-				return res, changedOwner()
-			}
 			routeTableApplies.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "rejected")))
-			if res == routetable.ShapeChanged {
-				ts.signalMaterialize()
-			}
-			ts.updateRoutesGauge()
 			ts.markTriggerCondition(ctx, trigger, metav1.ConditionFalse, fv1.HTTPTriggerReasonFunctionNotFound,
 				"router cannot resolve the trigger's function reference: "+err.Error(),
 				"trigger is not serving because its function does not exist")
 			return res, nil
 		}
+		if err != nil {
+			return res, err
+		}
+		// RejectTrigger removed the old owner. Check the trigger again
+		// before recovering a route that may have changed in the meantime.
+		current := &fv1.HTTPTrigger{}
+		if err := ts.client.Get(ctx, key, current); err != nil {
+			return res, client.IgnoreNotFound(err)
+		}
+		if current.UID != trigger.UID || current.Generation != trigger.Generation {
+			return res, nil
+		}
+		observed = ""
+	} else if err != nil {
 		// Transient reader error: requeue with backoff and keep serving the
 		// last-known-good route.
 		return routetable.NoChange, err

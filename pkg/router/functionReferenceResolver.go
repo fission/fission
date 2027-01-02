@@ -132,7 +132,7 @@ func (frr *functionReferenceResolver) getFunction(ctx context.Context, namespace
 	f := &fv1.Function{}
 	err := frr.reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, f)
 	if apierrors.IsNotFound(err) {
-		frr.logger.Error(nil, "function does not exists", "name", name, "namespace", namespace)
+		frr.logger.V(1).Info("function missing from cache", "name", name, "namespace", namespace)
 		return nil, fmt.Errorf("function %s/%s does not exist: %w", namespace, name, errFunctionNotFound)
 	}
 	if err != nil {
