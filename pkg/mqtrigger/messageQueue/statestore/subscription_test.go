@@ -89,6 +89,11 @@ func newTestProvider(t *testing.T, routerURL string) *Statestore {
 	if testing.Verbose() {
 		logger = funcr.New(func(prefix, args string) { t.Log(prefix, args) }, funcr.Options{Verbosity: 2})
 	}
+	// Closing any parallel httptest server closes idle connections on
+	// the default transport. Give each provider its own connection pool
+	// so unrelated cleanup cannot cause an extra delivery attempt.
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
 	return &Statestore{
 		logger:          logger,
 		routerURL:       routerURL,
@@ -96,7 +101,7 @@ func newTestProvider(t *testing.T, routerURL string) *Statestore {
 		el:              el,
 		kv:              kv,
 		pub:             mqpub.NewStatestorePublisher(el),
-		client:          http.DefaultClient,
+		client:          client,
 		subs:            newSubscriptionSet(),
 		reaperMaxAge:    maxStreamAge,
 		reaperMaxEvents: maxStreamEvents,
