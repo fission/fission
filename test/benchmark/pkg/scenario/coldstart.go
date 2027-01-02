@@ -7,8 +7,6 @@ package scenario
 import (
 	"context"
 	"fmt"
-	"io"
-	"net/http"
 	"time"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -95,49 +93,7 @@ func (c *coldStart) measureOne(ctx context.Context, sc *harness.Scope, envName s
 	})
 }
 
-// measureFirstSuccess polls url and returns the cold-start latency. 404s mean
-// the route has not propagated yet and are discarded. The clock starts on the
-// first non-404 (route live, provisioning begins) and the returned latency runs
-// to the first 2xx — so a newdeploy scale-from-zero that surfaces transient
-// 5xx/timeouts while provisioning is measured in full, not deflated to the
-// post-warm request. For poolmgr (router blocks through specialization and
-// returns 2xx directly) this collapses to that single request's latency.
 func measureFirstSuccess(ctx context.Context, url string, timeout time.Duration) (time.Duration, bool) {
-	client := &http.Client{Timeout: timeout}
-	var coldStart time.Time
-	var started bool
-	var latency time.Duration
-	err := harness.Poll(ctx, timeout, 200*time.Millisecond, func(ctx context.Context) (bool, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return false, err
-		}
-		t0 := time.Now()
-		resp, err := client.Do(req)
-		if err != nil {
-			return false, nil // not up yet; keep polling
-		}
-		status := resp.StatusCode
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if status == http.StatusNotFound {
-			return false, nil // route not propagated yet
-		}
-		// First non-404 means the route is live and provisioning has begun —
-		// anchor the clock there, then return at the first 2xx so the latency
-		// spans the full provisioning (incl. any transient 5xx).
-		if !started {
-			coldStart = t0
-			started = true
-		}
-		if status >= 200 && status < 300 {
-			latency = time.Since(coldStart)
-			return true, nil
-		}
-		return false, nil
-	})
-	if err != nil {
-		return 0, false
-	}
-	return latency, true
+	latency, err := harness.MeasureColdStart(ctx, url, timeout)
+	return latency, err == nil
 }

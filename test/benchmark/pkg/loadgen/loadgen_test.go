@@ -7,6 +7,7 @@ package loadgen
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -218,4 +219,38 @@ func TestHTTPTargetObserve(t *testing.T) {
 	assert.Equal(t, obs{status: 0, headerVal: "", err: true, hasLatency: true}, got[2],
 		"a request that produced no response must observe status 0 — and still carry a latency, "+
 			"because a 30s client timeout reads very differently from a fast connection refusal")
+}
+
+func TestIncompleteResponse(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "12")
+		w.Header().Set("X-Fission-Component", "function")
+		_, _ = w.Write([]byte("part"))
+	}))
+	t.Cleanup(srv.Close)
+	var observed []Observation
+	target := NewHTTPTarget(HTTPTargetConfig{
+		URL: srv.URL, ObserveHeader: "X-Fission-Component",
+		Observe: func(o Observation) { observed = append(observed, o) },
+	})
+	n, err := target.Do(t.Context())
+	assert.Equal(t, int64(4), n)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Len(t, observed, 1)
+	assert.Equal(t, http.StatusOK, observed[0].Status)
+	assert.Equal(t, "function", observed[0].HeaderVal)
+	assert.ErrorIs(t, observed[0].Err, io.ErrUnexpectedEOF)
+}
+
+func TestTargetRedirect(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/other", http.StatusFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	_, err := NewHTTPTarget(HTTPTargetConfig{URL: srv.URL}).Do(t.Context())
+	require.ErrorIs(t, err, HTTPStatusError(http.StatusFound))
 }

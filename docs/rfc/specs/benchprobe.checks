@@ -1,0 +1,4 @@
+benchprobe-partial:Direct
+benchprobe-redirect:Direct
+benchprobe-late:Direct
+benchprobe-reset:Timed

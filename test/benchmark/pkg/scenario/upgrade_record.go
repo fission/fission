@@ -33,9 +33,8 @@ const (
 
 // classifyOutcome maps a request observation to its budget bucket.
 //
-//   - status 0 (no response at all: dial error, reset, client timeout) →
-//     transport — the strictest bucket; the router never answered.
-//   - 2xx → ok.
+//   - No response or an incomplete 2xx body → transport.
+//   - Complete 2xx → ok.
 //   - non-2xx carrying the RFC-0015 attribution header → platform_attributed.
 //     ANY component value counts, including `function` and 499
 //     client_disconnect: the header proves the router answered and classified,
@@ -44,7 +43,7 @@ const (
 //     rebuilt-but-empty route table).
 func classifyOutcome(o loadgen.Observation) string {
 	switch {
-	case o.Status == 0:
+	case o.Status == 0 || (o.Status >= 200 && o.Status < 300 && o.Err != nil):
 		return bucketTransport
 	case o.Err == nil:
 		return bucketOK

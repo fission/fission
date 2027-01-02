@@ -9,6 +9,7 @@ The text after the colon names the expected violation.
 
 | Spec | Models | For |
 |------|--------|-----|
+| [`benchprobe.tla`](benchprobe.tla) · [checks](benchprobe.checks) | Route readiness and cold-start timing | RFC-0020 benchmarks |
 | [`benchcalls.tla`](benchcalls.tla) · [checks](benchcalls.checks) | API call counts across process restarts and stale scrapes | RFC-0020 benchmarks |
 | [`benchsetup.tla`](benchsetup.tla) · [checks](benchsetup.checks) | Package readiness and replacement during benchmark setup and cleanup | RFC-0020 benchmarks |
 | [`benchrun.tla`](benchrun.tla) · [checks](benchrun.checks) | Scenario deadlines, cancellation and checkpoint replacement | RFC-0020 benchmarks |
@@ -266,6 +267,13 @@ See `TestFunctionCacheMiss`, `TestFunctionCleanupRetry`, `TestFunctionDeleteAfte
 `TestFunctionFinalizerReplacement` and `TestFunctionFinalizerDrain`.
 
 ## Benchmark progress
+
+`benchprobe` checks up to four attempts with equal durations.
+It accepts only a complete 2xx before the deadline and excludes only leading 404 responses.
+Negative controls accept a partial response, a redirect or a late success, or discard a disconnect.
+`TestProbeTiming` checks unequal durations and retry delays.
+`TestColdStartProbe` checks the HTTP behavior.
+The model excludes retries inside the HTTP transport.
 
 `benchcalls` checks two pods with independent counters and process identities.
 Each series present at the first read must still exist and must not decrease.

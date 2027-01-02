@@ -39,6 +39,7 @@ func TestClassifyOutcomeAndCounterParity(t *testing.T) {
 		o      loadgen.Observation
 		bucket string
 	}{
+		{"truncated 2xx", loadgen.Observation{Status: 200, HeaderVal: "function", Err: errors.New("truncated")}, bucketTransport},
 		{"2xx is ok", loadgen.Observation{Status: 200}, bucketOK},
 		{"no response is transport", loadgen.Observation{Status: 0, Err: errors.New("dial tcp: connection refused")}, bucketTransport},
 		{"client timeout is transport", loadgen.Observation{Status: 0, Err: context.DeadlineExceeded, Latency: 30 * time.Second}, bucketTransport},
