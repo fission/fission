@@ -6,7 +6,10 @@ package harness
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"time"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -14,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+	"github.com/fission/fission/test/benchmark/pkg/loadgen"
 )
 
 // WaitForPoolReady polls until at least minReady generic runtime pods for the
@@ -48,21 +52,59 @@ func countReady(pods []apiv1.Pod) int {
 // WaitForRoutable warms the function through the trigger's primary method.
 // A GET probe can never reach a POST-only trigger.
 func (e *Env) WaitForRoutable(ctx context.Context, route RouteOptions, timeout time.Duration) error {
-	method := route.allowedMethods()[0]
-	client := &http.Client{Timeout: 30 * time.Second}
-	url := e.routerURL + route.URL
-	return Poll(ctx, timeout, 1*time.Second, func(ctx context.Context) (bool, error) {
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: loadgen.StopRedirect}
+	_, err := probeRoute(ctx, client, route.allowedMethods()[0], e.routerURL+route.URL, timeout, time.Second)
+	return err
+}
+
+// MeasureColdStart excludes leading 404 responses while a route propagates.
+// A failed connection can hide provisioning, so retain its full duration.
+func MeasureColdStart(ctx context.Context, url string, timeout time.Duration) (time.Duration, error) {
+	client := &http.Client{CheckRedirect: loadgen.StopRedirect}
+	return probeRoute(ctx, client, http.MethodGet, url, timeout, 200*time.Millisecond)
+}
+
+func probeRoute(ctx context.Context, client *http.Client, method, url string, timeout, interval time.Duration) (time.Duration, error) {
+	begin := time.Now()
+	var first time.Time
+	var attempts, leading404, disconnected, incomplete, status int
+	err := Poll(ctx, timeout, interval, func(ctx context.Context) (bool, error) {
 		req, err := http.NewRequestWithContext(ctx, method, url, nil)
 		if err != nil {
 			return false, err
 		}
+		attempts++
+		start := time.Now()
 		resp, err := client.Do(req)
-		if err != nil {
-			return false, nil // router/pod not up yet; keep polling
+		if err == nil {
+			status = resp.StatusCode
+			defer resp.Body.Close()
+			_, err = io.Copy(io.Discard, resp.Body)
+			if err != nil {
+				incomplete++
+			}
+		} else {
+			status = 0
+			disconnected++
 		}
-		_ = resp.Body.Close()
-		return resp.StatusCode >= 200 && resp.StatusCode < 300, nil
+		if first.IsZero() {
+			if status == http.StatusNotFound {
+				leading404++
+				return false, nil
+			}
+			first = start
+		}
+		return err == nil && status >= 200 && status < 300, nil
 	})
+	end := time.Now()
+	if elapsed := end.Sub(begin); err != nil || elapsed >= 5*time.Second {
+		fmt.Fprintf(os.Stderr, "route probe method=%s elapsed=%s attempts=%d leading404=%d transport_errors=%d incomplete=%d last_status=%d success=%t\n",
+			method, elapsed, attempts, leading404, disconnected, incomplete, status, err == nil)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return end.Sub(first), nil
 }
 
 func podReady(pod *apiv1.Pod) bool {

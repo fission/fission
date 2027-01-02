@@ -47,8 +47,8 @@ type Observation struct {
 	// transport-level failures a status-only view cannot distinguish from
 	// the load driver's own saturation accounting.
 	Status int
-	// HeaderVal is the response's ObserveHeader value ("" when absent or on
-	// transport error).
+	// HeaderVal is the response's ObserveHeader value ("" when absent or if
+	// no response headers arrived).
 	HeaderVal string
 	// Err is nil exactly when the request completed with a 2xx status.
 	Err error
@@ -89,9 +89,12 @@ func NewHTTPTarget(cfg HTTPTargetConfig) *HTTPTarget {
 	}
 	return &HTTPTarget{
 		cfg:    cfg,
-		client: &http.Client{Transport: rt, Timeout: cfg.Timeout},
+		client: &http.Client{Transport: rt, Timeout: cfg.Timeout, CheckRedirect: StopRedirect},
 	}
 }
+
+// StopRedirect keeps a benchmark request on its original route.
+func StopRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // Do issues one request and returns the number of response bytes read. A
 // non-2xx status is reported as an error so it counts against the error rate.
@@ -116,18 +119,18 @@ func (t *HTTPTarget) Do(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	n, _ := io.Copy(io.Discard, resp.Body)
-	var statusErr error
+	n, err := io.Copy(io.Discard, resp.Body)
+	// Preserve explicit failure codes for workload accounting, including 429.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		statusErr = HTTPStatusError(resp.StatusCode)
+		err = HTTPStatusError(resp.StatusCode)
 	}
 	if t.cfg.Observe != nil {
 		t.cfg.Observe(Observation{
 			Status:    resp.StatusCode,
 			HeaderVal: resp.Header.Get(t.cfg.ObserveHeader),
-			Err:       statusErr,
+			Err:       err,
 			Latency:   time.Since(start),
 		})
 	}
-	return n, statusErr
+	return n, err
 }

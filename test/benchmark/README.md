@@ -85,6 +85,14 @@ The workflow uses only the final `results.json` for the report and trends.
 Select with `--scenarios name1,name2` and/or `--tags smoke,latency`.
 The `smoke` tag is a fast subset (cold-start-poolmgr + warm-path).
 
+### HTTP measurements
+
+Route probes and HTTP load targets require a complete 2xx response from the requested route.
+They do not follow redirects.
+Cold-start latency excludes leading 404 responses during route propagation.
+It includes the first connection failure or other response and all retries through the first success.
+Slow probes (at least five seconds) and failed probes log elapsed time and retry counts to stderr.
+
 ### Eventing measurements
 
 `publish_error_rate` includes all failed attempts after warm-up.

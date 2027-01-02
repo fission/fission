@@ -85,3 +85,40 @@ func TestWaitForRoutable(t *testing.T) {
 		})
 	}
 }
+
+type probeTransport func(*http.Request) (*http.Response, error)
+
+func (f probeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProbeTiming(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		statuses []int
+		want     time.Duration
+	}{
+		{"propagation", []int{404, 404, 204}, time.Second},
+		{"provisioning", []int{404, 503, 404, 200}, 5 * time.Second},
+		{"disconnect", []int{0, 200}, 32 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				i := 0
+				client := &http.Client{Transport: probeTransport(func(*http.Request) (*http.Response, error) {
+					status := tc.statuses[i]
+					i++
+					if status == 0 {
+						time.Sleep(30 * time.Second)
+						return nil, context.DeadlineExceeded
+					}
+					time.Sleep(time.Second)
+					return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+				})}
+				got, err := probeRoute(t.Context(), client, http.MethodGet, "http://router", time.Minute, time.Second)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, got)
+			})
+		})
+	}
+}
